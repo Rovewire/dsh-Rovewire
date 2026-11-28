@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dist_tag:
+        description: npm dist-tag to stage under
+        required: true
+        type: choice
+        default: next
+        options:
+          - next
+          - latest
+      dry_run:
+        description: Run npm stage publish --dry-run without uploading to npm
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Ensure npm supports OIDC and Staged Publishing (>=11.15.0)
+        run: |
+          npm_ver="$(npm --version)"
+          echo "Detected npm version: $npm_ver"
+          node -e '
+            const [maj, min] = process.argv[1].split(".").map(Number);
+            if (maj < 11 || (maj === 11 && min < 15)) {
+              console.error("npm >= 11.15.0 is required, got", process.argv[1]);
+              process.exit(1);
+            }
+          ' "$npm_ver"
+
+      - name: Verify package before staging
+        run: |
+          npm ci
+          npm run prepublishOnly
+
+      - name: Determine dist-tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
+          INPUT_DIST_TAG: ${{ inputs.dist_tag }}
+        run: |
+          if [ "$EVENT_NAME" = "release" ]; then
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              echo "dist_tag=next" >> "$GITHUB_OUTPUT"
+            else
+              echo "dist_tag=latest" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "dist_tag=$INPUT_DIST_TAG" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dry-run staged publish
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: npm stage publish --dry-run --tag "${{ steps.tag.outputs.dist_tag }}" --access public
+
+      - name: Stage publish to npm via OIDC Trusted Publishing
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        run: npm stage publish --provenance --tag "${{ steps.tag.outputs.dist_tag }}" --access public

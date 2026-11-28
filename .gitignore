@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.test-dist/
+coverage/
+*.tgz
+*.tsbuildinfo
+.env
+.env.*
+*.log
+npm-debug.log*

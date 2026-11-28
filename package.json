@@ -1,0 +1,55 @@
+{
+  "name": "@rovewire-labs/dsh-rovewire",
+  "version": "0.0.0",
+  "description": "DSH Mobile plugin for Rovewire",
+  "license": "Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Rovewire/dsh-Rovewire.git"
+  },
+  "homepage": "https://github.com/Rovewire/dsh-Rovewire#readme",
+  "bugs": {
+    "url": "https://github.com/Rovewire/dsh-Rovewire/issues"
+  },
+  "keywords": [
+    "rovewire",
+    "dsh",
+    "cordis",
+    "plugin"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "scripts": {
+    "clean": "node -e \"import('node:fs').then(fs => { for (const dir of ['dist', '.test-dist']) fs.rmSync(dir, { recursive: true, force: true }); })\"",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "tsc -p tsconfig.test.json && node --test .test-dist/tests/**/*.test.js",
+    "prepublishOnly": "npm run clean && npm run typecheck && npm test && npm run build"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.0"
+  }
+}
