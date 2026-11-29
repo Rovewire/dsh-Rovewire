@@ -2,6 +2,7 @@ node_modules/
 dist/
 .test-dist/
 coverage/
+native/**/target/
 *.tgz
 *.tsbuildinfo
 .env

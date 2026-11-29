@@ -12,6 +12,7 @@ First-party DSH Mobile plugin (`@rovewire-labs/dsh-rovewire`) for [Rovewire](htt
 | `src/client.ts` | `PeerClient` semantics on top of a transport: negotiation, submit, receipt lookup, cursor resume, artifact transfer, cancel, recovery |
 | `src/receipts.ts` | Canonical v1 lookup-receipt decoding and rejection rules |
 | `src/storage.ts` | Request bindings in the DSH Cordis KV surface, with atomic-file and in-memory adapters |
+| `src/bridge.ts` | Adapter that spawns the packaged native relay probe against a worker behind `adb reverse` |
 | `src/index.ts` | Cordis entry (`apply`, `ctx.rovewire`) with fiber-scoped teardown |
 
 The six operations — `negotiate`, `submit`, `lookupReceipt`, `resumeEvents`, `fetchArtifact`, `cancel` — are declared on both `ConnectionTransport` (wire frames) and `PeerClient` (decoded, validated semantics).
@@ -52,6 +53,10 @@ receipt=<receipt value>
 
 The value is `not_found`, or `<taskId> running`, `<taskId> outcome_unknown`, `<taskId> dispatch_denied`, or `<taskId> <signed 32-bit exit code>`. Everything else is rejected, including leading zeros, `-0`, `+1`, out-of-range or non-integer codes, uppercase identities, doubled or trailing spaces, trailing tokens, extra lines, and a reply addressed to a different requester. The canonical vectors live in `tests/fixtures/lookup-receipts-v1.json` and are exercised in full.
 
+Cancellation follows the same vectors: a stopped task reports `125` (cooperative stop) or `-9` (SIGKILL), and `cancelOutcomeForReceipt` is the only place that turns a receipt into a cancel verdict. The shell's `130` convention is never produced or accepted. A cancel reply's `state` must be one of `cancelling`, `cancelled`, `cancelled_before_acceptance`, or `rejected`.
+
+Recovery never resubmits. When a restarted peer answers `receipt=not_found` for an identity the host still holds, the task may have run without leaving a receipt, so the binding is kept and downgraded to `state: unknown` for the caller to surface. Starting a new request is an explicit decision and needs a new `requestId`.
+
 ## Local state
 
 Bindings live in table `requests` of the `rovewire_connection` domain (version 1, no global slot):
@@ -70,6 +75,8 @@ Bindings live in table `requests` of the `rovewire_connection` domain (version 1
 
 A `submit` persists the binding as `pending` before the peer is asked, so a host that dies mid-submit still knows the original `requestId` and can recover its receipt after restart. Records are validated on read; a malformed row fails locally and is never used to contact a peer.
 
+The Cordis KV adapter targets the real DSH Mobile host: `storage.backend.get('json')` throws `StorageError('backend-not-found')` for an unknown backend and `kv.open(descriptor)` allows exactly one live handle per unit name. Both conditions surface as `StorageError` codes (`store_unavailable`) rather than host errors, and disposing the plugin closes the handle so a reload can open it again.
+
 ## Usage
 
 ```ts
@@ -85,6 +92,8 @@ export const plugins = [
 ```
 
 The plugin registers a `ctx.rovewire` service exposing `client` (a `PeerClient`). Nothing is spawned until the first peer call; disposing the fiber terminates the child process, waits for it to exit, and closes the storage handle.
+
+On Android, `createRelayProbeTransport({ relay: '127.0.0.1:19301' })` spawns the packaged `bin/relay-probe` instead of a bare peer. Build, packaging, and `adb reverse` steps are in [docs/r0-probe-bridge.md](docs/r0-probe-bridge.md).
 
 Configuration: `command` (required), `args`, `cwd`, `env`, `storage` (`auto` | `memory` | `file` | `cordis-kv`), `storagePath`, `backendName`, `requesterId`, `requestTimeoutMs`, `capabilities`. `auto` prefers the host KV backend, then `storagePath`, then memory.
 
@@ -103,6 +112,7 @@ Configuration: `command` (required), `args`, `cwd`, `env`, `storage` (`auto` | `
 
 ## Documentation
 
+- [docs/r0-probe-bridge.md](docs/r0-probe-bridge.md) — Native relay probe, packaging conventions, and the Android E2E harness
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development workflow, branching, Conventional Commits, and DCO sign-off
 - [RELEASING.md](RELEASING.md) — npm Organization bootstrap, OIDC Trusted Publishing, and Staged Publishing + 2FA workflow
 

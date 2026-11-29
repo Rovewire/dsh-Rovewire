@@ -29,6 +29,7 @@ import { REQUESTER_ID_PATTERN } from './receipts.js';
 import { DEFAULT_CAPABILITIES } from './client.js';
 import { StdioNdjsonTransport } from './transport.js';
 
+export * from './bridge.js';
 export * from './json.js';
 export * from './receipts.js';
 export * from './storage.js';
