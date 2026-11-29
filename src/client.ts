@@ -1,0 +1,570 @@
+/**
+ * Semantic peer client: protocol operations plus local bookkeeping.
+ *
+ * The transport moves frames; this layer decides what they mean and what must
+ * survive a crash. Three rules shape it:
+ *
+ * 1. **Write ahead of the peer.** The local binding is persisted as `pending`
+ *    before a submit is sent. If the host dies between sending and hearing
+ *    back, the original `requestId` is still on disk, and the peer can be
+ *    asked about it later — that is the whole point of receipt lookup.
+ * 2. **Validate before dialling.** Every operation reads and validates the
+ *    local binding first. A corrupt or incomplete row fails locally; no
+ *    request identity is ever sent to a peer on the strength of a bad record.
+ * 3. **Persist progress.** Event cursors and artifact offsets are written as
+ *    they advance, so a resumed stream continues instead of replaying.
+ *
+ * @module
+ */
+
+import { createHash, randomBytes } from 'node:crypto';
+import { isInteger, isJsonValue, isNonEmptyString, type JsonValue } from './json.js';
+import {
+  decodeLookupOutput,
+  REQUESTER_ID_PATTERN,
+  TASK_ID_PATTERN,
+  type Receipt,
+} from './receipts.js';
+import {
+  isDigest,
+  isRequestId,
+  type ArtifactBinding,
+  type RequestBinding,
+  type RequestState,
+  type RequestStateStore,
+} from './storage.js';
+import {
+  R0_PROTOCOL,
+  R0_PROTOCOL_VERSIONS,
+  type ArtifactChunk,
+  type CallOptions,
+  type CancelAck,
+  type ConnectionTransport,
+  type NegotiateInput,
+  type PeerEvent,
+} from './transport.js';
+
+/** Capabilities this build offers during negotiation. */
+export const DEFAULT_CAPABILITIES: readonly string[] = ['lookup_receipt', 'resume_events', 'fetch_artifact'];
+
+/** Capability and artifact name shape. */
+const CAPABILITY_PATTERN = /^[a-z0-9][a-z0-9._-]{0,127}$/;
+
+/** Hard stop for a peer that keeps returning empty chunks. */
+const MAX_ARTIFACT_CHUNKS = 100_000;
+
+/** Failure classes raised by the client itself. */
+export type ClientErrorCode =
+  | 'client_invalid_input'
+  | 'client_unknown_request'
+  | 'client_protocol_violation'
+  | 'client_artifact_mismatch'
+  | 'client_closed';
+
+/** Raised for caller mistakes, violated peer contracts, and closed clients. */
+export class ClientError extends Error {
+  readonly code: ClientErrorCode;
+
+  constructor(code: ClientErrorCode, message: string) {
+    super(message);
+    this.name = 'ClientError';
+    this.code = code;
+  }
+}
+
+/** Successful negotiation parameters. */
+export interface Negotiation {
+  readonly protocol: string;
+  readonly version: number;
+  readonly capabilities: readonly string[];
+  /** This host's identity as the peer sees it. */
+  readonly requesterId: string;
+}
+
+/** Input for {@link PeerClient.submit}. */
+export interface SubmitRequest {
+  readonly workerId: string;
+  readonly inputDigest: string;
+  readonly capability: string;
+  readonly payload?: JsonValue;
+  /** Caller-supplied identity; generated when omitted. */
+  readonly requestId?: string;
+}
+
+/** Result of {@link PeerClient.submit}. */
+export interface SubmitResult {
+  readonly requestId: string;
+  readonly taskId: string;
+  readonly cursor: string;
+  readonly binding: RequestBinding;
+}
+
+/** Options for {@link PeerClient.resumeEvents}. */
+export interface ResumeOptions extends CallOptions {
+  /** Continue after this cursor instead of the persisted one. */
+  readonly cursor?: string;
+}
+
+/** Options for {@link PeerClient.cancel}. */
+export interface CancelOptions extends CallOptions {
+  readonly reason?: string;
+}
+
+/** Input for {@link PeerClient.fetchArtifact}. */
+export interface FetchArtifactRequest {
+  readonly requestId: string;
+  readonly artifactId: string;
+  /** Expected SHA-256 of the complete artifact, 64 lowercase hex. */
+  readonly digest: string;
+  readonly totalBytes?: number;
+}
+
+/** Result of a (possibly resumed) artifact transfer. */
+export interface ArtifactTransfer {
+  /** Bytes transferred by this call, starting at {@link resumedFrom}. */
+  readonly bytes: Uint8Array;
+  /** SHA-256 of {@link bytes}; equals the declared digest only when `full`. */
+  readonly sha256: string;
+  readonly totalBytes: number;
+  /** Offset this transfer started at. */
+  readonly resumedFrom: number;
+  /** Per-chunk SHA-256 digests, in transfer order. */
+  readonly chunkDigests: readonly string[];
+  /**
+   * `full` when the transfer covered the whole artifact and the declared
+   * digest was verified; `partial` when it resumed mid-artifact, in which case
+   * chunk digests are verified but the digest covers only this suffix.
+   */
+  readonly verification: 'full' | 'partial';
+}
+
+/** Binding plus the receipt recovered for it. */
+export interface RecoveredRequest {
+  readonly binding: RequestBinding;
+  readonly receipt: Receipt;
+}
+
+/**
+ * Semantic peer API used by plugin callers.
+ *
+ * Implementations own local persistence and must never expose a transport
+ * frame directly, so R1 can replace the wire adapter without changing this
+ * contract.
+ */
+export interface PeerClient {
+  negotiate(options?: CallOptions): Promise<Negotiation>;
+  submit(input: SubmitRequest, options?: CallOptions): Promise<SubmitResult>;
+  lookupReceipt(requestId: string, options?: CallOptions): Promise<Receipt>;
+  resumeEvents(requestId: string, options?: ResumeOptions): Promise<AsyncIterable<PeerEvent>>;
+  fetchArtifact(input: FetchArtifactRequest, options?: CallOptions): Promise<ArtifactTransfer>;
+  cancel(requestId: string, options?: CancelOptions): Promise<CancelAck>;
+  /** Re-read a persisted request and recover its current receipt. */
+  recover(requestId: string, options?: CallOptions): Promise<RecoveredRequest | null>;
+  readonly negotiation: Negotiation | null;
+  readonly store: RequestStateStore;
+  readonly transport: ConnectionTransport;
+  close(): Promise<void>;
+}
+
+/** Construction options for {@link DefaultPeerClient}. */
+export interface PeerClientOptions {
+  readonly transport: ConnectionTransport;
+  readonly store: RequestStateStore;
+  /** Expected host identity; negotiation must agree when set. */
+  readonly requesterId?: string;
+  readonly protocol?: string;
+  readonly versions?: readonly number[];
+  readonly capabilities?: readonly string[];
+}
+
+/** Generate a canonical request identity. */
+export function generateRequestId(): string {
+  return randomBytes(16).toString('hex');
+}
+
+/** SHA-256 of a byte buffer, as lowercase hex. */
+export function sha256Hex(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function assertClientRequestId(value: unknown, field = 'requestId'): asserts value is string {
+  if (!isRequestId(value)) {
+    throw new ClientError('client_invalid_input', `${field} must be 32 lowercase hex characters`);
+  }
+}
+
+function assertClientDigest(value: unknown, field: string): asserts value is string {
+  if (!isDigest(value)) {
+    throw new ClientError('client_invalid_input', `${field} must be 64 lowercase hex characters`);
+  }
+}
+
+/** Map a receipt onto the local lifecycle state it proves. */
+export function stateForReceipt(receipt: Receipt): RequestState {
+  switch (receipt.state) {
+    case 'exited':
+      return 'exited';
+    case 'dispatch_denied':
+      return 'failed';
+    case 'not_found':
+      return 'unknown';
+    default:
+      return 'running';
+  }
+}
+
+/**
+ * Default client over any {@link ConnectionTransport}.
+ *
+ * One instance owns one transport and one store; {@link DefaultPeerClient.close}
+ * releases both so a disposed plugin leaves neither a child process nor an
+ * open storage handle behind.
+ */
+export class DefaultPeerClient implements PeerClient {
+  readonly transport: ConnectionTransport;
+  readonly store: RequestStateStore;
+  #requesterId: string | undefined;
+  #protocol: string;
+  #versions: readonly number[];
+  #capabilities: readonly string[];
+  #negotiation: Negotiation | undefined;
+  #negotiating: Promise<Negotiation> | undefined;
+  #closed = false;
+
+  constructor(options: PeerClientOptions) {
+    this.transport = options.transport;
+    this.store = options.store;
+    this.#requesterId = options.requesterId;
+    this.#protocol = options.protocol ?? R0_PROTOCOL;
+    this.#versions = options.versions ?? R0_PROTOCOL_VERSIONS;
+    this.#capabilities = options.capabilities ?? DEFAULT_CAPABILITIES;
+  }
+
+  get negotiation(): Negotiation | null {
+    return this.#negotiation ?? null;
+  }
+
+  async negotiate(options?: CallOptions): Promise<Negotiation> {
+    this.#assertOpen();
+    return await this.#ensureNegotiated(options);
+  }
+
+  async submit(input: SubmitRequest, options?: CallOptions): Promise<SubmitResult> {
+    this.#assertOpen();
+    const requestId = input.requestId ?? generateRequestId();
+    assertClientRequestId(requestId);
+    assertClientDigest(input.workerId, 'workerId');
+    assertClientDigest(input.inputDigest, 'inputDigest');
+    if (!CAPABILITY_PATTERN.test(input.capability)) {
+      throw new ClientError('client_invalid_input', 'capability must be a lowercase capability name');
+    }
+    if (input.payload !== undefined && !isJsonValue(input.payload)) {
+      throw new ClientError('client_invalid_input', 'payload must be JSON-serializable');
+    }
+
+    const negotiation = await this.#ensureNegotiated(options);
+    if (!negotiation.capabilities.includes(input.capability)) {
+      throw new ClientError(
+        'client_protocol_violation',
+        `Peer did not negotiate capability '${input.capability}'`,
+      );
+    }
+
+    // Write-ahead: the identity exists locally before the peer can know it.
+    const pending: RequestBinding = {
+      requestId,
+      workerId: input.workerId,
+      inputDigest: input.inputDigest,
+      state: 'pending',
+    };
+    await this.store.write(pending);
+
+    const ack = await this.transport.submit(
+      {
+        requestId,
+        workerId: input.workerId,
+        inputDigest: input.inputDigest,
+        capability: input.capability,
+        ...(input.payload === undefined ? {} : { payload: input.payload }),
+      },
+      options,
+    );
+    if (ack.requestId !== requestId) {
+      throw new ClientError('client_protocol_violation', 'Peer acknowledged a different request identity');
+    }
+    if (!TASK_ID_PATTERN.test(ack.taskId) || !isNonEmptyString(ack.cursor)) {
+      throw new ClientError('client_protocol_violation', 'Peer returned a malformed submit acknowledgement');
+    }
+
+    const binding: RequestBinding = { ...pending, state: 'running', cursor: ack.cursor };
+    await this.store.write(binding);
+    return { requestId, taskId: ack.taskId, cursor: ack.cursor, binding };
+  }
+
+  async lookupReceipt(requestId: string, options?: CallOptions): Promise<Receipt> {
+    this.#assertOpen();
+    assertClientRequestId(requestId);
+    const binding = await this.store.read(requestId);
+    if (binding === null) {
+      throw new ClientError('client_unknown_request', `No local binding for request ${requestId}`);
+    }
+    const negotiation = await this.#ensureNegotiated(options);
+    const ack = await this.transport.lookupReceipt({ requestId, workerId: binding.workerId }, options);
+    return decodeLookupOutput(ack.receipt, negotiation.requesterId);
+  }
+
+  async resumeEvents(requestId: string, options?: ResumeOptions): Promise<AsyncIterable<PeerEvent>> {
+    this.#assertOpen();
+    assertClientRequestId(requestId);
+    const binding = await this.store.read(requestId);
+    if (binding === null) {
+      throw new ClientError('client_unknown_request', `No local binding for request ${requestId}`);
+    }
+    const cursor = options?.cursor ?? binding.cursor;
+    const stream = await this.transport.resumeEvents(
+      { requestId, ...(cursor === undefined ? {} : { cursor }) },
+      options,
+    );
+    const store = this.store;
+    return {
+      [Symbol.asyncIterator]: async function* iterate(): AsyncIterator<PeerEvent> {
+        try {
+          for await (const event of stream) {
+            const current = await store.read(requestId);
+            if (current !== null) await store.write({ ...current, cursor: event.cursor });
+            yield event;
+          }
+        } finally {
+          await stream.close();
+        }
+      },
+    };
+  }
+
+  async fetchArtifact(input: FetchArtifactRequest, options?: CallOptions): Promise<ArtifactTransfer> {
+    this.#assertOpen();
+    assertClientRequestId(input.requestId);
+    assertClientDigest(input.digest, 'digest');
+    if (!CAPABILITY_PATTERN.test(input.artifactId)) {
+      throw new ClientError('client_invalid_input', 'artifactId must be a lowercase artifact name');
+    }
+    if (input.totalBytes !== undefined && !isInteger(input.totalBytes, 0)) {
+      throw new ClientError('client_invalid_input', 'totalBytes must be a non-negative integer');
+    }
+    const binding = await this.store.read(input.requestId);
+    if (binding === null) {
+      throw new ClientError('client_unknown_request', `No local binding for request ${input.requestId}`);
+    }
+
+    const checkpoint = binding.artifacts?.find((entry) => entry.artifactId === input.artifactId);
+    if (checkpoint !== undefined && checkpoint.digest !== input.digest) {
+      throw new ClientError(
+        'client_artifact_mismatch',
+        `Persisted checkpoint for '${input.artifactId}' belongs to a different artifact digest`,
+      );
+    }
+    const resumedFrom = checkpoint?.offset ?? 0;
+    const expectedTotal = input.totalBytes ?? checkpoint?.totalBytes;
+
+    const chunks: Buffer[] = [];
+    const chunkDigests: string[] = [];
+    const hash = createHash('sha256');
+    let offset = resumedFrom;
+    let totalBytes = expectedTotal ?? 0;
+
+    for (let index = 0; index < MAX_ARTIFACT_CHUNKS; index += 1) {
+      const chunk: ArtifactChunk = await this.transport.fetchArtifact(
+        {
+          requestId: input.requestId,
+          artifactId: input.artifactId,
+          offset,
+          digest: input.digest,
+        },
+        options,
+      );
+      if (chunk.offset !== offset) {
+        throw new ClientError(
+          'client_artifact_mismatch',
+          `Peer returned chunk at offset ${chunk.offset} while ${offset} was requested`,
+        );
+      }
+      if (!isInteger(chunk.length, 0) || chunk.length === 0) {
+        throw new ClientError('client_artifact_mismatch', 'Peer returned an empty artifact chunk');
+      }
+      if (!isInteger(chunk.totalBytes, 0)) {
+        throw new ClientError('client_protocol_violation', 'Peer returned an invalid artifact size');
+      }
+      if (expectedTotal !== undefined && chunk.totalBytes !== expectedTotal) {
+        throw new ClientError('client_artifact_mismatch', 'Peer changed the artifact size mid-transfer');
+      }
+      totalBytes = chunk.totalBytes;
+      if (offset + chunk.length > totalBytes) {
+        throw new ClientError('client_artifact_mismatch', 'Peer returned more bytes than the artifact holds');
+      }
+
+      const bytes = Buffer.from(chunk.chunkBase64, 'base64');
+      if (bytes.length !== chunk.length) {
+        throw new ClientError('client_artifact_mismatch', 'Chunk length does not match its payload');
+      }
+      const digest = sha256Hex(bytes);
+      if (digest !== chunk.chunkDigest) {
+        throw new ClientError('client_artifact_mismatch', `Chunk at offset ${offset} failed its SHA-256 check`);
+      }
+
+      chunks.push(bytes);
+      chunkDigests.push(digest);
+      hash.update(bytes);
+      offset += chunk.length;
+
+      const current = await this.store.read(input.requestId);
+      if (current !== null) {
+        await this.store.write({
+          ...current,
+          artifacts: mergeArtifactCheckpoint(current.artifacts, {
+            artifactId: input.artifactId,
+            offset,
+            digest: input.digest,
+            totalBytes,
+          }),
+        });
+      }
+      if (offset === totalBytes) break;
+    }
+
+    if (offset !== totalBytes) {
+      throw new ClientError('client_artifact_mismatch', 'Artifact transfer did not complete');
+    }
+
+    const bytes = Buffer.concat(chunks);
+    const sha256 = hash.digest('hex');
+    if (resumedFrom === 0 && sha256 !== input.digest) {
+      throw new ClientError('client_artifact_mismatch', 'Assembled artifact failed its SHA-256 check');
+    }
+    return {
+      bytes,
+      sha256,
+      totalBytes,
+      resumedFrom,
+      chunkDigests,
+      verification: resumedFrom === 0 ? 'full' : 'partial',
+    };
+  }
+
+  async cancel(requestId: string, options?: CancelOptions): Promise<CancelAck> {
+    this.#assertOpen();
+    assertClientRequestId(requestId);
+    const binding = await this.store.read(requestId);
+    if (binding === null) {
+      throw new ClientError('client_unknown_request', `No local binding for request ${requestId}`);
+    }
+    const requestedAt = Date.now();
+    // Persist intent first: a cancel that was sent but not recorded would
+    // otherwise look like a request that is still running.
+    await this.store.write({
+      ...binding,
+      cancellation: { requested: true, requestedAt, acknowledged: false },
+    });
+    const ack = await this.transport.cancel(
+      { requestId, ...(options?.reason === undefined ? {} : { reason: options.reason }) },
+      options,
+    );
+    const current = (await this.store.read(requestId)) ?? binding;
+    await this.store.write({
+      ...current,
+      cancellation: { requested: true, requestedAt, acknowledged: ack.accepted },
+    });
+    return ack;
+  }
+
+  async recover(requestId: string, options?: CallOptions): Promise<RecoveredRequest | null> {
+    this.#assertOpen();
+    assertClientRequestId(requestId);
+    // Read first: a corrupt binding must fail locally, before any peer contact.
+    const binding = await this.store.read(requestId);
+    if (binding === null) return null;
+    const receipt = await this.lookupReceipt(requestId, options);
+    return { binding, receipt };
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    try {
+      await this.transport.close();
+    } finally {
+      await this.store.close();
+    }
+  }
+
+  #assertOpen(): void {
+    if (this.#closed) throw new ClientError('client_closed', 'Client is closed');
+  }
+
+  async #ensureNegotiated(options?: CallOptions): Promise<Negotiation> {
+    const settled = this.#negotiation;
+    if (settled !== undefined) return settled;
+    const inFlight = this.#negotiating;
+    if (inFlight !== undefined) return await inFlight;
+    const promise = this.#performNegotiate(options);
+    this.#negotiating = promise;
+    promise.catch(() => {
+      if (this.#negotiating === promise) this.#negotiating = undefined;
+    });
+    return await promise;
+  }
+
+  async #performNegotiate(options?: CallOptions): Promise<Negotiation> {
+    const input: NegotiateInput = {
+      protocol: this.#protocol,
+      versions: [...this.#versions],
+      capabilities: [...this.#capabilities],
+    };
+    const ack = await this.transport.negotiate(input, options);
+    if (!REQUESTER_ID_PATTERN.test(ack.requesterId)) {
+      throw new ClientError('client_protocol_violation', 'Peer returned a malformed requester identity');
+    }
+    if (this.#requesterId !== undefined && this.#requesterId !== ack.requesterId) {
+      throw new ClientError(
+        'client_protocol_violation',
+        'Peer identified this host differently from the configured identity',
+      );
+    }
+    if (!this.#versions.includes(ack.version)) {
+      throw new ClientError('client_protocol_violation', `Peer selected unsupported protocol version ${ack.version}`);
+    }
+    for (const capability of ack.capabilities) {
+      if (!this.#capabilities.includes(capability)) {
+        throw new ClientError(
+          'client_protocol_violation',
+          `Peer claimed capability '${capability}' that this host never offered`,
+        );
+      }
+    }
+    const negotiation: Negotiation = {
+      protocol: ack.protocol,
+      version: ack.version,
+      capabilities: ack.capabilities,
+      requesterId: ack.requesterId,
+    };
+    this.#requesterId = ack.requesterId;
+    this.#negotiation = negotiation;
+    return negotiation;
+  }
+}
+
+function mergeArtifactCheckpoint(
+  existing: readonly ArtifactBinding[] | undefined,
+  next: ArtifactBinding,
+): readonly ArtifactBinding[] {
+  const kept = (existing ?? []).filter((entry) => entry.artifactId !== next.artifactId);
+  return [...kept, next];
+}
+
+/**
+ * Create the default client for a transport and store pair.
+ *
+ * @param options — transport, store, and optional negotiation expectations.
+ */
+export function createPeerClient(options: PeerClientOptions): PeerClient {
+  return new DefaultPeerClient(options);
+}
