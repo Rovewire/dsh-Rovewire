@@ -305,3 +305,127 @@ test('the KV store is not touched until it is used', async () => {
   assert.equal(backend.opened.length, 0);
   assert.equal(backend.closeCount(), 0);
 });
+test('the real host registry shape is honoured: get throws for an unknown backend', async () => {
+  // The device's storage hub throws StorageError('backend-not-found'); it does
+  // not return undefined, so the store must not rely on a falsy result.
+  const hub: StorageHub = {
+    backend: {
+      get() {
+        throw new Error("storage backend 'json' is not registered (registered: none)");
+      },
+    },
+  };
+  const store = new CordisKvRequestStore(hub);
+  await assert.rejects(
+    store.read(REQUEST_ID),
+    (error: unknown) =>
+      error instanceof StorageError &&
+      error.code === 'store_unavailable' &&
+      /not registered/.test(error.message),
+  );
+  await store.close();
+});
+
+test('the real host single-live-handle rule is reported as store_unavailable', async () => {
+  const hub: StorageHub = {
+    backend: {
+      get: () => ({
+        kv: {
+          async open() {
+            throw new Error("unit 'rovewire_connection' is already open; a unit has exactly one live handle");
+          },
+        },
+      }),
+    },
+  };
+  const store = new CordisKvRequestStore(hub);
+  await assert.rejects(
+    store.read(REQUEST_ID),
+    (error: unknown) =>
+      error instanceof StorageError &&
+      error.code === 'store_unavailable' &&
+      /live handle/.test(error.message),
+  );
+  await store.close();
+});
+
+test('any other unit open failure is an IO failure of the medium', async () => {
+  const hub: StorageHub = {
+    backend: {
+      get: () => ({
+        kv: {
+          async open() {
+            throw new Error('malformed-medium: unit is not valid JSON');
+          },
+        },
+      }),
+    },
+  };
+  const store = new CordisKvRequestStore(hub);
+  await assert.rejects(
+    store.read(REQUEST_ID),
+    (error: unknown) =>
+      error instanceof StorageError &&
+      error.code === 'store_io' &&
+      /malformed-medium/.test(error.message),
+  );
+  await store.close();
+});
+
+test('a unit that rejects after close surfaces as store_io, not as a lost row', async () => {
+  let closed = false;
+  const hub: StorageHub = {
+    backend: {
+      get: () => ({
+        kv: {
+          async open() {
+            return {
+              async loadAll() {
+                if (closed) throw new Error("unit 'rovewire_connection' is closed");
+                return { tables: { requests: {} }, global: null };
+              },
+              async putRecord() {},
+              async deleteRecord() {},
+              async close() {
+                closed = true;
+              },
+            } satisfies KvUnit;
+          },
+        },
+      }),
+    },
+  };
+  const store = new CordisKvRequestStore(hub);
+  assert.equal(await store.read(REQUEST_ID), null);
+  await store.close();
+  const reopened = new CordisKvRequestStore(hub);
+  await assert.rejects(
+    reopened.read(REQUEST_ID),
+    (error: unknown) => error instanceof StorageError && error.code === 'store_io',
+  );
+  await reopened.close();
+});
+
+test('an empty snapshot without a table reads as an absent record', async () => {
+  const hub: StorageHub = {
+    backend: {
+      get: () => ({
+        kv: {
+          async open() {
+            return {
+              async loadAll() {
+                return { tables: {} } satisfies { tables: Record<string, Record<string, unknown>> };
+              },
+              async putRecord() {},
+              async deleteRecord() {},
+              async close() {},
+            } satisfies KvUnit;
+          },
+        },
+      }),
+    },
+  };
+  const store = new CordisKvRequestStore(hub);
+  assert.equal(await store.read(REQUEST_ID), null);
+  await store.close();
+});

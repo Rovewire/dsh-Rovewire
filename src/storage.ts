@@ -11,7 +11,10 @@
  *
  * - {@link CordisKvRequestStore} — the DSH Cordis KV surface, opened through
  *   `storage.backend.get('json').kv.open(descriptor)` and driven with
- *   `loadAll` / `putRecord` / `deleteRecord` / `close`.
+ *   `loadAll` / `putRecord` / `deleteRecord` / `close`. The real host
+ *   throws for an unknown backend name and allows exactly one live handle per
+ *   unit, so both conditions are mapped onto `store_unavailable` instead of
+ *   escaping as host errors.
  * - {@link FileRequestStore} — one atomic JSON document, for Node tests and
  *   hosts without a KV backend.
  * - {@link MemoryRequestStore} — process-local fallback.
@@ -427,15 +430,22 @@ export class FileRequestStore implements RequestStateStore {
   }
 }
 
+/** Snapshot returned by {@link KvUnit.loadAll}; `global` is present but unused. */
+export interface KvSnapshot {
+  readonly tables: Record<string, Record<string, unknown>>;
+  readonly global?: unknown;
+}
+
 /**
  * Read/write surface of one opened DSH KV unit.
  *
- * Mirrors the observed unit implementation: reads come from a snapshot, writes
- * are per record, and `close` releases the handle. Extra members a backend may
- * expose (`backupRecord`, `setGlobal`) are intentionally unused.
+ * Mirrors the real `dsh-storage-json` unit: `loadAll` returns plain table
+ * objects, writes publish one record at a time, and `close` releases the
+ * handle. Extra members a backend may expose (`backupRecord`, `setGlobal`,
+ * `deleteRecords`) are intentionally unused.
  */
 export interface KvUnit {
-  loadAll(): Promise<{ tables: Record<string, Record<string, unknown>> }>;
+  loadAll(): Promise<KvSnapshot>;
   putRecord(table: string, key: string, value: unknown): Promise<void>;
   deleteRecord(table: string, key: string): Promise<void>;
   close(): Promise<void>;
@@ -443,6 +453,12 @@ export interface KvUnit {
 
 /** The `kv` facet of one DSH storage backend. */
 export interface KvFacet {
+  /**
+   * Open the unit's single live handle.
+   *
+   * The real backend rejects when a handle for the same unit name is already
+   * open, so a store must be closed before another one opens the same unit.
+   */
   open(descriptor: KvDescriptor): Promise<KvUnit>;
 }
 
@@ -451,9 +467,22 @@ export interface StorageBackend {
   readonly kv?: KvFacet;
 }
 
+/**
+ * Backend registry of a DSH storage hub.
+ *
+ * The real registry throws `StorageError('backend-not-found')` from `get`
+ * instead of returning `undefined`; callers must therefore treat a missing
+ * backend as an exception, not as a falsy value. `names` is optional because
+ * only the host implements it.
+ */
+export interface StorageBackendRegistry {
+  get(name: string): StorageBackend | undefined;
+  names?(): readonly string[];
+}
+
 /** The DSH storage hub exposed as `ctx.storage`. */
 export interface StorageHub {
-  readonly backend: { get(name: string): StorageBackend | undefined };
+  readonly backend: StorageBackendRegistry;
 }
 
 /**
@@ -522,7 +551,17 @@ export class CordisKvRequestStore implements RequestStateStore {
   #open(): Promise<KvUnit> {
     if (this.#unit !== undefined) return this.#unit;
     const opened = (async () => {
-      const backend = this.#hub.backend.get(this.backendName);
+      let backend: StorageBackend | undefined;
+      try {
+        backend = this.#hub.backend.get(this.backendName);
+      } catch (error) {
+        // The host registry throws for an unknown name; tests and shims may
+        // return undefined, so both shapes have to mean the same thing here.
+        throw new StorageError(
+          'store_unavailable',
+          `Storage backend '${this.backendName}' is not registered: ${describeFailure(error)}`,
+        );
+      }
       if (backend === undefined) {
         throw new StorageError('store_unavailable', `Storage backend '${this.backendName}' is not registered`);
       }
@@ -530,7 +569,11 @@ export class CordisKvRequestStore implements RequestStateStore {
       if (facet === undefined) {
         throw new StorageError('store_unavailable', `Storage backend '${this.backendName}' has no kv facet`);
       }
-      return await facet.open(REQUEST_STORE_DESCRIPTOR);
+      try {
+        return await facet.open(REQUEST_STORE_DESCRIPTOR);
+      } catch (error) {
+        throw openFailure(this.backendName, error);
+      }
     })();
     this.#unit = opened;
     opened.catch(() => {
@@ -547,6 +590,31 @@ export class CordisKvRequestStore implements RequestStateStore {
       throw new StorageError('store_io', `KV ${label} failed: ${String(error)}`);
     }
   }
+}
+
+function describeFailure(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Map a backend open rejection onto the store vocabulary.
+ *
+ * A live handle for the same unit name is a usable-but-unavailable store: the
+ * caller must dispose the previous store before opening another. Any other
+ * rejection is an IO failure of the medium.
+ */
+function openFailure(backendName: string, error: unknown): StorageError {
+  const detail = describeFailure(error);
+  if (/already open/i.test(detail)) {
+    return new StorageError(
+      'store_unavailable',
+      `KV unit '${REQUEST_STORE_DESCRIPTOR.name}' in backend '${backendName}' already has a live handle; close the previous store first`,
+    );
+  }
+  return new StorageError(
+    'store_io',
+    `Cannot open KV unit '${REQUEST_STORE_DESCRIPTOR.name}' in backend '${backendName}': ${detail}`,
+  );
 }
 
 /**
