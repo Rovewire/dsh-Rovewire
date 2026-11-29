@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict';
 import { Context } from '@deepseek-ai/cordis';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -65,11 +65,16 @@ test('crash, restart, recover by request id, resume by cursor, cancel, dispose',
     const statePath = join(dir, 'peer-state.json');
     const storePath = join(dir, 'host-store.json');
 
-    const open = (store: FileRequestStore): { transport: StdioNdjsonTransport; client: DefaultPeerClient } => {
+    const open = (
+      store: FileRequestStore,
+      peerState: string = statePath,
+      env?: Record<string, string>,
+    ): { transport: StdioNdjsonTransport; client: DefaultPeerClient } => {
       const transport = new StdioNdjsonTransport({
         command: process.execPath,
-        args: [MOCK, '--state', statePath],
+        args: [MOCK, '--state', peerState],
         requestTimeoutMs: 5_000,
+        ...(env === undefined ? {} : { env }),
       });
       return { transport, client: new DefaultPeerClient({ transport, store, capabilities: CAPABILITIES }) };
     };
@@ -141,11 +146,13 @@ test('crash, restart, recover by request id, resume by cursor, cancel, dispose',
     // --- cancellation is recorded and reflected by the peer --------------------
     const ack = await second.client.cancel(submitted.requestId, { reason: 'acceptance test' });
     assert.equal(ack.accepted, true);
+    assert.equal(ack.state, 'cancelling');
     assert.equal((await storeB.read(submitted.requestId))?.cancellation?.acknowledged, true);
+    // The canonical cooperative-stop status is 125; 130 is never produced.
     assert.deepEqual(await second.client.lookupReceipt(submitted.requestId), {
       state: 'exited',
       taskId: submitted.taskId,
-      exitCode: 130,
+      exitCode: 125,
     });
 
     // --- clean dispose: no live child, no open handle --------------------------
@@ -154,6 +161,96 @@ test('crash, restart, recover by request id, resume by cursor, cancel, dispose',
     await second.client.close();
     assert.equal(second.transport.running, false);
     await waitUntilDead(pid);
+  });
+});
+
+test('a cancelled request recovers as cancelled, and a lost receipt stays unknown without a resubmit', async () => {
+  await withTempDir(async (dir) => {
+    const storePath = join(dir, 'host-store.json');
+    const statePath = join(dir, 'peer-state.json');
+
+    const storeA = new FileRequestStore(storePath);
+    const first = new StdioNdjsonTransport({
+      command: process.execPath,
+      args: [MOCK, '--state', statePath],
+      requestTimeoutMs: 5_000,
+    });
+    const clientA = new DefaultPeerClient({ transport: first, store: storeA, capabilities: CAPABILITIES });
+    const submitted = await clientA.submit({
+      workerId: WORKER_ID,
+      inputDigest: INPUT_DIGEST,
+      capability: 'fixture.report',
+    });
+    await clientA.cancel(submitted.requestId, { reason: 'cooperative stop' });
+    await clientA.close();
+
+    // Same peer, new host: the receipt proves the canonical cancelled state.
+    const storeB = new FileRequestStore(storePath);
+    const secondTransport = new StdioNdjsonTransport({
+      command: process.execPath,
+      args: [MOCK, '--state', statePath],
+      requestTimeoutMs: 5_000,
+    });
+    const clientB = new DefaultPeerClient({ transport: secondTransport, store: storeB, capabilities: CAPABILITIES });
+    try {
+      const recovered = await clientB.recover(submitted.requestId);
+      assert.ok(recovered);
+      assert.deepEqual(recovered.receipt, { state: 'exited', taskId: submitted.taskId, exitCode: 125 });
+      assert.equal(recovered.binding.state, 'cancelled');
+      assert.equal((await storeB.read(submitted.requestId))?.state, 'cancelled');
+    } finally {
+      await clientB.close();
+    }
+
+    // A peer that lost its receipts answers not_found; the host keeps the
+    // binding, marks it unknown, and never resubmits under the same identity.
+    const lostStatePath = join(dir, 'empty-peer-state.json');
+    const storeC = new FileRequestStore(storePath);
+    const thirdTransport = new StdioNdjsonTransport({
+      command: process.execPath,
+      args: [MOCK, '--state', lostStatePath],
+      requestTimeoutMs: 5_000,
+    });
+    const clientC = new DefaultPeerClient({ transport: thirdTransport, store: storeC, capabilities: CAPABILITIES });
+    try {
+      const lost = await clientC.recover(submitted.requestId);
+      assert.equal(lost?.receipt.state, 'not_found');
+      assert.equal(lost?.binding.state, 'unknown');
+      assert.equal((await storeC.read(submitted.requestId))?.state, 'unknown');
+      const again = await clientC.recover(submitted.requestId);
+      assert.equal(again?.receipt.state, 'not_found');
+      // The peer only writes its state document when it accepts a request, so
+      // an absent document is the fixture's proof that recovery never submitted.
+      await assert.rejects(
+        readFile(lostStatePath, 'utf8'),
+        (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT',
+      );
+    } finally {
+      await clientC.close();
+    }
+  });
+});
+
+test('a signal-terminated cancel (-9) is cancelled, never a failure', async () => {
+  await withTempDir(async (dir) => {
+    const store = new FileRequestStore(join(dir, 'host-store.json'));
+    const transport = new StdioNdjsonTransport({
+      command: process.execPath,
+      args: [MOCK, '--state', join(dir, 'peer-state.json')],
+      env: { MOCK_PEER_CANCEL_EXIT: '-9' },
+      requestTimeoutMs: 5_000,
+    });
+    const client = new DefaultPeerClient({ transport, store, capabilities: CAPABILITIES });
+    const submitted = await client.submit({
+      workerId: WORKER_ID,
+      inputDigest: INPUT_DIGEST,
+      capability: 'fixture.report',
+    });
+    await client.cancel(submitted.requestId, { reason: 'SIGKILL' });
+    const recovered = await client.recover(submitted.requestId);
+    assert.deepEqual(recovered?.receipt, { state: 'exited', taskId: submitted.taskId, exitCode: -9 });
+    assert.equal(recovered?.binding.state, 'cancelled');
+    await client.close();
   });
 });
 

@@ -10,11 +10,18 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
+  CANCELLED_EXIT_CODES,
+  COOPERATIVE_STOP_EXIT,
+  cancelOutcomeForReceipt,
   decodeLookupOutput,
   decodeReceiptValue,
   formatLookupOutput,
   formatReceiptValue,
+  isCancelState,
+  isCancelledExitCode,
+  isTerminalCancelState,
   ReceiptError,
+  SIGNAL_TERMINATION_EXIT,
   type Receipt,
 } from '../src/receipts.js';
 import { fixturePath } from './support/paths.js';
@@ -68,6 +75,37 @@ test('every valid vector round-trips through a complete lookup reply', () => {
     assert.deepEqual(decodeLookupOutput(output, REQUESTER), target);
     assert.deepEqual(decodeLookupOutput(output.trimEnd(), REQUESTER), target);
   }
+});
+
+test('cancellation is classified by the canonical exit statuses, not by 130', () => {
+  assert.equal(COOPERATIVE_STOP_EXIT, 125);
+  assert.equal(SIGNAL_TERMINATION_EXIT, -9);
+  assert.deepEqual([...CANCELLED_EXIT_CODES], [125, -9]);
+  assert.equal(isCancelledExitCode(125), true);
+  assert.equal(isCancelledExitCode(-9), true);
+  assert.equal(isCancelledExitCode(130), false, '130 is a shell convention, not a receipt outcome');
+
+  assert.equal(cancelOutcomeForReceipt({ state: 'exited', taskId: TASK, exitCode: 125 }), 'cancelled');
+  assert.equal(cancelOutcomeForReceipt({ state: 'exited', taskId: TASK, exitCode: -9 }), 'cancelled');
+  assert.equal(cancelOutcomeForReceipt({ state: 'exited', taskId: TASK, exitCode: 0 }), 'failed');
+  assert.equal(cancelOutcomeForReceipt({ state: 'exited', taskId: TASK, exitCode: 137 }), 'failed');
+  assert.equal(cancelOutcomeForReceipt({ state: 'outcome_unknown', taskId: TASK }), 'unknown');
+  assert.equal(cancelOutcomeForReceipt({ state: 'not_found' }), 'unknown');
+  assert.equal(cancelOutcomeForReceipt({ state: 'running', taskId: TASK }), 'pending');
+  assert.equal(cancelOutcomeForReceipt({ state: 'dispatch_denied', taskId: TASK }), 'failed');
+});
+
+test('cancel reply states are restricted to the canonical vocabulary', () => {
+  for (const state of ['cancelling', 'cancelled', 'cancelled_before_acceptance', 'rejected']) {
+    assert.equal(isCancelState(state), true, state);
+  }
+  for (const state of ['cancelled_130', 'SIGKILL', '', 'stopped', undefined, 1]) {
+    assert.equal(isCancelState(state), false, String(state));
+  }
+  assert.equal(isTerminalCancelState('cancelled'), true);
+  assert.equal(isTerminalCancelState('cancelled_before_acceptance'), true);
+  assert.equal(isTerminalCancelState('cancelling'), false);
+  assert.equal(isTerminalCancelState('rejected'), false);
 });
 
 test('not_found is a first-class receipt rather than an exit status', () => {

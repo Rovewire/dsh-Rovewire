@@ -21,6 +21,11 @@
  * <8-4-4-4-12 lowercase hex task id> running|outcome_unknown|dispatch_denied|<signed 32-bit integer>
  * ```
  *
+ * The canonical vectors also fix how a cancellation looks: a stopped task
+ * reports `125` (cooperative stop) or `-9` (SIGKILL), never the shell's
+ * `130`. {@link cancelOutcomeForReceipt} is the only place that turns a
+ * receipt into a cancel verdict.
+ *
  * Deliberately rejected forms (all present in the vector file):
  * leading zeros, `-0`, explicit `+`, values outside the signed 32-bit range,
  * scientific or fractional notation, unknown outcome words, a doubled or
@@ -36,6 +41,36 @@ import { isRecord } from './json.js';
 export const INT32_MIN = -2147483648;
 /** Highest exit code a process can report. */
 export const INT32_MAX = 2147483647;
+
+/**
+ * Exit status a worker reports after a cooperative stop (SIGTERM handled and
+ * translated to an explicit code). This is the canonical cancel success code
+ * in `lookup-receipts-v1.json`; `130` is not part of the contract.
+ */
+export const COOPERATIVE_STOP_EXIT = 125;
+/** Exit status a worker reports when it was killed by SIGKILL (`-9`, not `137`). */
+export const SIGNAL_TERMINATION_EXIT = -9;
+/** Every exit status the canonical vectors treat as a completed cancellation. */
+export const CANCELLED_EXIT_CODES: readonly number[] = [COOPERATIVE_STOP_EXIT, SIGNAL_TERMINATION_EXIT];
+
+/**
+ * Cancel states a peer may report in its `cancel` reply.
+ *
+ * `cancelling` is non-terminal: the worker accepted the request but the
+ * process has not settled, so the receipt still decides the outcome.
+ */
+export const CANCEL_STATES: readonly string[] = [
+  'cancelling',
+  'cancelled',
+  'cancelled_before_acceptance',
+  'rejected',
+];
+
+/** Cancel states that settle the request without a later receipt. */
+export const TERMINAL_CANCEL_STATES: readonly string[] = ['cancelled', 'cancelled_before_acceptance'];
+
+/** Canonical semantic outcome of a cancellation, derived from a receipt. */
+export type CancelOutcome = 'cancelled' | 'failed' | 'pending' | 'unknown';
 
 const TASK_ID_SOURCE = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 
@@ -211,6 +246,44 @@ export function formatLookupOutput(requesterId: string, receipt: Receipt): strin
     throw new ReceiptError('receipt_malformed', 'Requester identity must be 64 lowercase hex characters');
   }
   return `id=${requesterId}\nreceipt=${formatReceiptValue(receipt)}\n`;
+}
+
+/** True when an exit status is the canonical fingerprint of a cancelled task. */
+export function isCancelledExitCode(exitCode: number): boolean {
+  return CANCELLED_EXIT_CODES.includes(exitCode);
+}
+
+/**
+ * Classify what a receipt says about a cancellation.
+ *
+ * A concrete `125` (cooperative stop) or `-9` (SIGKILL) proves the task was
+ * stopped; any other exit status proves it ended on its own and therefore
+ * cannot be the result of the cancel; `outcome_unknown` and `not_found`
+ * stay unknown rather than being guessed into success.
+ *
+ * @param receipt — the decoded lookup receipt.
+ */
+export function cancelOutcomeForReceipt(receipt: Receipt): CancelOutcome {
+  switch (receipt.state) {
+    case 'exited':
+      return isCancelledExitCode(receipt.exitCode) ? 'cancelled' : 'failed';
+    case 'dispatch_denied':
+      return 'failed';
+    case 'running':
+      return 'pending';
+    default:
+      return 'unknown';
+  }
+}
+
+/** Validate the `state` word of a peer `cancel` reply. */
+export function isCancelState(value: unknown): value is string {
+  return typeof value === 'string' && CANCEL_STATES.includes(value);
+}
+
+/** True when a cancel state settles the request without a further receipt. */
+export function isTerminalCancelState(value: unknown): value is string {
+  return typeof value === 'string' && TERMINAL_CANCEL_STATES.includes(value);
 }
 
 /** True when the receipt describes a task that has not settled yet. */

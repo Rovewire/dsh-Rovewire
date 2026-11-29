@@ -333,6 +333,83 @@ test('cancel records intent before asking the peer and settles the acknowledgeme
   assert.equal((await store.read(REQUEST_ID))?.cancellation?.acknowledged, true);
 });
 
+test('a terminal cancel state settles the binding as cancelled', async () => {
+  const store = new MemoryRequestStore();
+  await store.write(binding());
+  const transport = new ScriptedTransport();
+  transport.on('negotiate', () => negotiationAck());
+  transport.on('cancel', (body) => ({ requestId: String(body.requestId), accepted: true, state: 'cancelled_before_acceptance' }));
+  const client = clientWith(transport, store);
+
+  const ack = await client.cancel(REQUEST_ID);
+  assert.equal(ack.state, 'cancelled_before_acceptance');
+  const settled = await store.read(REQUEST_ID);
+  assert.equal(settled?.state, 'cancelled');
+  assert.equal(settled?.cancellation?.acknowledged, true);
+});
+
+test('a non-terminal cancel ack leaves the request running and a non-canonical state is rejected', async () => {
+  const store = new MemoryRequestStore();
+  await store.write(binding());
+  const transport = new ScriptedTransport();
+  transport.on('negotiate', () => negotiationAck());
+  transport.on('cancel', (body) => ({ requestId: String(body.requestId), accepted: true, state: 'cancelling' }));
+  const client = clientWith(transport, store);
+
+  await client.cancel(REQUEST_ID);
+  assert.equal((await store.read(REQUEST_ID))?.state, 'running');
+
+  const rogue = new ScriptedTransport();
+  rogue.on('negotiate', () => negotiationAck());
+  rogue.on('cancel', (body) => ({ requestId: String(body.requestId), accepted: true, state: 'killed_130' }));
+  const second = clientWith(rogue, store);
+  await assert.rejects(
+    second.cancel(REQUEST_ID),
+    (error: unknown) => error instanceof ClientError && error.code === 'client_protocol_violation',
+  );
+});
+
+test('recover persists the canonical state and never resubmits', async () => {
+  for (const [receipt, expectedState] of [
+    [{ state: 'exited' as const, taskId: TASK_ID, exitCode: 125 }, 'cancelled'],
+    [{ state: 'exited' as const, taskId: TASK_ID, exitCode: -9 }, 'cancelled'],
+    [{ state: 'exited' as const, taskId: TASK_ID, exitCode: 0 }, 'exited'],
+    [{ state: 'not_found' as const }, 'unknown'],
+    [{ state: 'outcome_unknown' as const, taskId: TASK_ID }, 'unknown'],
+  ] as const) {
+    const store = new MemoryRequestStore();
+    await store.write(binding());
+    const transport = new ScriptedTransport();
+    transport.on('negotiate', () => negotiationAck());
+    transport.on('lookup_receipt', () => ({ receipt: formatLookupOutput(REQUESTER, receipt) }));
+    const client = clientWith(transport, store);
+
+    const recovered = await client.recover(REQUEST_ID);
+    assert.ok(recovered);
+    assert.deepEqual(recovered.receipt, receipt);
+    assert.equal(recovered.binding.state, expectedState);
+    assert.equal((await store.read(REQUEST_ID))?.state, expectedState);
+    assert.equal(transport.calls.includes('submit'), false, 'recovery must never submit a new request');
+  }
+});
+
+test('recover keeps a not_found binding readable for a later lookup', async () => {
+  const store = new MemoryRequestStore();
+  await store.write(binding({ cursor: 'c4' }));
+  const transport = new ScriptedTransport();
+  transport.on('negotiate', () => negotiationAck());
+  transport.on('lookup_receipt', () => ({ receipt: formatLookupOutput(REQUESTER, { state: 'not_found' }) }));
+  const client = clientWith(transport, store);
+
+  const first = await client.recover(REQUEST_ID);
+  assert.equal(first?.receipt.state, 'not_found');
+  const second = await client.recover(REQUEST_ID);
+  assert.equal(second?.receipt.state, 'not_found');
+  assert.equal(second?.binding.state, 'unknown');
+  assert.equal(second?.binding.cursor, 'c4', 'a lost receipt does not erase local progress');
+  assert.equal(transport.calls.filter((op) => op === 'submit').length, 0);
+});
+
 test('fetchArtifact verifies the assembled digest and checkpoints completion', async () => {
   const store = new MemoryRequestStore();
   await store.write(binding());
@@ -350,6 +427,32 @@ test('fetchArtifact verifies the assembled digest and checkpoints completion', a
   assert.equal(transfer.sha256, declared);
   assert.equal(Buffer.from(transfer.bytes).equals(bytes), true);
   assert.equal(transfer.chunkDigests.length, 3);
+  assert.equal((await store.read(REQUEST_ID))?.artifacts?.[0]?.offset, 3000);
+});
+
+test('fetchArtifact re-reads a completed checkpoint instead of asking for an empty chunk', async () => {
+  const bytes = artifactBytes(3000);
+  const declared = sha256Hex(bytes);
+  const store = new MemoryRequestStore();
+  await store.write(
+    binding({
+      artifacts: [{ artifactId: 'report', offset: 3000, digest: declared, totalBytes: 3000 }],
+    }),
+  );
+  const transport = new ScriptedTransport();
+  const offsets: number[] = [];
+  transport.on('fetch_artifact', (body) => {
+    offsets.push(Number(body.offset));
+    return chunkAt(bytes, Number(body.offset));
+  });
+  const client = clientWith(transport, store);
+
+  const transfer = await client.fetchArtifact({ requestId: REQUEST_ID, artifactId: 'report', digest: declared });
+  assert.deepEqual(offsets, [0, 1000, 2000]);
+  assert.equal(transfer.verification, 'full');
+  assert.equal(transfer.resumedFrom, 0);
+  assert.equal(transfer.sha256, declared);
+  assert.equal(Buffer.from(transfer.bytes).equals(bytes), true);
   assert.equal((await store.read(REQUEST_ID))?.artifacts?.[0]?.offset, 3000);
 });
 

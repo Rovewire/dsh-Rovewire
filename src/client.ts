@@ -14,13 +14,24 @@
  * 3. **Persist progress.** Event cursors and artifact offsets are written as
  *    they advance, so a resumed stream continues instead of replaying.
  *
+ * ## Lost receipts
+ *
+ * A peer that answers `receipt=not_found` for an identity the host still holds
+ * is not proof that the task never ran, and it never authorizes a resubmit.
+ * {@link PeerClient.recover} therefore downgrades the binding to `unknown`
+ * and returns the receipt as-is; only an explicit caller decision may start a
+ * new request, and it must use a new identity.
+ *
  * @module
  */
 
 import { createHash, randomBytes } from 'node:crypto';
 import { isInteger, isJsonValue, isNonEmptyString, type JsonValue } from './json.js';
 import {
+  cancelOutcomeForReceipt,
   decodeLookupOutput,
+  isCancelState,
+  isTerminalCancelState,
   REQUESTER_ID_PATTERN,
   TASK_ID_PATTERN,
   type Receipt,
@@ -199,14 +210,22 @@ function assertClientDigest(value: unknown, field: string): asserts value is str
   }
 }
 
-/** Map a receipt onto the local lifecycle state it proves. */
+/**
+ * Map a receipt onto the local lifecycle state it proves.
+ *
+ * `125` and `-9` are the canonical cancellation statuses, so they settle as
+ * `cancelled`; any other exit status ended on its own and settles as
+ * `exited`. `not_found` and `outcome_unknown` remain `unknown` — absence
+ * of a receipt is never evidence that a task did not run.
+ */
 export function stateForReceipt(receipt: Receipt): RequestState {
   switch (receipt.state) {
     case 'exited':
-      return 'exited';
+      return cancelOutcomeForReceipt(receipt) === 'cancelled' ? 'cancelled' : 'exited';
     case 'dispatch_denied':
       return 'failed';
     case 'not_found':
+    case 'outcome_unknown':
       return 'unknown';
     default:
       return 'running';
@@ -363,8 +382,13 @@ export class DefaultPeerClient implements PeerClient {
         `Persisted checkpoint for '${input.artifactId}' belongs to a different artifact digest`,
       );
     }
-    const resumedFrom = checkpoint?.offset ?? 0;
     const expectedTotal = input.totalBytes ?? checkpoint?.totalBytes;
+    // A checkpoint that already covers the whole artifact cannot be resumed:
+    // the peer would have to answer with an empty chunk. Re-read from zero so
+    // the digest check still proves the bytes that were delivered earlier.
+    const completed =
+      checkpoint !== undefined && expectedTotal !== undefined && checkpoint.offset >= expectedTotal;
+    const resumedFrom = completed ? 0 : (checkpoint?.offset ?? 0);
 
     const chunks: Buffer[] = [];
     const chunkDigests: string[] = [];
@@ -468,14 +492,30 @@ export class DefaultPeerClient implements PeerClient {
       { requestId, ...(options?.reason === undefined ? {} : { reason: options.reason }) },
       options,
     );
+    if (!isCancelState(ack.state)) {
+      throw new ClientError(
+        'client_protocol_violation',
+        `Peer reported non-canonical cancel state '${ack.state}'`,
+      );
+    }
     const current = (await this.store.read(requestId)) ?? binding;
     await this.store.write({
       ...current,
+      ...(isTerminalCancelState(ack.state) ? { state: 'cancelled' as const } : {}),
       cancellation: { requested: true, requestedAt, acknowledged: ack.accepted },
     });
     return ack;
   }
 
+  /**
+   * Re-read a persisted request and recover its current receipt.
+   *
+   * Recovery never resubmits. A `not_found` receipt after a restart means the
+   * peer holds no record for this identity — the original task may still have
+   * run — so the binding is retained and downgraded to `unknown` for the
+   * caller to surface, which keeps a lost receipt from turning into a second
+   * execution under the same grant.
+   */
   async recover(requestId: string, options?: CallOptions): Promise<RecoveredRequest | null> {
     this.#assertOpen();
     assertClientRequestId(requestId);
@@ -483,7 +523,11 @@ export class DefaultPeerClient implements PeerClient {
     const binding = await this.store.read(requestId);
     if (binding === null) return null;
     const receipt = await this.lookupReceipt(requestId, options);
-    return { binding, receipt };
+    const state = stateForReceipt(receipt);
+    if (state === binding.state) return { binding, receipt };
+    const updated: RequestBinding = { ...binding, state };
+    await this.store.write(updated);
+    return { binding: updated, receipt };
   }
 
   async close(): Promise<void> {

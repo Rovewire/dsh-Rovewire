@@ -18,6 +18,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -35,6 +36,23 @@ const CHUNK_BYTES = 1000;
 const EVENT_COUNT = 5;
 /** Exit code used to simulate a crash. */
 const CRASH_EXIT_CODE = 7;
+
+/**
+ * Exit status recorded for a cancelled task.
+ *
+ * 125 is the canonical cooperative-stop code from `lookup-receipts-v1.json`;
+ * the fixture never reports the shell's ad-hoc `130`. Tests that need the
+ * signal path set `MOCK_PEER_CANCEL_EXIT=-9`.
+ */
+const CANCEL_EXIT_CODE = (() => {
+  const raw = process.env.MOCK_PEER_CANCEL_EXIT;
+  if (raw === undefined) return 125;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < -2_147_483_648 || parsed > 2_147_483_647) {
+    throw new Error(`MOCK_PEER_CANCEL_EXIT must be a signed 32-bit integer, got '${raw}'`);
+  }
+  return parsed;
+})();
 
 interface StoredEvent {
   cursor: string;
@@ -55,9 +73,14 @@ interface StoredState {
 const argv = process.argv.slice(2);
 const stateIndex = argv.indexOf('--state');
 const statePath = stateIndex >= 0 ? argv[stateIndex + 1] : undefined;
+const listenIndex = argv.indexOf('--listen');
+const listenAddress = listenIndex >= 0 ? argv[listenIndex + 1] : undefined;
 
 const state: StoredState = loadState();
-const output = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
+/** Frame sink; stdio by default, one socket per connection in `--listen` mode. */
+let emit: (line: string) => void = (line) => {
+  process.stdout.write(line);
+};
 
 function loadState(): StoredState {
   if (statePath === undefined) return { requests: {} };
@@ -79,7 +102,7 @@ function persist(): void {
 }
 
 function send(frame: unknown): void {
-  process.stdout.write(`${JSON.stringify(frame)}\n`);
+  emit(`${JSON.stringify(frame)}\n`);
 }
 
 function reply(id: string, body: unknown): void {
@@ -212,7 +235,7 @@ function cancel(id: string, body: Record<string, unknown>): void {
   if (requestId === undefined) return;
   const stored = state.requests[requestId];
   if (stored !== undefined) {
-    stored.exitCode = 130;
+    stored.exitCode = CANCEL_EXIT_CODE;
     persist();
   }
   reply(id, { requestId, accepted: true, state: 'cancelling' });
@@ -301,7 +324,7 @@ async function handle(frame: Record<string, unknown>): Promise<void> {
   }
 }
 
-output.on('line', (line) => {
+function dispatch(line: string): void {
   if (line.trim().length === 0) return;
   let parsed: unknown;
   try {
@@ -310,8 +333,27 @@ output.on('line', (line) => {
     return;
   }
   void handle(asRecord(parsed));
-});
+}
 
-output.on('close', () => {
-  process.exit(0);
-});
+if (listenAddress === undefined) {
+  const output = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
+  output.on('line', dispatch);
+  output.on('close', () => {
+    process.exit(0);
+  });
+} else {
+  // `--listen host:port` serves the same frames over one TCP connection, so the
+  // relay-probe adapter can be exercised without an Android device.
+  const separator = listenAddress.lastIndexOf(':');
+  const host = separator < 0 ? '127.0.0.1' : listenAddress.slice(0, separator);
+  const port = Number(listenAddress.slice(separator + 1));
+  const server = createServer((socket: Socket) => {
+    emit = (line) => socket.write(line);
+    const lines = createInterface({ input: socket, crlfDelay: Number.POSITIVE_INFINITY });
+    lines.on('line', dispatch);
+    socket.on('error', () => undefined);
+  });
+  server.listen(port, host, () => {
+    process.stderr.write(`mock-peer listening on ${host}:${String((server.address() as { port: number }).port)}\n`);
+  });
+}
