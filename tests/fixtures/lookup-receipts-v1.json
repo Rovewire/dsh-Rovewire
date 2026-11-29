@@ -1,0 +1,27 @@
+{
+  "task": "f7d1fac3-7e81-41fd-afeb-b47daf02639e",
+  "receipts": {
+    "success": "f7d1fac3-7e81-41fd-afeb-b47daf02639e 0",
+    "failure": "f7d1fac3-7e81-41fd-afeb-b47daf02639e 17",
+    "cooperativeStopExit": "f7d1fac3-7e81-41fd-afeb-b47daf02639e 125",
+    "signal": "f7d1fac3-7e81-41fd-afeb-b47daf02639e -9",
+    "running": "f7d1fac3-7e81-41fd-afeb-b47daf02639e running",
+    "uncertain": "f7d1fac3-7e81-41fd-afeb-b47daf02639e outcome_unknown",
+    "denied": "f7d1fac3-7e81-41fd-afeb-b47daf02639e dispatch_denied"
+  },
+  "invalidReceipts": [
+    "f7d1fac3-7e81-41fd-afeb-b47daf02639e 01",
+    "f7d1fac3-7e81-41fd-afeb-b47daf02639e -0",
+    "f7d1fac3-7e81-41fd-afeb-b47daf02639e +1",
+    "f7d1fac3-7e81-41fd-afeb-b47daf02639e 2147483648",
+    "f7d1fac3-7e81-41fd-afeb-b47daf02639e -2147483649",
+    "f7d1fac3-7e81-41fd-afeb-b47daf02639e 1e2",
+    "f7d1fac3-7e81-41fd-afeb-b47daf02639e 1.0",
+    "f7d1fac3-7e81-41fd-afeb-b47daf02639e cancelled",
+    "f7d1fac3-7e81-41fd-afeb-b47daf02639e stop_requested",
+    "f7d1fac3-7e81-41fd-afeb-b47daf02639e  running",
+    "F7D1FAC3-7E81-41FD-AFEB-B47DAF02639E running",
+    "not_found 0",
+    "not_found extra"
+  ]
+}
