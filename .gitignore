@@ -3,6 +3,7 @@ dist/
 .test-dist/
 coverage/
 native/**/target/
+/bin/relay-probe
 *.tgz
 *.tsbuildinfo
 .env

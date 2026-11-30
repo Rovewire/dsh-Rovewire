@@ -17,6 +17,6 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 output=${1:-"$here/relay-probe"}
 
 CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$LINKER" \
-  cargo build --release --target "$TARGET" --manifest-path "$here/Cargo.toml"
+  cargo build --locked --release --target "$TARGET" --manifest-path "$here/Cargo.toml"
 cp "$here/target/$TARGET/release/relay-probe" "$output"
 echo "built $output"
