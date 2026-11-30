@@ -52,3 +52,6 @@ jobs:
           archive=$(npm pack --silent)
           tar -xOf "$archive" package/bin/relay-probe | cmp - bin/relay-probe
           tar -tf "$archive" package/dist/index.js
+          manifest=$(tar -xOf "$archive" package/package.json)
+          patch=$(node -p 'JSON.parse(process.argv[1]).dsh.bundle.patch' "$manifest")
+          tar -xOf "$archive" "package/${patch#./}" | cmp - cordis.patch.yml

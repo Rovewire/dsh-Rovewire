@@ -289,6 +289,19 @@ test('the Cordis plugin registers ctx.rovewire and releases everything on dispos
   });
 });
 
+test('bundle activation registers the service without starting a peer', async () => {
+  const ctx = new Context();
+  const fiber = ctx.plugin(RovewirePlugin, {});
+  await fiber;
+  try {
+    const service = ctx.get('rovewire') as RovewireConnectionService;
+    assert.equal(service.config.command, fileURLToPath(new URL('../bin/relay-probe', import.meta.url)));
+    assert.equal(service.pid, undefined);
+  } finally {
+    await fiber.dispose();
+  }
+});
+
 test('the plugin refuses an unusable configuration at load time', async () => {
   const ctx = new Context();
   const fiber = ctx.plugin(RovewirePlugin, { command: '' });
