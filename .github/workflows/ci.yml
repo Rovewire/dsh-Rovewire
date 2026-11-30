@@ -50,5 +50,9 @@ jobs:
       - name: Verify package tarball
         run: |
           archive=$(npm pack --silent)
-          tar -xOf "$archive" package/bin/relay-probe | cmp - bin/relay-probe
+          unpacked=$(mktemp -d)
+          tar -xf "$archive" -C "$unpacked" package/bin/relay-probe
+          probe="$unpacked/package/bin/relay-probe"
+          cmp "$probe" bin/relay-probe
+          test "$(stat -c %a "$probe")" = 755
           tar -tf "$archive" package/dist/index.js
