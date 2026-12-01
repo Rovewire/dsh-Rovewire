@@ -1,6 +1,10 @@
 import { access, readFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 
+if (process.platform === 'win32') {
+  throw new Error('Pack the Android probe with Linux npm (including WSL) to preserve its executable mode.');
+}
+
 const probe = new URL('../bin/relay-probe', import.meta.url);
 await access(probe, constants.X_OK);
 const image = await readFile(probe);
