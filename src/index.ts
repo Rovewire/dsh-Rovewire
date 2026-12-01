@@ -14,6 +14,7 @@
  * @module
  */
 
+import { defaultProbePath } from './bridge.js';
 import { Service, type Context, type Plugin } from '@deepseek-ai/cordis';
 import { createPeerClient, type PeerClient } from './client.js';
 import { isInteger, isNonEmptyString, isRecord, isStringArray } from './json.js';
@@ -45,7 +46,7 @@ export type StoreKind = 'cordis-kv' | 'file' | 'memory';
 /** Plugin configuration accepted from the host. */
 export interface Config {
   /** Peer executable to spawn for this connection. */
-  readonly command: string;
+  readonly command?: string;
   readonly args?: readonly string[];
   readonly cwd?: string;
   /** Extra environment entries merged over `process.env`. */
@@ -99,9 +100,9 @@ const BACKEND_NAME_PATTERN = /^[a-z][a-z0-9_]*$/;
  * @returns configuration with defaults applied.
  * @throws {ConfigError} when any field is missing or mistyped.
  */
-export function resolveConfig(config: unknown): ResolvedConfig {
+export function resolveConfig(config: unknown = {}): ResolvedConfig {
   if (!isRecord(config)) throw new ConfigError('Plugin config must be an object');
-  const command = config.command;
+  const command = config.command === undefined ? defaultProbePath() : config.command;
   if (!isNonEmptyString(command)) throw new ConfigError('config.command must be a non-empty string');
   const args = config.args;
   if (args !== undefined && !isStringArray(args)) {
