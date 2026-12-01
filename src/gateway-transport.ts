@@ -1,0 +1,1190 @@
+/**
+ * R1 Gateway transport: the seven Native API operations plus link lifecycle.
+ *
+ * The transport is the only component that knows how a request reaches Core.
+ * It implements the plugin's ConnectionTransport contract, so it can be
+ * injected wherever the R0 stdio probe is used, and it exposes the seven P2B
+ * Native API methods as first-class calls for the session replica.
+ *
+ * ## What is faithful, and what is not
+ *
+ * The Gateway wire is session-scoped: create_session, submit_turn,
+ * events_after, ack_cursor, get_session_snapshot, get_detail and lookup.
+ * R0's six operations are task-scoped, so the two do not line up one to one:
+ *
+ * - negotiate: faithful. The Hello decides the capability set, and the
+ *   requester identity is the authenticated endpoint identity the Gateway
+ *   never repeats inside a frame.
+ * - submit: submit_turn, with session_id and prompt taken from the payload.
+ *   R0 has no session concept, so the adapter refuses to invent one.
+ * - lookupReceipt: lookup, projected onto the canonical receipt grammar.
+ * - resumeEvents: unsupported. Gateway events are session-scoped pulls, and
+ *   acks require a durable replica, so callers use eventsAfter.
+ * - fetchArtifact: unsupported. get_detail returns whole verified content.
+ * - cancel: unsupported. Core does not expose cancellation over the Gateway.
+ *
+ * Unsupported operations fail with a typed unsupported_capability naming the
+ * replacement. Nothing is invented on the wire, and local cancellation intent
+ * is still recorded by the client before the call, so a disconnect is never
+ * read as a cancellation.
+ *
+ * ## Lifecycle
+ *
+ * An owned Gateway is a child process this transport spawned: connect waits
+ * for its length-prefixed readiness object, and dispose closes stdin, waits
+ * for exit and falls back to a bounded kill.
+ *
+ * An attached Gateway belongs to someone else: open() supplies one stream per
+ * RPC and dispose detaches the link without stopping the external process.
+ *
+ * @module
+ */
+
+import { spawn } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
+import { isInteger, isNonEmptyString, isRecord, type JsonValue } from './json.js';
+import {
+  FrameDecoder,
+  FrameReader,
+  GATEWAY_CAPABILITIES,
+  GATEWAY_CAPABILITY_NATIVE_API,
+  GATEWAY_CAPABILITY_SESSION_PULL,
+  GATEWAY_PROTOCOL,
+  GATEWAY_PROTOCOL_VERSIONS,
+  GatewayError,
+  HELLO_FRAME_LIMIT,
+  MAX_BATCH_ENTRIES,
+  MAX_OUTSTANDING_PULLS,
+  MAX_RPC_IN_FLIGHT,
+  MIN_BATCH_ENTRIES,
+  REPLY_FRAME_LIMIT,
+  REQUEST_FRAME_LIMIT,
+  asGatewayError,
+  decodeHelloAck,
+  decodeReply,
+  encodeGatewayFrame,
+  encodeHello,
+  encodeRequest,
+  isDetailRef,
+  isGatewayError,
+  isSessionId,
+  parseCoreSession,
+  parseEventBatch,
+  parseLookup,
+  parseSessionSnapshot,
+  parseTurnOutcome,
+  type CoreSession,
+  type EventBatch,
+  type LookupResult,
+  type SessionSnapshot,
+  type TurnOutcome,
+} from './gateway-wire.js';
+import { formatLookupOutput, type Receipt } from './receipts.js';
+import type {
+  CallOptions,
+  CancelAck,
+  ConnectionTransport,
+  EventStream,
+  FetchArtifactInput,
+  LookupAck,
+  LookupInput as R0LookupInput,
+  NegotiateAck,
+  NegotiateInput,
+  ResumeInput,
+  SubmitAck,
+  SubmitInput,
+} from './transport.js';
+
+/** Default per-call timeout, in milliseconds. */
+export const DEFAULT_GATEWAY_TIMEOUT_MS = 15_000;
+/** Default time allowed for spawn plus Hello, in milliseconds. */
+export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+/** Default grace period before an owned Gateway is force-killed. */
+export const DEFAULT_GATEWAY_SHUTDOWN_MS = 2_000;
+
+/** One bidirectional stream pair supplied by an attached Gateway. */
+export interface GatewayStreams {
+  /** Bytes arriving from the Gateway. */
+  readonly readable: Readable;
+  /** Bytes sent to the Gateway. */
+  readonly writable: Writable;
+}
+
+/** Attachment hook for a Gateway somebody else owns. */
+export interface GatewayAttach {
+  /** Identity of the authenticated remote endpoint, when known. */
+  readonly identity?: string;
+  /** Open one bidirectional stream for one RPC. */
+  open(): Promise<GatewayStreams>;
+  /** Detach this link without stopping the external Gateway. */
+  dispose?(): Promise<void>;
+}
+
+/** How to reach a Gateway: an owned process or an attached endpoint. */
+export interface GatewayTransportOptions {
+  /** Executable that bridges to a Gateway over length-prefixed stdio frames. */
+  readonly gatewayCommand?: string;
+  readonly gatewayArgs?: readonly string[];
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  /** Attached endpoint; mutually exclusive with gatewayCommand. */
+  readonly attach?: GatewayAttach;
+  /** Authenticated endpoint identity; receipts are addressed to it. */
+  readonly identity?: string;
+  /** Capabilities to require during the Hello. */
+  readonly capabilities?: readonly string[];
+  readonly requestTimeoutMs?: number;
+  readonly connectTimeoutMs?: number;
+  readonly shutdownTimeoutMs?: number;
+  /** Simultaneous RPCs one link may carry. */
+  readonly maxPendingCalls?: number;
+  /** Bounded write queue in front of an owned Gateway. */
+  readonly maxWriteQueue?: number;
+  /** Nonempty outstanding pull slots one link may hold. */
+  readonly maxOutstandingPulls?: number;
+  readonly onDiagnostic?: (line: string) => void;
+}
+
+/** Per-call controls understood by every Gateway operation. */
+export interface GatewayCallOptions {
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
+/** Negotiated link facts. */
+export interface GatewaySessionInfo {
+  readonly revision: string;
+  readonly capabilities: readonly string[];
+  readonly identity: string | undefined;
+  /** Address an owned Gateway announced during readiness, when it did. */
+  readonly address: string | undefined;
+}
+
+/** create_session input. */
+export interface CreateSessionInput {
+  /** Core idempotency key; replaying a request must reuse it verbatim. */
+  readonly requestId: string;
+  readonly workspaceId: string;
+  /** Profile JSON text, forwarded unchanged so a replay stays idempotent. */
+  readonly profileJson: string;
+}
+
+/** submit_turn input. */
+export interface SubmitTurnInput {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly prompt: string;
+}
+
+/** events_after input. */
+export interface EventsAfterInput {
+  readonly sessionId: string;
+  readonly savedCursor: number;
+  readonly maxEntries?: number;
+}
+
+/** ack_cursor input. */
+export interface AckCursorInput {
+  readonly sessionId: string;
+  readonly cursor: number;
+}
+
+/** get_session_snapshot input. */
+export interface SessionSnapshotInput {
+  readonly sessionId: string;
+}
+
+/** get_detail input. */
+export interface DetailInput {
+  readonly sessionId: string;
+  readonly detailRef: string;
+}
+
+/** Verified content returned by get_detail. */
+export interface DetailPayload {
+  readonly content: string;
+}
+
+/** lookup input. */
+export interface GatewayLookupInput {
+  readonly requestId: string;
+}
+
+/** Link state machine. */
+export type GatewayTransportState = 'idle' | 'connecting' | 'ready' | 'disconnected' | 'closed';
+
+/** One frame exchange with an endpoint. */
+interface GatewayEndpoint {
+  readonly owned: boolean;
+  readonly identity: string | undefined;
+  readonly address: string | undefined;
+  exchange(text: string, limit: number, options: { timeoutMs: number; signal?: AbortSignal }): Promise<string>;
+  dispose(): Promise<void>;
+  readonly closed: boolean;
+}
+
+/** Request identity: printable and space-free, as Core keys it. */
+const REQUEST_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+/** Workspace identity shape. */
+const WORKSPACE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+function assertRequestKey(value: unknown, field: string): asserts value is string {
+  if (typeof value !== 'string' || !REQUEST_KEY_PATTERN.test(value)) {
+    throw new GatewayError('ingress_rejected', "'" + field + "' must be a printable request key");
+  }
+}
+
+function assertWorkspace(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || !WORKSPACE_PATTERN.test(value)) {
+    throw new GatewayError('ingress_rejected', "'workspaceId' must be a printable workspace identity");
+  }
+}
+
+function abortError(signal: AbortSignal | undefined, label: string): GatewayError | undefined {
+  if (signal?.aborted !== true) return undefined;
+  return new GatewayError('aborted', label + ' was aborted');
+}
+
+/** Read the announced address out of a readiness object, when it carries one. */
+function readAddress(frame: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(frame);
+    if (!isRecord(parsed)) return undefined;
+    const address = parsed.address ?? parsed.endpoint ?? parsed.endpoint_address;
+    return typeof address === 'string' && address.length > 0 ? address : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Write one frame, close the request direction, and read exactly one reply. */
+async function readStreamFrame(
+  streams: GatewayStreams,
+  text: string,
+  limit: number,
+  options: { timeoutMs: number; signal?: AbortSignal },
+): Promise<string> {
+  const bytes = encodeGatewayFrame(text, REQUEST_FRAME_LIMIT);
+  const reader = new FrameReader(limit);
+  return await new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const cleanup = (): void => {
+      streams.readable.removeListener('data', onData);
+      streams.readable.removeListener('end', onEnd);
+      streams.readable.removeListener('error', onError);
+      streams.writable.removeListener('error', onWriteError);
+      if (timer !== undefined) clearTimeout(timer);
+      if (options.signal !== undefined) options.signal.removeEventListener('abort', onAbort);
+    };
+    const succeed = (frame: string): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(frame);
+    };
+    const fail = (error: GatewayError): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    function onData(chunk: Buffer | string): void {
+      try {
+        const frame = reader.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+        if (frame !== undefined) succeed(frame);
+      } catch (error) {
+        fail(asGatewayError(error));
+        streams.readable.destroy();
+      }
+    }
+    function onEnd(): void {
+      try {
+        reader.finish();
+      } catch (error) {
+        fail(asGatewayError(error));
+        return;
+      }
+      fail(new GatewayError('invalid_message', 'Gateway stream ended without a frame'));
+    }
+    function onError(error: Error): void {
+      fail(new GatewayError('disconnected', 'Gateway stream failed: ' + error.message, { cause: error }));
+    }
+    function onWriteError(error: Error): void {
+      fail(new GatewayError('disconnected', 'Cannot write Gateway frame: ' + error.message, { cause: error }));
+    }
+    function onAbort(): void {
+      fail(new GatewayError('aborted', 'Gateway call was aborted'));
+      streams.readable.destroy();
+    }
+    const timer =
+      options.timeoutMs > 0
+        ? setTimeout(() => {
+            fail(new GatewayError('timeout', 'Gateway call timed out after ' + options.timeoutMs + 'ms'));
+            streams.readable.destroy();
+          }, options.timeoutMs)
+        : undefined;
+    timer?.unref();
+    if (options.signal !== undefined) options.signal.addEventListener('abort', onAbort, { once: true });
+    streams.readable.on('data', onData);
+    streams.readable.on('end', onEnd);
+    streams.readable.on('error', onError);
+    streams.writable.on('error', onWriteError);
+    streams.writable.end(Buffer.from(bytes), (error?: Error | null) => {
+      if (error !== null && error !== undefined) {
+        fail(new GatewayError('disconnected', 'Cannot write Gateway frame: ' + error.message, { cause: error }));
+      }
+    });
+  });
+}
+
+/**
+ * Attached endpoint: one fresh stream per RPC, as the wire prescribes.
+ *
+ * Nothing about the external Gateway is owned here, so dispose only detaches.
+ */
+class AttachedExchange implements GatewayEndpoint {
+  readonly #attach: GatewayAttach;
+  readonly #onLost: (error: GatewayError) => void;
+  #closed = false;
+
+  constructor(attach: GatewayAttach, onLost: (error: GatewayError) => void) {
+    this.#attach = attach;
+    this.#onLost = onLost;
+  }
+
+  get owned(): boolean {
+    return false;
+  }
+
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  get identity(): string | undefined {
+    return this.#attach.identity;
+  }
+
+  get address(): string | undefined {
+    return undefined;
+  }
+
+  async exchange(
+    text: string,
+    limit: number,
+    options: { timeoutMs: number; signal?: AbortSignal },
+  ): Promise<string> {
+    if (this.#closed) throw new GatewayError('disconnected', 'Gateway link is closed');
+    const abort = abortError(options.signal, 'Gateway call');
+    if (abort !== undefined) throw abort;
+    let streams: GatewayStreams;
+    try {
+      streams = await this.#attach.open();
+    } catch (error) {
+      throw asGatewayError(error);
+    }
+    try {
+      return await readStreamFrame(streams, text, limit, options);
+    } catch (error) {
+      const failure = asGatewayError(error);
+      if (failure.code === 'disconnected' && !this.#closed) this.#onLost(failure);
+      throw failure;
+    }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    const dispose = this.#attach.dispose;
+    if (dispose !== undefined) {
+      try {
+        await dispose();
+      } catch {
+        // Detaching is best effort: the external Gateway owes us nothing.
+      }
+    }
+  }
+}
+
+interface OwnedWaiter {
+  resolve: (frame: string) => void;
+  reject: (error: Error) => void;
+}
+
+/**
+ * Owned Gateway child process speaking length-prefixed frames on stdio.
+ *
+ * The single pipe serializes calls: requests are written in order and replies
+ * arrive in order, so the endpoint keeps a FIFO of waiters and a bounded write
+ * queue. Readiness is the first frame the child writes.
+ */
+class OwnedExchange implements GatewayEndpoint {
+  readonly #options: GatewayTransportOptions;
+  readonly #onLost: (error: GatewayError) => void;
+  #child: ChildProcessWithoutNullStreams | undefined;
+  #waiters: OwnedWaiter[] = [];
+  #decoder = new FrameDecoder(REPLY_FRAME_LIMIT);
+  #queue = 0;
+  #closed = false;
+  #lost: GatewayError | undefined;
+  #address: string | undefined;
+  #ready: { resolve: () => void; reject: (error: Error) => void } | undefined;
+  #readyDone = false;
+
+  constructor(options: GatewayTransportOptions, onLost: (error: GatewayError) => void) {
+    this.#options = options;
+    this.#onLost = onLost;
+  }
+
+  get owned(): boolean {
+    return true;
+  }
+
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  get identity(): string | undefined {
+    return this.#options.identity;
+  }
+
+  get address(): string | undefined {
+    return this.#address;
+  }
+
+  get pid(): number | undefined {
+    return this.#child?.pid;
+  }
+
+  /** Spawn the child and consume its readiness frame. */
+  async start(timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    const command = this.#options.gatewayCommand;
+    if (command === undefined || command.trim().length === 0) {
+      throw new GatewayError('gateway_unavailable', 'No Gateway command is configured');
+    }
+    const abort = abortError(signal, 'Gateway connect');
+    if (abort !== undefined) throw abort;
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(command, [...(this.#options.gatewayArgs ?? [])], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        ...(this.#options.cwd === undefined ? {} : { cwd: this.#options.cwd }),
+        ...(this.#options.env === undefined ? {} : { env: { ...process.env, ...this.#options.env } }),
+      });
+    } catch (error) {
+      throw new GatewayError('gateway_unavailable', 'Cannot spawn Gateway: ' + String(error), { cause: error });
+    }
+    this.#child = child;
+    child.stdout.on('data', (chunk: Buffer) => this.#onStdout(chunk));
+    child.stderr.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString('utf8').split(/\r?\n/)) {
+        const trimmed = line.trimEnd();
+        if (trimmed.length > 0) this.#options.onDiagnostic?.(trimmed);
+      }
+    });
+    child.on('error', (error: Error) => {
+      this.#markLost('Gateway process failed: ' + error.message);
+    });
+    child.on('exit', (code, signal2) => {
+      this.#markLost('Gateway process exited (code=' + String(code) + ', signal=' + String(signal2) + ')');
+    });
+    child.stdin.on('error', (error: Error) => {
+      this.#options.onDiagnostic?.('Gateway stdin error: ' + error.message);
+    });
+    await this.#awaitReady(timeoutMs, signal);
+  }
+
+  async exchange(
+    text: string,
+    limit: number,
+    options: { timeoutMs: number; signal?: AbortSignal },
+  ): Promise<string> {
+    if (this.#closed) throw new GatewayError('closed', 'Gateway transport is closed');
+    const lost = this.#lost;
+    if (lost !== undefined) throw lost;
+    const abort = abortError(options.signal, 'Gateway call');
+    if (abort !== undefined) throw abort;
+    const child = this.#child;
+    if (child === undefined) throw new GatewayError('disconnected', 'Gateway process is not running');
+    const maxQueue = this.#options.maxWriteQueue ?? MAX_RPC_IN_FLIGHT;
+    if (this.#queue >= maxQueue) {
+      throw new GatewayError('backpressure', 'Gateway write queue is full (' + String(maxQueue) + ' pending)');
+    }
+    const bytes = encodeGatewayFrame(text, REQUEST_FRAME_LIMIT);
+    this.#queue += 1;
+    try {
+      return await new Promise<string>((resolve, reject) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const entry: OwnedWaiter = {
+          resolve: (frame: string): void => succeed(frame),
+          reject: (error: Error): void => fail(error),
+        };
+        const cleanup = (): void => {
+          if (timer !== undefined) clearTimeout(timer);
+          options.signal?.removeEventListener('abort', onAbort);
+        };
+        const succeed = (frame: string): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          this.#dropWaiter(entry);
+          resolve(frame);
+        };
+        const fail = (error: Error): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          this.#dropWaiter(entry);
+          reject(error);
+        };
+        function onAbort(): void {
+          fail(new GatewayError('aborted', 'Gateway call was aborted'));
+        }
+        if (options.timeoutMs > 0) {
+          timer = setTimeout(() => {
+            fail(new GatewayError('timeout', 'Gateway call timed out after ' + options.timeoutMs + 'ms'));
+          }, options.timeoutMs);
+          timer.unref();
+        }
+        if (options.signal !== undefined) options.signal.addEventListener('abort', onAbort, { once: true });
+        this.#waiters.push(entry);
+        child.stdin.write(Buffer.from(bytes), (error?: Error | null) => {
+          if (error !== null && error !== undefined) {
+            fail(new GatewayError('disconnected', 'Cannot write Gateway frame: ' + error.message, { cause: error }));
+          }
+        });
+      });
+    } finally {
+      this.#queue -= 1;
+    }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#failAll(new GatewayError('closed', 'Gateway transport closed'));
+    const child = this.#child;
+    this.#child = undefined;
+    if (child === undefined) return;
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const grace = this.#options.shutdownTimeoutMs ?? DEFAULT_GATEWAY_SHUTDOWN_MS;
+    const exited = new Promise<void>((resolve) => {
+      child.once('exit', () => resolve());
+    });
+    try {
+      child.stdin.end();
+    } catch {
+      // The child may already have closed its end.
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Already reaped.
+      }
+    }, grace);
+    timer.unref();
+    await exited;
+    clearTimeout(timer);
+  }
+
+  #dropWaiter(waiter: OwnedWaiter): void {
+    const index = this.#waiters.indexOf(waiter);
+    if (index >= 0) this.#waiters.splice(index, 1);
+  }
+
+  #awaitReady(timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    if (this.#readyDone) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              this.#ready = undefined;
+              reject(new GatewayError('timeout', 'Gateway did not announce readiness within ' + String(timeoutMs) + 'ms'));
+            }, timeoutMs)
+          : undefined;
+      timer?.unref();
+      const onAbort = (): void => {
+        this.#ready = undefined;
+        reject(new GatewayError('aborted', 'Gateway connect was aborted'));
+      };
+      if (signal !== undefined) signal.addEventListener('abort', onAbort, { once: true });
+      this.#ready = {
+        resolve: (): void => {
+          if (timer !== undefined) clearTimeout(timer);
+          if (signal !== undefined) signal.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        reject: (error: Error): void => {
+          if (timer !== undefined) clearTimeout(timer);
+          if (signal !== undefined) signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      };
+    });
+  }
+
+  #onStdout(chunk: Buffer): void {
+    let frames: string[];
+    try {
+      frames = this.#decoder.push(chunk);
+    } catch (error) {
+      this.#markLost(asGatewayError(error).message);
+      return;
+    }
+    for (const frame of frames) this.#absorb(frame);
+  }
+
+  #absorb(frame: string): void {
+    if (!this.#readyDone) {
+      this.#readyDone = true;
+      this.#address = readAddress(frame);
+      const ready = this.#ready;
+      this.#ready = undefined;
+      ready?.resolve();
+      return;
+    }
+    const waiter = this.#waiters.shift();
+    if (waiter !== undefined) {
+      waiter.resolve(frame);
+      return;
+    }
+    this.#options.onDiagnostic?.('Discarded unsolicited Gateway frame');
+  }
+
+  #markLost(reason: string): GatewayError {
+    if (this.#lost !== undefined) return this.#lost;
+    const failure = new GatewayError('disconnected', reason);
+    this.#lost = failure;
+    const ready = this.#ready;
+    this.#ready = undefined;
+    ready?.reject(failure);
+    this.#failAll(failure);
+    this.#onLost(failure);
+    return failure;
+  }
+
+  #failAll(error: GatewayError): void {
+    for (const waiter of this.#waiters.splice(0)) waiter.reject(error);
+  }
+}
+
+/**
+ * R1 Gateway transport over an owned child process or an attached endpoint.
+ *
+ * One transport owns at most one live link. Calling connect twice returns the
+ * same session; a lost link fails every pending call with disconnected and
+ * leaves the transport ready for a fresh connect, which is what incremental
+ * reconnect needs.
+ */
+export class GatewayTransport implements ConnectionTransport {
+  readonly #options: GatewayTransportOptions;
+  #endpoint: GatewayEndpoint | undefined;
+  #state: GatewayTransportState = 'idle';
+  #session: GatewaySessionInfo | undefined;
+  #connecting: Promise<GatewaySessionInfo> | undefined;
+  #diagnostics: string[] = [];
+  #closed = false;
+  #inFlight = 0;
+  /** Session -> last cursor of the nonempty batch that holds its pull slot. */
+  readonly #pullSlots = new Map<string, number>();
+
+  constructor(options: GatewayTransportOptions) {
+    if (options.attach !== undefined && options.gatewayCommand !== undefined) {
+      throw new GatewayError(
+        'ingress_rejected',
+        'Configure either gatewayCommand (owned) or attach (attached), not both',
+      );
+    }
+    if (options.attach === undefined && options.gatewayCommand === undefined) {
+      throw new GatewayError('gateway_unavailable', 'Either gatewayCommand or attach must be configured');
+    }
+    this.#options = options;
+  }
+
+  /** Link state. */
+  get state(): GatewayTransportState {
+    return this.#state;
+  }
+
+  /** True when this transport spawned the Gateway process it talks to. */
+  get owned(): boolean {
+    return this.#options.attach === undefined;
+  }
+
+  /** True while the link is negotiated and usable. */
+  get running(): boolean {
+    return this.#state === 'ready' && !this.#closed;
+  }
+
+  /** Negotiated link facts, once connected. */
+  get session(): GatewaySessionInfo | undefined {
+    return this.#session;
+  }
+
+  /** Operating system process id of an owned Gateway, once spawned. */
+  get pid(): number | undefined {
+    const endpoint = this.#endpoint;
+    return endpoint instanceof OwnedExchange ? endpoint.pid : undefined;
+  }
+
+  /** Bounded diagnostic lines, newest last. */
+  diagnostics(): readonly string[] {
+    return [...this.#diagnostics];
+  }
+
+  /** Sessions whose nonempty batch is still unacknowledged. */
+  outstandingPulls(): readonly string[] {
+    return [...this.#pullSlots.keys()];
+  }
+
+  /**
+   * Open the link and negotiate the Hello.
+   *
+   * @throws {GatewayError} on spawn, readiness, negotiation, or Hello failures.
+   */
+  async connect(options?: GatewayCallOptions): Promise<GatewaySessionInfo> {
+    if (this.#closed) throw new GatewayError('closed', 'Gateway transport is closed');
+    const session = this.#session;
+    if (session !== undefined) return session;
+    const inFlight = this.#connecting;
+    if (inFlight !== undefined) return await inFlight;
+    const promise = this.#performConnect(options);
+    this.#connecting = promise;
+    try {
+      return await promise;
+    } finally {
+      if (this.#connecting === promise) this.#connecting = undefined;
+    }
+  }
+
+  /**
+   * Close the current link and keep the transport reusable.
+   *
+   * Pending calls fail with disconnected; the next connect starts a fresh link.
+   */
+  async disconnect(reason = 'Gateway link was disconnected'): Promise<void> {
+    const endpoint = this.#endpoint;
+    this.#endpoint = undefined;
+    this.#session = undefined;
+    this.#pullSlots.clear();
+    if (this.#state === 'ready') this.#state = 'disconnected';
+    if (endpoint !== undefined) {
+      this.#diagnose(reason);
+      await endpoint.dispose();
+    }
+  }
+
+  /** Terminate an owned Gateway or detach an attached one. Idempotent. */
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#state = 'closed';
+    const endpoint = this.#endpoint;
+    this.#endpoint = undefined;
+    this.#session = undefined;
+    this.#pullSlots.clear();
+    if (endpoint !== undefined) await endpoint.dispose();
+  }
+
+  // ---------------------------------------------------------------- native
+
+  /** create_session: idempotent on request_id. */
+  async createSession(input: CreateSessionInput, options?: GatewayCallOptions): Promise<CoreSession> {
+    assertRequestKey(input.requestId, 'requestId');
+    assertWorkspace(input.workspaceId);
+    if (typeof input.profileJson !== 'string') {
+      throw new GatewayError('ingress_rejected', "'profileJson' must be JSON text");
+    }
+    try {
+      JSON.parse(input.profileJson);
+    } catch {
+      throw new GatewayError('ingress_rejected', "'profileJson' must be valid JSON text");
+    }
+    const data = await this.#invoke(
+      'create_session',
+      { request_id: input.requestId, workspace_id: input.workspaceId, profile_json: input.profileJson },
+      options,
+    );
+    return parseCoreSession(data);
+  }
+
+  /** submit_turn: idempotent on request_id. */
+  async submitTurn(input: SubmitTurnInput, options?: GatewayCallOptions): Promise<TurnOutcome> {
+    assertRequestKey(input.requestId, 'requestId');
+    if (!isSessionId(input.sessionId)) {
+      throw new GatewayError('ingress_rejected', "'sessionId' must be a Core session identity");
+    }
+    if (!isNonEmptyString(input.prompt)) {
+      throw new GatewayError('ingress_rejected', "'prompt' must be a non-empty string");
+    }
+    const data = await this.#invoke(
+      'submit_turn',
+      { request_id: input.requestId, session_id: input.sessionId, prompt: input.prompt },
+      options,
+    );
+    return parseTurnOutcome(data);
+  }
+
+  /**
+   * events_after: one bounded pull.
+   *
+   * A nonempty result reserves this session's pull slot until ack_cursor
+   * covers the batch's last cursor, mirroring the Gateway's subscription rule.
+   */
+  async eventsAfter(input: EventsAfterInput, options?: GatewayCallOptions): Promise<EventBatch> {
+    if (!isSessionId(input.sessionId)) {
+      throw new GatewayError('ingress_rejected', "'sessionId' must be a Core session identity");
+    }
+    if (!isInteger(input.savedCursor, 0, Number.MAX_SAFE_INTEGER)) {
+      throw new GatewayError('ingress_rejected', "'savedCursor' must be a non-negative integer");
+    }
+    const held = this.#pullSlots.get(input.sessionId);
+    if (held !== undefined) {
+      throw new GatewayError(
+        'backpressure',
+        'Session ' + input.sessionId + ' still holds an unacknowledged batch at cursor ' + String(held),
+      );
+    }
+    if (this.#pullSlots.size >= (this.#options.maxOutstandingPulls ?? MAX_OUTSTANDING_PULLS)) {
+      throw new GatewayError('backpressure', 'The link holds the maximum number of outstanding pulls');
+    }
+    const requested = input.maxEntries ?? MAX_BATCH_ENTRIES;
+    const maxEntries = Math.min(MAX_BATCH_ENTRIES, Math.max(MIN_BATCH_ENTRIES, requested));
+    const data = await this.#invoke(
+      'events_after',
+      { session_id: input.sessionId, saved_cursor: input.savedCursor, max_entries: maxEntries },
+      options,
+    );
+    const batch = parseEventBatch(data);
+    if (batch.entries.length > maxEntries) {
+      throw new GatewayError(
+        'payload_too_large',
+        'Gateway returned ' + String(batch.entries.length) + ' entries for a ' + String(maxEntries) + ' entry pull',
+        { method: 'events_after' },
+      );
+    }
+    const last = batch.entries.at(-1);
+    if (last !== undefined) this.#pullSlots.set(input.sessionId, last.session_cursor);
+    return batch;
+  }
+
+  /** ack_cursor: advisory bookkeeping that releases the pull slot. */
+  async ackCursor(input: AckCursorInput, options?: GatewayCallOptions): Promise<void> {
+    if (!isSessionId(input.sessionId)) {
+      throw new GatewayError('ingress_rejected', "'sessionId' must be a Core session identity");
+    }
+    if (!isInteger(input.cursor, 0, Number.MAX_SAFE_INTEGER)) {
+      throw new GatewayError('ingress_rejected', "'cursor' must be a non-negative integer");
+    }
+    await this.#invoke('ack_cursor', { session_id: input.sessionId, cursor: input.cursor }, options);
+    const held = this.#pullSlots.get(input.sessionId);
+    if (held !== undefined && input.cursor >= held) this.#pullSlots.delete(input.sessionId);
+  }
+
+  /** get_session_snapshot: one consistent read including the watermark. */
+  async getSessionSnapshot(input: SessionSnapshotInput, options?: GatewayCallOptions): Promise<SessionSnapshot> {
+    if (!isSessionId(input.sessionId)) {
+      throw new GatewayError('ingress_rejected', "'sessionId' must be a Core session identity");
+    }
+    const data = await this.#invoke(
+      'get_session_snapshot',
+      { session_id: input.sessionId },
+      options,
+      REPLY_FRAME_LIMIT,
+    );
+    return parseSessionSnapshot(data);
+  }
+
+  /** get_detail: Core-verified content for one detail reference. */
+  async getDetail(input: DetailInput, options?: GatewayCallOptions): Promise<DetailPayload> {
+    if (!isSessionId(input.sessionId)) {
+      throw new GatewayError('ingress_rejected', "'sessionId' must be a Core session identity");
+    }
+    if (!isDetailRef(input.detailRef)) {
+      throw new GatewayError('ingress_rejected', "'detailRef' must be a detail reference name");
+    }
+    const data = await this.#invoke(
+      'get_detail',
+      { session_id: input.sessionId, detail_ref: input.detailRef },
+      options,
+      REPLY_FRAME_LIMIT,
+    );
+    if (typeof data !== 'string') {
+      throw new GatewayError('invalid_message', "Gateway 'get_detail' data must be a string", {
+        method: 'get_detail',
+      });
+    }
+    return { content: data };
+  }
+
+  /** lookup: idempotency and recovery view of one request identity. */
+  async lookup(input: GatewayLookupInput, options?: GatewayCallOptions): Promise<LookupResult> {
+    assertRequestKey(input.requestId, 'requestId');
+    const data = await this.#invoke('lookup', { request_id: input.requestId }, options);
+    return parseLookup(data);
+  }
+
+  // -------------------------------------------------- ConnectionTransport
+
+  /** Hello-based negotiation; the requester identity comes from the link. */
+  async negotiate(input: NegotiateInput, options?: GatewayCallOptions): Promise<NegotiateAck> {
+    void input;
+    const session = await this.connect(options);
+    const identity = session.identity;
+    if (identity === undefined) {
+      throw new GatewayError(
+        'authentication',
+        'Gateway receipts are addressed to the authenticated endpoint; configure identity to decode them',
+      );
+    }
+    return {
+      protocol: GATEWAY_PROTOCOL,
+      version: GATEWAY_PROTOCOL_VERSIONS[0] ?? 1,
+      capabilities: session.capabilities,
+      requesterId: identity,
+    };
+  }
+
+  /**
+   * R0 submit mapped onto submit_turn.
+   *
+   * The payload must carry session_id and prompt: R0 has no session concept,
+   * so the adapter refuses to guess one.
+   */
+  async submit(input: SubmitInput, options?: CallOptions): Promise<SubmitAck> {
+    const payload = isRecord(input.payload) ? input.payload : {};
+    const sessionId = payload.session_id;
+    const prompt = payload.prompt;
+    if (!isSessionId(sessionId) || !isNonEmptyString(prompt)) {
+      throw new GatewayError('ingress_rejected', 'Gateway submit requires payload.session_id and payload.prompt');
+    }
+    const outcome = await this.submitTurn(
+      { requestId: input.requestId, sessionId, prompt },
+      toGatewayOptions(options),
+    );
+    return { requestId: input.requestId, taskId: outcome.task_id, cursor: '0' };
+  }
+
+  /** R0 lookup mapped onto the canonical receipt grammar. */
+  async lookupReceipt(input: R0LookupInput, options?: CallOptions): Promise<LookupAck> {
+    const identity = this.#options.identity;
+    if (identity === undefined) {
+      throw new GatewayError(
+        'authentication',
+        'Gateway receipts are addressed to the authenticated endpoint; configure identity to decode them',
+      );
+    }
+    const result = await this.lookup({ requestId: input.requestId }, toGatewayOptions(options));
+    return { receipt: formatLookupOutput(identity, receiptForLookup(result)) };
+  }
+
+  /** R0 streams have no Gateway equivalent; pulls are session-scoped. */
+  async resumeEvents(input: ResumeInput, options?: CallOptions): Promise<EventStream> {
+    void input;
+    void options;
+    throw new GatewayError(
+      'unsupported_capability',
+      'Gateway events are session-scoped; use eventsAfter with a session identity',
+    );
+  }
+
+  /** R0 artifacts have no Gateway equivalent; get_detail returns whole content. */
+  async fetchArtifact(input: FetchArtifactInput, options?: CallOptions): Promise<never> {
+    void input;
+    void options;
+    throw new GatewayError(
+      'unsupported_capability',
+      'The Gateway wire has no chunked artifact API; use getDetail for verified content',
+    );
+  }
+
+  /** Core does not expose cancellation over the Gateway; intent stays local. */
+  async cancel(input: { requestId: string; reason?: string }, options?: CallOptions): Promise<CancelAck> {
+    void input;
+    void options;
+    throw new GatewayError(
+      'unsupported_capability',
+      'The Gateway wire has no cancel method; cancellation intent remains local',
+    );
+  }
+
+  /** Low-level escape hatch used by diagnostics and tests. */
+  async request(op: string, body: Record<string, JsonValue>, options?: CallOptions): Promise<JsonValue> {
+    return await this.#invoke(op, body, toGatewayOptions(options));
+  }
+
+  // ------------------------------------------------------------- internals
+
+  async #performConnect(options: GatewayCallOptions | undefined): Promise<GatewaySessionInfo> {
+    this.#state = 'connecting';
+    const timeoutMs = this.#options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    let endpoint: GatewayEndpoint;
+    try {
+      endpoint = await this.#createEndpoint(timeoutMs, options?.signal);
+    } catch (error) {
+      this.#state = 'disconnected';
+      throw asGatewayError(error);
+    }
+    this.#endpoint = endpoint;
+    const offered = this.#options.capabilities ?? GATEWAY_CAPABILITIES;
+    try {
+      const helloText = await endpoint.exchange(encodeHello(offered), HELLO_FRAME_LIMIT, {
+        timeoutMs,
+        ...(options?.signal === undefined ? {} : { signal: options.signal }),
+      });
+      const ack = decodeHelloAck(helloText, offered);
+      const session: GatewaySessionInfo = {
+        revision: ack.revision,
+        capabilities: ack.capabilities,
+        identity: endpoint.identity ?? this.#options.identity,
+        address: endpoint.address,
+      };
+      this.#session = session;
+      this.#state = 'ready';
+      this.#diagnose(
+        'link ready (revision=' + ack.revision + ', capabilities=' + ack.capabilities.join(',') + ')',
+      );
+      return session;
+    } catch (error) {
+      this.#endpoint = undefined;
+      this.#state = 'disconnected';
+      await endpoint.dispose();
+      throw asGatewayError(error);
+    }
+  }
+
+  async #createEndpoint(timeoutMs: number, signal?: AbortSignal): Promise<GatewayEndpoint> {
+    const attach = this.#options.attach;
+    if (attach !== undefined) {
+      if (attach.identity !== undefined && attach.identity.length === 0) {
+        throw new GatewayError('ingress_rejected', 'attach.identity must be a non-empty identity');
+      }
+      return new AttachedExchange(attach, (error) => this.#onLinkLost(error));
+    }
+    const owned = new OwnedExchange(this.#options, (error) => this.#onLinkLost(error));
+    try {
+      await owned.start(timeoutMs, signal);
+    } catch (error) {
+      await owned.dispose();
+      throw error;
+    }
+    return owned;
+  }
+
+  #onLinkLost(error: GatewayError): void {
+    this.#diagnose('link lost: ' + error.message);
+    if (this.#state === 'closed') return;
+    this.#state = 'disconnected';
+    this.#session = undefined;
+    this.#pullSlots.clear();
+    if (this.#endpoint instanceof OwnedExchange) this.#endpoint = undefined;
+  }
+
+  async #invoke(
+    method: string,
+    fields: Record<string, JsonValue>,
+    options: GatewayCallOptions | undefined,
+    limit = REPLY_FRAME_LIMIT,
+  ): Promise<JsonValue> {
+    if (this.#closed) throw new GatewayError('closed', 'Gateway transport is closed');
+    const max = this.#options.maxPendingCalls ?? MAX_RPC_IN_FLIGHT;
+    if (this.#inFlight >= max) {
+      throw new GatewayError('backpressure', 'Gateway link already carries ' + String(max) + ' calls');
+    }
+    // The slot is reserved before the first await so the bound is strict even
+    // when several callers start in the same tick.
+    this.#inFlight += 1;
+    try {
+      const session = await this.connect(options);
+      if (!session.capabilities.includes(GATEWAY_CAPABILITY_NATIVE_API)) {
+        throw new GatewayError('unsupported_capability', 'The negotiated link does not offer native_api', {
+          method,
+        });
+      }
+      if (
+        (method === 'events_after' || method === 'ack_cursor') &&
+        !session.capabilities.includes(GATEWAY_CAPABILITY_SESSION_PULL)
+      ) {
+        throw new GatewayError('unsupported_capability', 'The negotiated link does not offer session_pull', {
+          method,
+        });
+      }
+      const endpoint = this.#endpoint;
+      if (endpoint === undefined) throw new GatewayError('disconnected', 'Gateway link is not connected', { method });
+      const timeoutMs = options?.timeoutMs ?? this.#options.requestTimeoutMs ?? DEFAULT_GATEWAY_TIMEOUT_MS;
+      const reply = await endpoint.exchange(encodeRequest(method, fields), limit, {
+        timeoutMs,
+        ...(options?.signal === undefined ? {} : { signal: options.signal }),
+      });
+      return decodeReply(reply, method);
+    } catch (error) {
+      throw asGatewayError(error, method);
+    } finally {
+      this.#inFlight -= 1;
+    }
+  }
+
+  #diagnose(line: string): void {
+    this.#diagnostics.push(line);
+    if (this.#diagnostics.length > 200) this.#diagnostics.shift();
+    this.#options.onDiagnostic?.(line);
+  }
+}
+
+function toGatewayOptions(options: CallOptions | undefined): GatewayCallOptions | undefined {
+  if (options === undefined) return undefined;
+  return {
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+  };
+}
+
+/**
+ * Project one lookup record onto the canonical R0 receipt grammar.
+ *
+ * Cancelled and failed turns have no process exit status on the Gateway wire,
+ * so they project onto the canonical cancellation and failure codes the
+ * receipt vectors already define. Anything unrecognized stays outcome_unknown
+ * rather than being guessed into success.
+ */
+export function receiptForLookup(result: LookupResult): Receipt {
+  if (result.kind === 'not_found') return { state: 'not_found' };
+  const record = result.record ?? {};
+  const taskId = record.task_id;
+  if (typeof taskId !== 'string') {
+    throw new GatewayError('protocol_error', 'Lookup record carries no task identity', { method: 'lookup' });
+  }
+  const exitCode = record.exit_code;
+  if (isInteger(exitCode, -2147483648, 2147483647)) {
+    return { state: 'exited', taskId, exitCode };
+  }
+  const state = String(record.state ?? record.outcome ?? '');
+  switch (state) {
+    case 'running':
+    case 'queued':
+      return { state: 'running', taskId };
+    case 'completed':
+      return { state: 'exited', taskId, exitCode: 0 };
+    case 'failed':
+    case 'dispatch_denied':
+      return { state: 'exited', taskId, exitCode: 1 };
+    case 'cancelled':
+      return { state: 'exited', taskId, exitCode: 125 };
+    default:
+      return { state: 'outcome_unknown', taskId };
+  }
+}
+
+/**
+ * Create an R1 Gateway transport.
+ *
+ * @param options - owned command or attached endpoint, bounds, and diagnostics.
+ */
+export function createGatewayTransport(options: GatewayTransportOptions): GatewayTransport {
+  return new GatewayTransport(options);
+}
+
+export { GatewayError, isGatewayError };
