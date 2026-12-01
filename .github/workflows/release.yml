@@ -53,6 +53,12 @@ jobs:
             }
           ' "$npm_ver"
 
+      - name: Build Android relay probe
+        run: |
+          rustup target add x86_64-linux-android
+          mkdir -p bin
+          sh native/relay-probe/build.sh bin/relay-probe
+
       - name: Verify package before staging
         run: |
           npm ci

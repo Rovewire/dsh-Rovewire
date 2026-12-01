@@ -95,7 +95,7 @@ The plugin registers a `ctx.rovewire` service exposing `client` (a `PeerClient`)
 
 On Android, `createRelayProbeTransport({ relay: '127.0.0.1:19301' })` spawns the packaged `bin/relay-probe` instead of a bare peer. Build, packaging, and `adb reverse` steps are in [docs/r0-probe-bridge.md](docs/r0-probe-bridge.md).
 
-Configuration: `command` (required), `args`, `cwd`, `env`, `storage` (`auto` | `memory` | `file` | `cordis-kv`), `storagePath`, `backendName`, `requesterId`, `requestTimeoutMs`, `capabilities`. `auto` prefers the host KV backend, then `storagePath`, then memory.
+Configuration: `command` (defaults to the packaged Android x86_64 probe), `args`, `cwd`, `env`, `storage` (`auto` | `memory` | `file` | `cordis-kv`), `storagePath`, `backendName`, `requesterId`, `requestTimeoutMs`, `capabilities`. `auto` prefers the host KV backend, then `storagePath`, then memory.
 
 ## Scripts
 

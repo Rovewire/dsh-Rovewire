@@ -29,9 +29,16 @@
       "default": "./dist/index.js"
     }
   },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "files": [
+    "cordis.patch.yml",
     "dist",
     "bin",
+    "scripts/verify-package-inputs.mjs",
     "README.md",
     "LICENSE"
   ],
@@ -43,6 +50,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "test": "tsc -p tsconfig.test.json && node --test .test-dist/tests/**/*.test.js",
+    "prepack": "node scripts/verify-package-inputs.mjs",
     "prepublishOnly": "npm run clean && npm run typecheck && npm test && npm run build"
   },
   "peerDependencies": {

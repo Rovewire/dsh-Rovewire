@@ -1,0 +1,3 @@
+- insert:
+    - id: rovewire-connection
+      name: '@rovewire-labs/dsh-rovewire'

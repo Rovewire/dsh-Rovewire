@@ -27,6 +27,8 @@ Ensure 2FA (`auth-and-writes`) is enabled on your npm account and that maintaine
 Because npm Trusted Publisher and Staged Publishing settings live on an existing package's settings page, publish an initial version once using interactive maintainer authentication (2FA):
 
 ```bash
+mkdir -p bin
+sh native/relay-probe/build.sh bin/relay-probe
 npm version 0.0.1 --no-git-tag-version
 npm publish --access public
 ```
