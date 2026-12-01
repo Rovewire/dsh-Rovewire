@@ -65,11 +65,11 @@ export const MAX_RPC_IN_FLIGHT = 8;
  *
  * They are reproduced verbatim, including the 'roverire' spelling, because the
  * replica fixtures are the conformance source and the Gateway forwards Core
- * values unchanged.
+ * values unchanged. The snapshot reply has no schema tag of its own; only the
+ * Session record inside it carries one.
  */
 export const SESSION_SCHEMA = 'roverire.session.v1';
 export const SESSION_EVENT_SCHEMA = 'roverire.session-event.v1';
-export const SESSION_SNAPSHOT_SCHEMA = 'roverire.session-snapshot.v1';
 
 /**
  * Failure classes a Gateway call can surface.
@@ -78,9 +78,16 @@ export const SESSION_SNAPSHOT_SCHEMA = 'roverire.session-snapshot.v1';
  * disconnected, timeout, authentication, grant_denied, stale_cursor,
  * unsupported_capability, gateway_unavailable, revoked, ingress_rejected.
  * The rest are wire-level bounds (backpressure, payload_too_large,
- * invalid_message), Core's own outcomes (not_found, idempotency_conflict,
+ * invalid_request), Core's own outcomes (not_found, conflict,
  * execution_failed), and local verdicts (integrity_error, protocol_error,
  * closed, aborted, busy, remote_error).
+ *
+ * Two of them exist only locally. revoked is a wire code of its own, kept
+ * distinct from grant_denied on purpose: a client must be able to tell "never
+ * allowed" from "withdrawn after the fact". ingress_rejected is never sent to
+ * a peer: Core and the Gateway map a rejected ingress identity to
+ * execution_failed, so this code only marks a request this client refused
+ * before it reached the wire.
  */
 export type GatewayErrorCode =
   | 'disconnected'
@@ -94,9 +101,9 @@ export type GatewayErrorCode =
   | 'ingress_rejected'
   | 'backpressure'
   | 'payload_too_large'
-  | 'invalid_message'
+  | 'invalid_request'
   | 'not_found'
-  | 'idempotency_conflict'
+  | 'conflict'
   | 'execution_failed'
   | 'integrity_error'
   | 'protocol_error'
@@ -113,7 +120,13 @@ const RETRIABLE: ReadonlySet<string> = new Set<string>([
   'backpressure',
 ]);
 
-/** Wire codes a peer may report that this build maps onto a local class. */
+/**
+ * Wire codes a peer may report that this build maps onto a local class.
+ *
+ * This list is the freeze's section 8 table. ingress_rejected is deliberately
+ * absent: it is a local verdict, and a peer reports a rejected ingress
+ * identity as execution_failed.
+ */
 const KNOWN_REMOTE_CODES: ReadonlySet<string> = new Set<GatewayErrorCode>([
   'disconnected',
   'timeout',
@@ -123,12 +136,11 @@ const KNOWN_REMOTE_CODES: ReadonlySet<string> = new Set<GatewayErrorCode>([
   'unsupported_capability',
   'gateway_unavailable',
   'revoked',
-  'ingress_rejected',
   'backpressure',
   'payload_too_large',
-  'invalid_message',
+  'invalid_request',
   'not_found',
-  'idempotency_conflict',
+  'conflict',
   'execution_failed',
 ]);
 
@@ -229,19 +241,19 @@ export function encodeGatewayFrame(text: string, limit: number): Uint8Array {
  *
  * @param bytes - exactly one complete frame, prefix included.
  * @param limit - maximum accepted body size in bytes.
- * @throws {GatewayError} invalid_message when the prefix and buffer disagree,
+ * @throws {GatewayError} invalid_request when the prefix and buffer disagree,
  *   and payload_too_large when the declared body exceeds the limit.
  */
 export function decodeGatewayFrame(bytes: Uint8Array, limit: number): string {
   const buffer = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
   if (buffer.length < LENGTH_PREFIX_BYTES) {
-    throw new GatewayError('invalid_message', 'Gateway frame is missing its length prefix');
+    throw new GatewayError('invalid_request', 'Gateway frame is missing its length prefix');
   }
   const declared = buffer.readUInt32BE(0);
   if (declared > limit) throw payloadTooLarge(limit, declared);
   if (buffer.length !== LENGTH_PREFIX_BYTES + declared) {
     throw new GatewayError(
-      'invalid_message',
+      'invalid_request',
       'Gateway frame declared ' + declared + ' bytes but carried ' + (buffer.length - LENGTH_PREFIX_BYTES),
     );
   }
@@ -284,7 +296,7 @@ export class FrameReader {
   push(chunk: Uint8Array): string | undefined {
     if (this.#failed !== undefined) throw this.#failed;
     if (this.#frame !== undefined) {
-      const failure = new GatewayError('invalid_message', 'Gateway stream carried more than one frame');
+      const failure = new GatewayError('invalid_request', 'Gateway stream carried more than one frame');
       this.#failed = failure;
       throw failure;
     }
@@ -297,7 +309,7 @@ export class FrameReader {
     }
     if (this.#buffer.length < LENGTH_PREFIX_BYTES + declared) return undefined;
     if (this.#buffer.length > LENGTH_PREFIX_BYTES + declared) {
-      this.#failed = new GatewayError('invalid_message', 'Gateway stream carried bytes past its frame');
+      this.#failed = new GatewayError('invalid_request', 'Gateway stream carried bytes past its frame');
       throw this.#failed;
     }
     this.#frame = this.#buffer.subarray(LENGTH_PREFIX_BYTES).toString('utf8');
@@ -308,7 +320,7 @@ export class FrameReader {
   finish(): void {
     if (this.#failed !== undefined) throw this.#failed;
     if (this.#frame === undefined) {
-      this.#failed = new GatewayError('invalid_message', 'Gateway stream ended before its frame was complete');
+      this.#failed = new GatewayError('invalid_request', 'Gateway stream ended before its frame was complete');
       throw this.#failed;
     }
   }
@@ -358,7 +370,7 @@ export class FrameDecoder {
   /** Signal FIN; fails when a partial frame is still buffered. */
   finish(): void {
     if (this.#buffer.length !== 0) {
-      throw new GatewayError('invalid_message', 'Gateway stream ended mid-frame');
+      throw new GatewayError('invalid_request', 'Gateway stream ended mid-frame');
     }
   }
 }
@@ -409,14 +421,14 @@ export function decodeHelloAck(text: string, offered: readonly string[]): HelloA
   try {
     parsed = JSON.parse(text);
   } catch (error) {
-    throw new GatewayError('invalid_message', 'Hello reply is not JSON: ' + String(error));
+    throw new GatewayError('invalid_request', 'Hello reply is not JSON: ' + String(error));
   }
-  if (!isRecord(parsed)) throw new GatewayError('invalid_message', 'Hello reply must be a JSON object');
+  if (!isRecord(parsed)) throw new GatewayError('invalid_request', 'Hello reply must be a JSON object');
   if (parsed.status === 'error') throw mapWireError(parsed.body);
-  if (parsed.status !== 'ok') throw new GatewayError('invalid_message', 'Hello reply status must be ok or error');
+  if (parsed.status !== 'ok') throw new GatewayError('invalid_request', 'Hello reply status must be ok or error');
   const body = parsed.body;
   if (!Array.isArray(body) || !body.every((entry) => typeof entry === 'string' && entry.length > 0)) {
-    throw new GatewayError('invalid_message', 'Hello reply body must be an array of names');
+    throw new GatewayError('invalid_request', 'Hello reply body must be an array of names');
   }
   const accepted = body as string[];
   for (const name of accepted) {
@@ -450,18 +462,18 @@ export function decodeReply(text: string, method: string): JsonValue {
   try {
     parsed = JSON.parse(text);
   } catch (error) {
-    throw new GatewayError('invalid_message', 'Gateway reply is not JSON: ' + String(error), { method });
+    throw new GatewayError('invalid_request', 'Gateway reply is not JSON: ' + String(error), { method });
   }
   if (!isRecord(parsed)) {
-    throw new GatewayError('invalid_message', 'Gateway reply must be a JSON object', { method });
+    throw new GatewayError('invalid_request', 'Gateway reply must be a JSON object', { method });
   }
   if (parsed.status === 'error') throw mapWireError(parsed.body, method);
   if (parsed.status !== 'ok') {
-    throw new GatewayError('invalid_message', 'Gateway reply status must be ok or error', { method });
+    throw new GatewayError('invalid_request', 'Gateway reply status must be ok or error', { method });
   }
   const body = parsed.body;
   if (!isRecord(body)) {
-    throw new GatewayError('invalid_message', 'Gateway reply body must be a JSON object', { method });
+    throw new GatewayError('invalid_request', 'Gateway reply body must be a JSON object', { method });
   }
   if (body.method !== method) {
     throw new GatewayError(
@@ -473,7 +485,7 @@ export function decodeReply(text: string, method: string): JsonValue {
   const data = body.data;
   if (data === undefined) {
     if (method === 'ack_cursor') return null;
-    throw new GatewayError('invalid_message', "Gateway '" + method + "' reply carried no data", { method });
+    throw new GatewayError('invalid_request', "Gateway '" + method + "' reply carried no data", { method });
   }
   return data as JsonValue;
 }
@@ -499,7 +511,7 @@ const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 
 /** Validation failure raised while reading payloads. */
 function invalid(message: string, method?: string): never {
-  throw new GatewayError('invalid_message', message, method === undefined ? {} : { method });
+  throw new GatewayError('invalid_request', message, method === undefined ? {} : { method });
 }
 
 /** True for a Core session identity. */
@@ -565,7 +577,7 @@ export interface SessionLogEntry {
  * build cannot render, so it is rejected instead of silently rendered as an
  * unknown kind.
  *
- * @throws {GatewayError} invalid_message for a malformed entry.
+ * @throws {GatewayError} invalid_request for a malformed entry.
  */
 export function parseLogEntry(value: unknown, method?: string): SessionLogEntry {
   if (!isRecord(value)) invalid('Gateway log entry must be a JSON object', method);
@@ -643,34 +655,75 @@ export interface SnapshotTask {
   readonly attempts: readonly SnapshotAttempt[];
 }
 
-/** Consistent Session snapshot. */
-export interface SessionSnapshot {
-  readonly schema: string;
+/**
+ * One bounded, resumable page of a Session snapshot.
+ *
+ * The freeze fixes the reply at exactly six members and removes the separate
+ * snapshot schema tag: the Session record keeps its own schema. Paging
+ * invariants (section 7) belong to the replica, which is the component that
+ * installs pages; this shape check only rejects malformed or oversized pages.
+ */
+export interface SnapshotPage {
   readonly session: Record<string, JsonValue>;
   readonly tasks: readonly SnapshotTask[];
   readonly log: readonly SessionLogEntry[];
+  readonly nextCursor: number;
   readonly snapshotCursor: number;
+  readonly hasMore: boolean;
 }
 
-/** Validate one get_session_snapshot payload. */
-export function parseSessionSnapshot(value: unknown, method = 'get_session_snapshot'): SessionSnapshot {
-  if (!isRecord(value)) invalid('Gateway snapshot data must be a JSON object', method);
-  if (value.schema !== SESSION_SNAPSHOT_SCHEMA) invalid('Snapshot schema is not supported', method);
+/** Request parameters one page must answer. */
+export interface SnapshotPageRequest {
+  readonly sessionId: string;
+  /** Resume position: 0 for a fresh bootstrap. */
+  readonly afterCursor: number;
+  /** Clamped page size the reply may not exceed. */
+  readonly maxEntries: number;
+}
+
+/**
+ * Decode one get_session_snapshot page.
+ *
+ * @param value - the reply data.
+ * @param request - the request this page answers.
+ * @throws {GatewayError} invalid_request for a malformed page,
+ *   payload_too_large when the page exceeds the requested page size, and
+ *   protocol_error when the page belongs to another Session.
+ */
+export function parseSnapshotPage(
+  value: unknown,
+  request: SnapshotPageRequest,
+  method = 'get_session_snapshot',
+): SnapshotPage {
+  if (!isRecord(value)) invalid('Gateway snapshot page must be a JSON object', method);
   const session = value.session;
   if (!isRecord(session)) invalid("'session' must be a JSON object", method);
   if (session.schema !== SESSION_SCHEMA) invalid('Session schema is not supported', method);
   if (!isSessionId(session.session_id)) invalid("'session.session_id' must be a Core identity", method);
+  if (session.session_id !== request.sessionId) {
+    throw new GatewayError('protocol_error', 'Snapshot page belongs to another session', { method });
+  }
   const log = value.log;
   if (!Array.isArray(log)) invalid("'log' must be an array", method);
   const tasks = value.tasks;
   if (!Array.isArray(tasks)) invalid("'tasks' must be an array", method);
+  assertCursor(value.next_cursor, 'next_cursor', method);
   assertCursor(value.snapshot_cursor, 'snapshot_cursor', method);
+  if (typeof value.has_more !== 'boolean') invalid("'has_more' must be a boolean", method);
+  if (log.length > request.maxEntries) {
+    throw new GatewayError(
+      'payload_too_large',
+      'Gateway snapshot page carries ' + String(log.length) + ' entries for a ' + String(request.maxEntries) + ' entry page',
+      { method },
+    );
+  }
   return {
-    schema: SESSION_SNAPSHOT_SCHEMA,
     session: session as Record<string, JsonValue>,
     tasks: tasks.map((task) => parseSnapshotTask(task, method)),
     log: log.map((entry) => parseLogEntry(entry, method)),
+    nextCursor: value.next_cursor,
     snapshotCursor: value.snapshot_cursor,
+    hasMore: value.has_more,
   };
 }
 

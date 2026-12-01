@@ -133,7 +133,12 @@ test('maps the seven native calls onto their wire requests', async () => {
 
     const snapshot = await transport.getSessionSnapshot({ sessionId: FAKE_SESSION_ID });
     assert.equal(snapshot.snapshotCursor, 1);
+    assert.equal(snapshot.nextCursor, 1);
+    assert.equal(snapshot.hasMore, false);
     assert.equal(snapshot.session.session_id, FAKE_SESSION_ID);
+    const snapshotCall = core.calls.find((call) => call.method === 'get_session_snapshot');
+    assert.equal(snapshotCall?.body.after_cursor, 0);
+    assert.equal(snapshotCall?.body.max_entries, 256);
 
     const detail = await transport.getDetail({ sessionId: FAKE_SESSION_ID, detailRef: FAKE_DETAIL_REF });
     assert.equal(detail.content, 'hello');
@@ -145,6 +150,45 @@ test('maps the seven native calls onto their wire requests', async () => {
     assert.deepEqual(
       core.calls.map((call) => call.method),
       ['hello', 'create_session', 'create_session', 'submit_turn', 'events_after', 'ack_cursor', 'get_session_snapshot', 'get_detail', 'lookup'],
+    );
+  } finally {
+    await transport.close();
+  }
+});
+
+test('snapshot pages are requested in order with a clamped page size', async () => {
+  const core = new FakeCore({ snapshotPageEntries: 2 });
+  core.seedSession([seededEntry(1), seededEntry(2), seededEntry(3), seededEntry(4), seededEntry(5)]);
+  const transport = attachTransport(core);
+  try {
+    const first = await transport.getSessionSnapshot({ sessionId: FAKE_SESSION_ID, afterCursor: 0, maxEntries: 10_000 });
+    assert.deepEqual(first.log.map((entry) => entry.session_cursor), [1, 2]);
+    assert.equal(first.nextCursor, 2);
+    assert.equal(first.snapshotCursor, 5);
+    assert.equal(first.hasMore, true);
+    const firstCall = core.calls.filter((call) => call.method === 'get_session_snapshot').at(-1);
+    assert.equal(firstCall?.body.after_cursor, 0);
+    assert.equal(firstCall?.body.max_entries, 256);
+
+    const second = await transport.getSessionSnapshot({
+      sessionId: FAKE_SESSION_ID,
+      afterCursor: first.nextCursor,
+      maxEntries: 2,
+    });
+    assert.deepEqual(second.log.map((entry) => entry.session_cursor), [3, 4]);
+    assert.equal(second.hasMore, true);
+
+    const third = await transport.getSessionSnapshot({
+      sessionId: FAKE_SESSION_ID,
+      afterCursor: second.nextCursor,
+      maxEntries: 2,
+    });
+    assert.deepEqual(third.log.map((entry) => entry.session_cursor), [5]);
+    assert.equal(third.hasMore, false);
+    assert.equal(third.nextCursor, third.snapshotCursor);
+    await assert.rejects(
+      transport.getSessionSnapshot({ sessionId: FAKE_SESSION_ID, afterCursor: 99, maxEntries: 2 }),
+      (error: unknown) => isGatewayError(error) && error.code === 'stale_cursor',
     );
   } finally {
     await transport.close();
@@ -192,7 +236,15 @@ test('wire failures stay distinguishable through the transport', async () => {
   const transport = attachTransport(core);
   try {
     await transport.connect();
-    const required = ['authentication', 'grant_denied', 'revoked', 'ingress_rejected', 'gateway_unavailable', 'stale_cursor'];
+    const required = [
+      'authentication',
+      'grant_denied',
+      'revoked',
+      'execution_failed',
+      'conflict',
+      'gateway_unavailable',
+      'stale_cursor',
+    ];
     for (const code of required) {
       core.fail('events_after', code);
       await assert.rejects(

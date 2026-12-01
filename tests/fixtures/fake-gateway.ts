@@ -24,7 +24,7 @@ import {
   encodeGatewayFrame,
   type EventBatch,
   type SessionLogEntry,
-  type SessionSnapshot,
+  type SnapshotTask,
 } from '../../src/gateway-wire.js';
 import type { GatewayAttach } from '../../src/gateway-transport.js';
 
@@ -65,12 +65,14 @@ export interface FakeCoreOptions {
   readonly holdLookup?: boolean;
   /** End the reply stream without a frame for the next matching method. */
   readonly silentStreams?: ReadonlySet<string>;
+  /** Entries per snapshot page; the freeze caps one page at 256. */
+  readonly snapshotPageEntries?: number;
 }
 
 interface SessionState {
   session: Record<string, unknown>;
   log: SessionLogEntry[];
-  tasks: SessionSnapshot['tasks'];
+  tasks: readonly SnapshotTask[];
   ackedCursor: number;
   /** Cursor of a nonempty batch the requester has not acknowledged yet. */
   heldCursor: number | undefined;
@@ -94,6 +96,7 @@ export class FakeCore {
   #releaseLookup: (() => void) | undefined;
   #lookupGate: Promise<void> | undefined;
   #taskSequence = 0;
+  readonly #snapshotPageEntries: number;
   acks = 0;
   detached = 0;
   connections = 0;
@@ -107,6 +110,7 @@ export class FakeCore {
     this.#silent = new Set(options.silentStreams ?? []);
     this.#dropAck = options.dropNextAck ?? false;
     this.detailContent = options.detailContent ?? FAKE_DETAIL_CONTENT;
+    this.#snapshotPageEntries = Math.max(1, options.snapshotPageEntries ?? 256);
     if (options.holdLookup === true) {
       this.#lookupGate = new Promise<void>((resolve) => {
         this.#releaseLookup = resolve;
@@ -223,7 +227,7 @@ export class FakeCore {
       case 'lookup':
         return this.#lookup(request);
       default:
-        return encodeError('invalid_message', "unknown method '" + method + "'");
+        return encodeError('invalid_request', "unknown method '" + method + "'");
     }
   }
 
@@ -245,7 +249,7 @@ export class FakeCore {
     const existing = this.records.get(requestId);
     if (existing !== undefined) {
       if (existing.record.profile_json !== request.profile_json) {
-        return encodeError('idempotency_conflict', 'profile_json differs from the original request');
+        return encodeError('conflict', 'profile_json differs from the original request');
       }
       return ok('create_session', existing.record.session);
     }
@@ -344,14 +348,22 @@ export class FakeCore {
     const sessionId = String(request.session_id);
     const state = this.sessions.get(sessionId);
     if (state === undefined) return encodeError('not_found', 'unknown session');
-    const snapshot = {
-      schema: 'roverire.session-snapshot.v1',
+    const after = Number(request.after_cursor ?? 0);
+    const requested = Number(request.max_entries ?? 256);
+    const max = Math.min(256, Math.max(1, requested));
+    if (after > state.log.length) return encodeError('stale_cursor', 'cursor is ahead of the watermark');
+    const pageSize = Math.min(max, this.#snapshotPageEntries);
+    const log = state.log.filter((entry) => entry.session_cursor > after).slice(0, pageSize);
+    const nextCursor = log.at(-1)?.session_cursor ?? after;
+    const snapshotCursor = state.log.length;
+    return ok('get_session_snapshot', {
       session: state.session,
       tasks: state.tasks,
-      log: state.log,
-      snapshot_cursor: state.log.at(-1)?.session_cursor ?? 0,
-    };
-    return ok('get_session_snapshot', snapshot);
+      log,
+      next_cursor: nextCursor,
+      snapshot_cursor: snapshotCursor,
+      has_more: nextCursor < snapshotCursor,
+    });
   }
 
   #detail(request: Record<string, unknown>): string {

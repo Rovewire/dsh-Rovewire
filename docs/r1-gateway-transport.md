@@ -6,11 +6,14 @@ P2B Native API methods it exposes, and the request-side Session replica that
 owns event acknowledgement, snapshot installation, detail verification, and
 offline reads.
 
-The wire contract is
-`origin/feat/r1-gateway-network:docs/design/r1-a-gateway-wire.md` (P2B) plus
-`docs/design/r1-a-ack-snapshot-contract.md`. The replica conformance source is
-`origin/feat/r1-replica-client:crates/replica/fixtures/replica-sync-v1.json`
-(P2C), copied into `tests/fixtures/replica-sync-v1.json`.
+The normative wire contract is the R1-A Native API freeze
+(`docs/design/r1-a-native-api-freeze.md`, `669fdec`), which supersedes the
+earlier P2B wire document wherever the two differ. Framing and flow control
+remain in `docs/design/r1-a-gateway-wire.md`; event acknowledgement still
+follows `docs/design/r1-a-ack-snapshot-contract.md`. The replica conformance
+source is the P2C client's fixture
+(`crates/replica/fixtures/replica-sync-v1.json`), copied verbatim into
+`tests/fixtures/replica-sync-v1.json`.
 
 ## Modules
 
@@ -81,7 +84,7 @@ the seven P2B methods as first-class calls:
 | `submitTurn` | `request_id`, `session_id`, `prompt` | Turn outcome (`task_id`, `attempt_id`, state) |
 | `eventsAfter` | `session_id`, `saved_cursor`, `max_entries` | Entries plus watermark |
 | `ackCursor` | `session_id`, `cursor` | Acknowledgement |
-| `getSessionSnapshot` | `session_id` | Session, tasks, log, `snapshot_cursor` |
+| `getSessionSnapshot` | `session_id`, `after_cursor`, `max_entries` | Session, tasks, log page, `next_cursor`, `snapshot_cursor`, `has_more` |
 | `getDetail` | `session_id`, `detail_ref` | Verified content string |
 | `lookup` | `request_id` | Kind plus record |
 
@@ -135,14 +138,45 @@ Batch validation mirrors the P2C reasons one to one: `gap`, `reordered`,
 `foreign_session`, `conflicting_duplicate`, `unknown_required_kind`,
 `required_host_event`.
 
-### Snapshot and watermark
+### Snapshot paging and watermark
 
-`recoverSnapshot` installs Core's consistent snapshot (metadata, tasks,
-retained log prefix, `snapshot_cursor`) in one write, then resumes with a pull
-that starts strictly after the watermark. A snapshot older than the confirmed
-cursor is refused (`snapshot_regression`); a snapshot whose watermark is not
-its own last log cursor, whose log is not a consecutive prefix, or which
-repeats a task/attempt identity is refused (`snapshot_invalid`).
+`get_session_snapshot` returns one bounded, resumable page with exactly six
+members: `session`, `tasks`, `log`, `next_cursor`, `snapshot_cursor` and
+`has_more`. There is no snapshot schema tag on the wire; the Session record
+inside the page keeps its own schema. `after_cursor` is the resume position (0
+starts a bootstrap) and `max_entries` is clamped to 1-256, so a page always
+fits one reply frame. The removed `<= 256` total-snapshot limit is gone:
+histories larger than one page are bootstrapped by walking pages.
+
+`recoverSnapshot` walks pages until `has_more` is false, installing the first
+page as a replacement of that Session's saved prefix and appending each
+continuation page in order, one serialized write per page. It then pulls the
+suffix from `snapshot_cursor` through the normal `events_after` path.
+
+Invariants enforced on every page (freeze section 7):
+
+1. `log` is exactly the cursors `(after_cursor, next_cursor]`, contiguous and
+   ascending, each entry in the requested Session (`page_after_cursor`,
+   `foreign_session`).
+2. `next_cursor` is the last returned cursor, or `after_cursor` for an empty
+   page, and never exceeds `snapshot_cursor` (`page_next_cursor`).
+3. `has_more` is true exactly when `next_cursor < snapshot_cursor`
+   (`page_flag`), and a continuable page must advance (`page_no_progress`).
+4. `snapshot_cursor` never regresses, whether between pages or against the
+   replica's confirmed cursor (`page_regression`).
+5. `tasks` is identical on every page of one bootstrap (`tasks_changed`).
+6. A page never exceeds the requested page size (`page_oversized`), and a
+   bootstrap that never reaches its last page stops at `MAX_SNAPSHOT_PAGES`
+   (`page_limit`).
+7. Once the last page is installed the assembled prefix is contiguous from
+   cursor 1 and ends at the watermark (`page_gap`, `page_watermark`).
+
+Client obligations, also enforced here: only the last page leaves an
+acknowledgement pending, so a partially bootstrapped Session is never reported
+as caught up; an interrupted bootstrap leaves a contiguous prefix whose
+confirmed cursor is the last installed entry (verified by a test); and a page
+sequence whose watermark is below the confirmed cursor is refused before
+anything is written.
 
 Because the boundary is strictly-after, no entry is delivered by both paths;
 if an implementation did overlap, the cursor match would skip the duplicate.
@@ -167,6 +201,8 @@ and verified details.
 | Bound | Default | Enforced in |
 | --- | --- | --- |
 | Event pull size | 256 entries | Transport request clamp, replica commit check |
+| Snapshot page size | 256 entries | Transport request clamp, page validator |
+| Pages per bootstrap | 4096 | `SessionReplica` |
 | One in-flight batch per session | 1 | `SessionReplica` |
 | Sessions pulled at once | 16 | `SessionReplica` |
 | Simultaneous RPCs per link | 8 | `GatewayTransport` |
@@ -182,11 +218,18 @@ batch, and the replica stores exactly what it commits.
 `GatewayError.code` distinguishes `disconnected`, `timeout`, `authentication`,
 `grant_denied`, `stale_cursor`, `unsupported_capability`,
 `gateway_unavailable`, `revoked`, `ingress_rejected`, `backpressure`,
-`payload_too_large`, `invalid_message`, `not_found`, `idempotency_conflict`,
+`payload_too_large`, `invalid_request`, `not_found`, `conflict`,
 `execution_failed`, `integrity_error`, `protocol_error`, `closed`, `aborted`,
 `busy`, and `remote_error`. Unknown peer codes keep their spelling in
 `remoteCode`, and `retriable` marks the codes that may be retried unchanged
 (`disconnected`, `timeout`, `gateway_unavailable`, `backpressure`).
+
+The names follow freeze section 8: `conflict` (not `idempotency_conflict`)
+and `invalid_request` (not `invalid_message`). `revoked` is kept as its own
+class so a caller can tell "never allowed" from "withdrawn after the fact".
+`ingress_rejected` is local only: Core and the Gateway report a rejected
+ingress identity as `execution_failed`, so a peer that sends the local name is
+surfaced as `remote_error` rather than trusted as a code this build knows.
 
 The replica maps transport failures onto its own codes: `disconnected` and
 `gateway_unavailable` become `offline`, `stale_cursor` stays `stale_cursor`
@@ -214,11 +257,11 @@ The replica maps transport failures onto its own codes: `disconnected` and
    native Iroh endpoint is out of scope for this phase.
 5. Schema spelling. The replica contract spells its schemas `roverire.*`; this
    implementation reproduces them verbatim and treats the fixtures as
-   authoritative.
-6. Large histories. P2B notes that Core's snapshot currently fails past 256
-   retained entries. The replica accepts at most 256-entry snapshots and
-   validates the watermark; a paginated Core snapshot API is needed before
-   larger histories can be installed, and is not implemented here.
+   authoritative. The frozen snapshot reply has no schema tag of its own, and
+   the fixture's `snapshot` object reflects that.
+6. Snapshot bootstrap bound. Pages are walked until `has_more` is false, with
+   `MAX_SNAPSHOT_PAGES` as a runaway guard rather than a contract limit; a
+   longer history needs more pages, not a different protocol.
 7. Ack during an in-progress batch. The Gateway answers `ack_cursor` with
    `backpressure` while a batch is still being written. The client cannot see
    that state, so it mirrors the rule by holding the session's pull slot until
@@ -234,13 +277,15 @@ The replica maps transport failures onto its own codes: `disconnected` and
     npm test
     npm run build
 
-`tests/gateway-wire.test.ts` covers framing, negotiation, envelopes and error
-mapping. `tests/gateway-transport.test.ts` covers the seven native calls, pull
-slots, in-flight bounds, typed failures, owned and attached disposal, and the
-PR #12 boundary. `tests/session-replica.test.ts` is driven by the P2C fixture:
-snapshot then suffix, incremental pulls, every rejected reason, a lost ack, a
-crash before commit, offline reads, detail digests, and pagination.
-`tests/gateway-plugin.test.ts` covers configuration.
+`tests/gateway-wire.test.ts` covers framing, negotiation, envelopes, the six
+snapshot page members, and error mapping. `tests/gateway-transport.test.ts`
+covers the seven native calls, ordered page requests, pull slots, in-flight
+bounds, typed failures, owned and attached disposal, and the PR #12 boundary.
+`tests/session-replica.test.ts` is driven by the frozen fixture: snapshot then
+suffix, multi-page bootstrap, an interrupted bootstrap, every misaligned-page
+rejection, incremental pulls, every rejected batch reason, a lost ack, a crash
+before commit, offline reads, and detail digests. `tests/gateway-plugin.test.ts`
+covers configuration.
 
 For Android packaging, the archive must be built with Linux npm (WSL
 included) so the packaged probe keeps mode 0755; a Windows `npm pack` output

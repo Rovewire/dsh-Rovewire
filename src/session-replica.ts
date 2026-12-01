@@ -29,7 +29,6 @@ import { isInteger, isNonEmptyString, isRecord, type JsonValue } from './json.js
 import {
   MAX_BATCH_ENTRIES,
   SESSION_SCHEMA,
-  SESSION_SNAPSHOT_SCHEMA,
   GatewayError,
   isDetailRef,
   isGatewayError,
@@ -39,7 +38,7 @@ import {
   parseLogEntry,
   type EventBatch,
   type SessionLogEntry,
-  type SessionSnapshot,
+  type SnapshotPage,
   type SnapshotTask,
 } from './gateway-wire.js';
 
@@ -49,6 +48,8 @@ export const REPLICA_DOCUMENT_VERSION = 1;
 export const DEFAULT_MAX_ENTRIES = MAX_BATCH_ENTRIES;
 /** Maximum simultaneous in-flight pulls across sessions. */
 export const MAX_IN_FLIGHT_SESSIONS = 16;
+/** Hard stop for a bootstrap that never reaches its last page. */
+export const MAX_SNAPSHOT_PAGES = 4096;
 
 /** One verified detail cached locally. */
 export interface StoredDetail {
@@ -94,8 +95,17 @@ export type ReplicaErrorCode =
   | 'unknown_required_kind'
   | 'required_host_event'
   | 'invalid_batch'
+  | 'page_after_cursor'
+  | 'page_next_cursor'
+  | 'page_watermark'
+  | 'page_no_progress'
+  | 'page_flag'
+  | 'page_regression'
+  | 'page_gap'
+  | 'page_oversized'
+  | 'page_limit'
+  | 'tasks_changed'
   | 'snapshot_invalid'
-  | 'snapshot_regression'
   | 'integrity_error'
   | 'busy'
   | 'offline'
@@ -157,9 +167,9 @@ export interface ReplicaTransport {
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<void>;
   getSessionSnapshot(
-    input: { sessionId: string },
+    input: { sessionId: string; afterCursor: number; maxEntries: number },
     options?: { signal?: AbortSignal; timeoutMs?: number },
-  ): Promise<SessionSnapshot>;
+  ): Promise<SnapshotPage>;
   getDetail(
     input: { sessionId: string; detailRef: string },
     options?: { signal?: AbortSignal; timeoutMs?: number },
@@ -258,41 +268,82 @@ export function validateBatch(
   }
 }
 
+/** What one page is validated against during a bootstrap. */
+export interface SnapshotPageContext {
+  readonly sessionId: string;
+  /** Resume position the page was requested from. */
+  readonly afterCursor: number;
+  /** Page size the reply may not exceed. */
+  readonly maxEntries: number;
+  /** Tasks from an earlier page of the same bootstrap, when there is one. */
+  readonly previousTasks?: readonly SnapshotTask[];
+  /** Watermark of the previous page of the same bootstrap, when there is one. */
+  readonly previousWatermark?: number;
+}
+
 /**
- * Validate one full snapshot against the P2C rules.
+ * Validate one snapshot page against the freeze's section 7 invariants 1-6.
  *
- * @throws {ReplicaError} snapshot_invalid for any structural violation.
+ * The Gateway re-validates Core's page and fails closed with
+ * gateway_unavailable, so a page that reaches a client has already passed
+ * these checks once. Re-checking here keeps a compromised or version-skewed
+ * peer from installing a hole, a half page, or a changed task history.
+ *
+ * @throws {ReplicaError} with the invariant-specific code.
  */
-export function validateSnapshot(sessionId: string, snapshot: SessionSnapshot): void {
-  if (snapshot.schema !== SESSION_SNAPSHOT_SCHEMA) {
-    throw new ReplicaError('snapshot_invalid', 'Snapshot schema is not supported', { sessionId });
-  }
-  if (snapshot.session.schema !== SESSION_SCHEMA || snapshot.session.session_id !== sessionId) {
+export function validateSnapshotPage(page: SnapshotPage, context: SnapshotPageContext): void {
+  const { sessionId, afterCursor, maxEntries } = context;
+  if (page.session.schema !== SESSION_SCHEMA || page.session.session_id !== sessionId) {
     throw new ReplicaError('snapshot_invalid', 'Snapshot metadata belongs to another session', { sessionId });
   }
-  if (snapshot.log.length > MAX_BATCH_ENTRIES) {
-    throw new ReplicaError('snapshot_invalid', 'Snapshot log exceeds the entry limit', { sessionId });
+  if (page.log.length > maxEntries) {
+    throw new ReplicaError('page_oversized', 'Snapshot page exceeds the requested page size', { sessionId });
   }
-  if (snapshot.tasks.length > MAX_BATCH_ENTRIES) {
-    throw new ReplicaError('snapshot_invalid', 'Snapshot exceeds the task limit', { sessionId });
-  }
-  let previous = 0;
-  for (const entry of snapshot.log) {
+  let expected = afterCursor + 1;
+  for (const entry of page.log) {
     if (entry.session_id !== sessionId) {
-      throw new ReplicaError('snapshot_invalid', 'Snapshot log mixes sessions', { sessionId });
+      throw new ReplicaError('foreign_session', 'Snapshot page mixes sessions', { sessionId });
     }
-    if (entry.session_cursor !== previous + 1) {
-      throw new ReplicaError('snapshot_invalid', 'Snapshot log is not a consecutive prefix', { sessionId });
+    if (entry.session_cursor !== expected) {
+      throw new ReplicaError('page_after_cursor', 'Snapshot page is not the range after_cursor + 1', {
+        sessionId,
+      });
     }
-    previous = entry.session_cursor;
+    expected += 1;
   }
-  const watermark = snapshot.log.at(-1)?.session_cursor ?? 0;
-  if (snapshot.snapshotCursor !== watermark) {
-    throw new ReplicaError('snapshot_invalid', 'Snapshot watermark does not match its prefix', { sessionId });
+  const last = page.log.at(-1)?.session_cursor ?? afterCursor;
+  if (page.nextCursor !== last) {
+    throw new ReplicaError('page_next_cursor', 'next_cursor is not the last returned cursor', { sessionId });
+  }
+  if (page.nextCursor > page.snapshotCursor) {
+    throw new ReplicaError('page_next_cursor', 'next_cursor is beyond snapshot_cursor', { sessionId });
+  }
+  if (page.hasMore !== page.nextCursor < page.snapshotCursor) {
+    throw new ReplicaError('page_flag', 'has_more disagrees with next_cursor and snapshot_cursor', { sessionId });
+  }
+  if (page.hasMore && page.nextCursor <= afterCursor) {
+    throw new ReplicaError('page_no_progress', 'a continuable page did not advance next_cursor', { sessionId });
+  }
+  if (context.previousTasks !== undefined && !sameTasks(page.tasks, context.previousTasks)) {
+    throw new ReplicaError('tasks_changed', 'Snapshot tasks changed during one bootstrap', { sessionId });
+  }
+  if (context.previousWatermark !== undefined && page.snapshotCursor < context.previousWatermark) {
+    throw new ReplicaError('page_regression', 'snapshot_cursor regressed between pages', { sessionId });
+  }
+  validateSnapshotTasks(sessionId, page.tasks);
+}
+
+function sameTasks(left: readonly SnapshotTask[], right: readonly SnapshotTask[]): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function validateSnapshotTasks(sessionId: string, tasks: readonly SnapshotTask[]): void {
+  if (tasks.length > MAX_BATCH_ENTRIES) {
+    throw new ReplicaError('snapshot_invalid', 'Snapshot exceeds the task limit', { sessionId });
   }
   const taskIds = new Set<string>();
   const attemptIds = new Set<string>();
-  for (const task of snapshot.tasks) {
+  for (const task of tasks) {
     if (task.task_id.length === 0 || taskIds.has(task.task_id)) {
       throw new ReplicaError('snapshot_invalid', 'Snapshot has an invalid or duplicate task identity', {
         sessionId,
@@ -310,6 +361,31 @@ export function validateSnapshot(sessionId: string, snapshot: SessionSnapshot): 
         throw new ReplicaError('snapshot_invalid', 'Snapshot exceeds the attempt limit', { sessionId });
       }
     }
+  }
+}
+
+/**
+ * Validate the assembled prefix once the last page has been installed.
+ *
+ * Invariant 7: the prefix is contiguous from cursor 1 and its newest entry is
+ * the page's watermark, so nothing between 1 and snapshot_cursor is missing.
+ *
+ * @throws {ReplicaError} page_gap or page_watermark.
+ */
+export function validateInstalledPrefix(
+  sessionId: string,
+  entries: readonly SessionLogEntry[],
+  snapshotCursor: number,
+): void {
+  let previous = 0;
+  for (const entry of entries) {
+    if (entry.session_cursor !== previous + 1) {
+      throw new ReplicaError('page_gap', 'Assembled snapshot prefix has a hole', { sessionId });
+    }
+    previous = entry.session_cursor;
+  }
+  if (previous !== snapshotCursor) {
+    throw new ReplicaError('page_watermark', 'Assembled snapshot does not end at its watermark', { sessionId });
   }
 }
 
@@ -408,39 +484,86 @@ export class SessionReplica {
   }
 
   /**
-   * Install a full snapshot, then pull its suffix.
+   * Bootstrap a Session from snapshot pages, then pull its suffix.
    *
-   * A snapshot older than the confirmed cursor would move history backwards,
-   * so it is refused instead of silently replacing local state.
+   * The first page replaces that Session's saved prefix in one write and every
+   * continuation page appends in order, so an interrupted bootstrap leaves a
+   * contiguous prefix rather than a hole. Only the last page leaves an
+   * acknowledgement pending: a partially bootstrapped Session is never
+   * reported to the server as caught up. A page sequence whose watermark is
+   * below the confirmed cursor is refused before anything is written.
    */
-  async recoverSnapshot(sessionId: string, options?: { maxEntries?: number }): Promise<PullReport> {
+  async recoverSnapshot(
+    sessionId: string,
+    options?: { maxEntries?: number; maxPageEntries?: number },
+  ): Promise<PullReport> {
     this.#assertSession(sessionId);
     return await this.#withFlight(sessionId, async () => {
       const transport = this.#requireTransport(sessionId);
-      let snapshot: SessionSnapshot;
-      try {
-        snapshot = await transport.getSessionSnapshot({ sessionId });
-      } catch (error) {
-        throw mapTransportError(error, sessionId);
-      }
-      validateSnapshot(sessionId, snapshot);
+      // Page size is its own bound: one page must always fit one reply frame,
+      // independent of how large the suffix pull is.
+      const maxPageEntries = clampEntries(options?.maxPageEntries);
+      const maxEntries = clampEntries(options?.maxEntries);
       const current = (await this.#load(sessionId)) ?? emptyReplicaState(sessionId);
-      if (snapshot.snapshotCursor < current.confirmedCursor) {
-        throw new ReplicaError('snapshot_regression', 'Snapshot would regress the confirmed cursor', {
+      let after = 0;
+      let pages = 0;
+      let watermark: number | undefined;
+      let tasks: readonly SnapshotTask[] | undefined;
+      let entries: SessionLogEntry[] = [];
+      let state: ReplicaState | undefined;
+      let completed = false;
+      while (pages < MAX_SNAPSHOT_PAGES) {
+        let page: SnapshotPage;
+        try {
+          page = await transport.getSessionSnapshot({ sessionId, afterCursor: after, maxEntries: maxPageEntries });
+        } catch (error) {
+          throw mapTransportError(error, sessionId);
+        }
+        validateSnapshotPage(page, {
           sessionId,
+          afterCursor: after,
+          maxEntries: maxPageEntries,
+          ...(tasks === undefined ? {} : { previousTasks: tasks }),
+          ...(watermark === undefined ? {} : { previousWatermark: watermark }),
         });
+        if (page.snapshotCursor < current.confirmedCursor) {
+          throw new ReplicaError('page_regression', 'Snapshot page is older than the confirmed cursor', {
+            sessionId,
+          });
+        }
+        pages += 1;
+        tasks = page.tasks;
+        watermark = page.snapshotCursor;
+        const assembled = pages === 1 ? [...page.log] : [...entries, ...page.log];
+        // The assembled prefix is checked before the last page is persisted, so
+        // a hole can never be written even once.
+        if (!page.hasMore) validateInstalledPrefix(sessionId, assembled, page.snapshotCursor);
+        entries = assembled;
+        // One write per page: the first replaces the prefix, the rest append.
+        // Intermediate pages never set ack_pending.
+        state = {
+          sessionId,
+          confirmedCursor: page.nextCursor,
+          ackPending: !page.hasMore && page.nextCursor > 0,
+          session: page.session,
+          tasks: page.tasks,
+          entries,
+          details: current.details,
+        };
+        await this.#save(state);
+        after = page.nextCursor;
+        if (!page.hasMore) {
+          completed = true;
+          break;
+        }
       }
-      const installed: ReplicaState = {
-        sessionId,
-        confirmedCursor: snapshot.snapshotCursor,
-        ackPending: snapshot.snapshotCursor > 0,
-        session: snapshot.session,
-        tasks: snapshot.tasks,
-        entries: snapshot.log,
-        details: current.details,
-      };
-      await this.#save(installed);
-      return await this.#pullInFlight(transport, installed, clampEntries(options?.maxEntries));
+      if (state === undefined || watermark === undefined) {
+        throw new ReplicaError('page_limit', 'Bootstrap returned no page', { sessionId });
+      }
+      if (!completed) {
+        throw new ReplicaError('page_limit', 'Bootstrap never reached its last page', { sessionId });
+      }
+      return await this.#pullInFlight(transport, state, maxEntries);
     });
   }
 

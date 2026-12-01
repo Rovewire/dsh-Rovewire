@@ -28,7 +28,7 @@ import {
   parseEventBatch,
   parseLogEntry,
   parseLookup,
-  parseSessionSnapshot,
+  parseSnapshotPage,
   parseTurnOutcome,
 } from '../src/gateway-wire.js';
 
@@ -71,11 +71,11 @@ test('a truncated or over-long frame is a protocol failure', () => {
   const bytes = encodeGatewayFrame('{"a":1}', REPLY_FRAME_LIMIT);
   assert.throws(
     () => decodeGatewayFrame(bytes.subarray(0, bytes.length - 1), REPLY_FRAME_LIMIT),
-    (error: unknown) => isGatewayError(error) && error.code === 'invalid_message',
+    (error: unknown) => isGatewayError(error) && error.code === 'invalid_request',
   );
   assert.throws(
     () => decodeGatewayFrame(Buffer.concat([bytes, Buffer.from('extra')]), REPLY_FRAME_LIMIT),
-    (error: unknown) => isGatewayError(error) && error.code === 'invalid_message',
+    (error: unknown) => isGatewayError(error) && error.code === 'invalid_request',
   );
 });
 
@@ -88,12 +88,12 @@ test('the single-frame reader tolerates chunking and rejects a second frame', ()
   reader.finish();
   assert.throws(
     () => reader.push(Buffer.from(bytes)),
-    (error: unknown) => isGatewayError(error) && error.code === 'invalid_message',
+    (error: unknown) => isGatewayError(error) && error.code === 'invalid_request',
   );
 
   const short = new FrameReader(REPLY_FRAME_LIMIT);
   short.push(bytes.subarray(0, 4));
-  assert.throws(() => short.finish(), (error: unknown) => isGatewayError(error) && error.code === 'invalid_message');
+  assert.throws(() => short.finish(), (error: unknown) => isGatewayError(error) && error.code === 'invalid_request');
 });
 
 test('the multi-frame decoder keeps the remainder buffered', () => {
@@ -105,7 +105,7 @@ test('the multi-frame decoder keeps the remainder buffered', () => {
   decoder.finish();
   const partial = new FrameDecoder(REPLY_FRAME_LIMIT);
   partial.push(first.subarray(0, 6));
-  assert.throws(() => partial.finish(), (error: unknown) => isGatewayError(error) && error.code === 'invalid_message');
+  assert.throws(() => partial.finish(), (error: unknown) => isGatewayError(error) && error.code === 'invalid_request');
 });
 
 test('the Hello requires native_api and reports missing capabilities', () => {
@@ -147,7 +147,7 @@ test('success and failure envelopes are decoded strictly', () => {
   );
   assert.throws(
     () => decodeReply(JSON.stringify({ status: 'ok', body: { method: 'lookup' } }), 'lookup'),
-    (error: unknown) => isGatewayError(error) && error.code === 'invalid_message',
+    (error: unknown) => isGatewayError(error) && error.code === 'invalid_request',
   );
   assert.throws(
     () => decodeReply(JSON.stringify({ status: 'error', body: { code: 'stale_cursor', message: 'ahead' } }), 'events_after'),
@@ -165,7 +165,7 @@ test('the failure classes this phase requires stay distinguishable', () => {
     'unsupported_capability',
     'gateway_unavailable',
     'revoked',
-    'ingress_rejected',
+    'execution_failed',
   ];
   const seen = new Set<string>();
   for (const code of required) {
@@ -178,6 +178,12 @@ test('the failure classes this phase requires stay distinguishable', () => {
   const unknown = mapWireError({ code: 'brand_new', message: 'later' });
   assert.equal(unknown.code, 'remote_error');
   assert.equal(unknown.remoteCode, 'brand_new');
+  // ingress_rejected is a local verdict: a peer reports a rejected ingress
+  // identity as execution_failed, so a peer that sends the local name is not
+  // silently trusted as one this build understands.
+  const local = mapWireError({ code: 'ingress_rejected', message: 'local only' });
+  assert.equal(local.code, 'remote_error');
+  assert.equal(local.remoteCode, 'ingress_rejected');
   assert.equal(mapWireError({ code: 'disconnected', message: 'x' }).retriable, true);
   assert.equal(mapWireError({ code: 'grant_denied', message: 'x' }).retriable, false);
   assert.ok(mapWireError({ code: 'disconnected', message: 'x' }) instanceof GatewayError);
@@ -200,25 +206,6 @@ test('event batches, snapshots, and lookups are shape-checked', () => {
   assert.throws(() => parseEventBatch({ entries: 'no', latest_cursor: 1 }), /entries/);
   assert.throws(() => parseEventBatch({ entries: [], latest_cursor: -1 }), /latest_cursor/);
 
-  const snapshot = parseSessionSnapshot({
-    schema: 'roverire.session-snapshot.v1',
-    session: { schema: 'roverire.session.v1', session_id: SESSION, workspace_id: 'w', owner: 'o', created_at: 1 },
-    tasks: [
-      {
-        task_id: TASK,
-        state: 'running',
-        attempts: [{ attempt_id: '00000000-0000-4000-8000-000000000012', outcome: 'running', resumes_attempt_id: null }],
-      },
-    ],
-    log: [entry(1)],
-    snapshot_cursor: 1,
-  });
-  assert.equal(snapshot.snapshotCursor, 1);
-  assert.throws(
-    () => parseSessionSnapshot({ schema: 'x', session: {}, tasks: [], log: [], snapshot_cursor: 0 }),
-    /schema/i,
-  );
-
   assert.deepEqual(parseLookup({ kind: 'not_found' }), { kind: 'not_found', record: undefined });
   assert.equal(parseLookup({ kind: 'task', record: { task_id: TASK } }).record?.task_id, TASK);
   assert.throws(() => parseLookup({ kind: 'task' }), /record/);
@@ -227,6 +214,57 @@ test('event batches, snapshots, and lookups are shape-checked', () => {
   const outcome = parseTurnOutcome({ task_id: TASK, attempt_id: null, state: 'running' });
   assert.equal(outcome.state, 'running');
   assert.throws(() => parseTurnOutcome({ task_id: 'nope', state: 'running' }), /task_id/);
+});
+
+test('a snapshot page carries exactly the six frozen members', () => {
+  const page = {
+    session: { schema: 'roverire.session.v1', session_id: SESSION, workspace_id: 'w', owner: 'o', created_at: 1 },
+    tasks: [
+      {
+        task_id: TASK,
+        state: 'running',
+        attempts: [
+          { attempt_id: '00000000-0000-4000-8000-000000000012', outcome: 'running', resumes_attempt_id: null },
+        ],
+      },
+    ],
+    log: [entry(1), entry(2)],
+    next_cursor: 2,
+    snapshot_cursor: 5,
+    has_more: true,
+  };
+  const parsed = parseSnapshotPage(page, { sessionId: SESSION, afterCursor: 0, maxEntries: 2 });
+  assert.equal(parsed.nextCursor, 2);
+  assert.equal(parsed.snapshotCursor, 5);
+  assert.equal(parsed.hasMore, true);
+  assert.equal(parsed.log.length, 2);
+
+  // The reply has no snapshot schema tag of its own: the Session record does.
+  const withTag = parseSnapshotPage(
+    { ...page, schema: 'roverire.session-snapshot.v1' },
+    { sessionId: SESSION, afterCursor: 0, maxEntries: 2 },
+  );
+  assert.equal('schema' in withTag, false);
+
+  const withoutFlag: Record<string, unknown> = { ...page };
+  delete withoutFlag.has_more;
+  assert.throws(
+    () => parseSnapshotPage(withoutFlag, { sessionId: SESSION, afterCursor: 0, maxEntries: 2 }),
+    (error: unknown) => isGatewayError(error) && error.code === 'invalid_request',
+  );
+  assert.throws(
+    () =>
+      parseSnapshotPage(page, {
+        sessionId: '00000000-0000-4000-8000-000000000099',
+        afterCursor: 0,
+        maxEntries: 2,
+      }),
+    (error: unknown) => isGatewayError(error) && error.code === 'protocol_error',
+  );
+  assert.throws(
+    () => parseSnapshotPage(page, { sessionId: SESSION, afterCursor: 0, maxEntries: 1 }),
+    (error: unknown) => isGatewayError(error) && error.code === 'payload_too_large',
+  );
 });
 
 test('identity helpers reject values the contract never produces', () => {

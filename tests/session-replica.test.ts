@@ -15,13 +15,21 @@ import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import type { JsonValue } from '../src/json.js';
-import { GatewayError, type EventBatch, type SessionLogEntry, type SessionSnapshot } from '../src/gateway-wire.js';
+import {
+  GatewayError,
+  type EventBatch,
+  type SessionLogEntry,
+  type SnapshotPage,
+  type SnapshotTask,
+} from '../src/gateway-wire.js';
 import {
   FileReplicaStore,
   MemoryReplicaStore,
   ReplicaError,
   SessionReplica,
   validateBatch,
+  validateInstalledPrefix,
+  validateSnapshotPage,
   type ReplicaState,
   type ReplicaStore,
   type ReplicaTransport,
@@ -54,11 +62,12 @@ interface Fixture {
   contract_version: number;
   session: { session_id: string };
   snapshot: {
-    schema: string;
     session: Record<string, unknown>;
-    tasks: SessionSnapshot['tasks'];
+    tasks: SnapshotTask[];
     log: SessionLogEntry[];
+    next_cursor: number;
     snapshot_cursor: number;
+    has_more: boolean;
   };
   suffix: SessionLogEntry[];
   incremental: IncrementalStep[];
@@ -66,7 +75,7 @@ interface Fixture {
   snapshot_then_suffix: { max: number; delivered: number[]; trace: string[]; confirmed: number };
   crash_before_commit: { delivered: number[]; latest: number; confirmed_after_reopen: number; cursors_after_reopen: number[]; acks: number[] };
   lost_ack: { delivered: number[]; latest: number; cursor_after_failure: number; resume_batch: number[]; resume_trace: string[] };
-  offline: { confirmed: number; cursors: number[]; tasks: SessionSnapshot['tasks']; uncached_message: string };
+  offline: { confirmed: number; cursors: number[]; tasks: SnapshotTask[]; uncached_message: string };
   detail: { session_cursor: number; reference: { id: string; sha256: string }; plain_summary: string; verified_utf8: string; tampered_utf8: string; expected_on_bad_digest: string };
 }
 
@@ -77,7 +86,13 @@ async function loadFixture(): Promise<Fixture> {
 /** Scripted in-memory Core implementing the four read-side operations. */
 class ScriptedTransport implements ReplicaTransport {
   readonly entries: SessionLogEntry[];
-  readonly snapshot: SessionSnapshot;
+  readonly snapshot: Omit<SnapshotPage, 'nextCursor' | 'snapshotCursor' | 'hasMore'> & { pageSize: number };
+  /** Queued pages a request returns instead of serving from the log. */
+  readonly pageQueue: SnapshotPage[] = [];
+  /** Fail the next snapshot request, modelling an interrupted bootstrap. */
+  failNextSnapshot = false;
+  /** Page size the scripted Core serves when no override is set. */
+  pageSize = 256;
   readonly calls: string[] = [];
   readonly acks: number[] = [];
   failAckOnce = false;
@@ -89,11 +104,10 @@ class ScriptedTransport implements ReplicaTransport {
   constructor(fixture: Fixture) {
     this.entries = [...fixture.snapshot.log, ...fixture.suffix];
     this.snapshot = {
-      schema: fixture.snapshot.schema,
       session: fixture.snapshot.session as Record<string, JsonValue>,
       tasks: fixture.snapshot.tasks,
       log: fixture.snapshot.log,
-      snapshotCursor: fixture.snapshot.snapshot_cursor,
+      pageSize: 256,
     };
     this.detailContent = fixture.detail.verified_utf8;
   }
@@ -126,9 +140,29 @@ class ScriptedTransport implements ReplicaTransport {
     this.acks.push(input.cursor);
   }
 
-  async getSessionSnapshot(): Promise<SessionSnapshot> {
-    this.calls.push('snapshot');
-    return this.snapshot;
+  async getSessionSnapshot(input: {
+    sessionId: string;
+    afterCursor: number;
+    maxEntries: number;
+  }): Promise<SnapshotPage> {
+    this.calls.push('snapshot:' + String(input.afterCursor) + ':' + String(input.maxEntries));
+    const override = this.pageQueue.shift();
+    if (override !== undefined) return override;
+    if (this.failNextSnapshot) {
+      this.failNextSnapshot = false;
+      throw new GatewayError('disconnected', 'bootstrap interrupted');
+    }
+    const pageSize = Math.min(input.maxEntries, this.snapshot.pageSize);
+    const log = this.snapshot.log.filter((entry) => entry.session_cursor > input.afterCursor).slice(0, pageSize);
+    const nextCursor = log.at(-1)?.session_cursor ?? input.afterCursor;
+    return {
+      session: this.snapshot.session,
+      tasks: this.snapshot.tasks,
+      log,
+      nextCursor,
+      snapshotCursor: this.snapshot.log.at(-1)?.session_cursor ?? 0,
+      hasMore: nextCursor < (this.snapshot.log.at(-1)?.session_cursor ?? 0),
+    };
   }
 
   async getDetail(): Promise<{ content: string }> {
@@ -156,7 +190,14 @@ class SpyStore implements ReplicaStore {
   }
 
   async save(state: ReplicaState): Promise<void> {
-    this.trace.push('save:' + String(state.confirmedCursor) + ':' + String(state.entries.length));
+    this.trace.push(
+      'save:' +
+        String(state.confirmedCursor) +
+        ':' +
+        String(state.entries.length) +
+        ':' +
+        (state.ackPending ? 'ack' : 'noack'),
+    );
     await this.inner.save(state);
   }
 
@@ -190,6 +231,255 @@ test('snapshot install resumes strictly after the watermark', async () => {
   assert.equal(report.inserted, 2);
   assert.equal(report.duplicates, 0);
   assert.equal(report.acknowledged, true);
+});
+
+/** Build one snapshot page from fixture cursors. */
+function pageFrom(
+  transport: ScriptedTransport,
+  sessionId: string,
+  cursors: readonly number[],
+  fields: {
+    nextCursor?: number;
+    snapshotCursor?: number;
+    hasMore?: boolean;
+    tasks?: SnapshotTask[];
+    sessionId?: string;
+  } = {},
+): SnapshotPage {
+  const log = cursors.map((cursor) => transport.entryAt(cursor));
+  const last = cursors.at(-1) ?? 0;
+  const snapshotCursor = fields.snapshotCursor ?? transport.entries.length;
+  const nextCursor = fields.nextCursor ?? last;
+  return {
+    session: {
+      schema: 'roverire.session.v1',
+      session_id: fields.sessionId ?? sessionId,
+      workspace_id: 'fixture',
+      owner: 'requester-1',
+      profile_digest: 'a'.repeat(64),
+      created_at: 1_700_000_000,
+      busy: false,
+    },
+    tasks: fields.tasks ?? [...transport.snapshot.tasks],
+    log,
+    nextCursor,
+    snapshotCursor,
+    hasMore: fields.hasMore ?? nextCursor < snapshotCursor,
+  };
+}
+
+test('a multi-page bootstrap installs every page and only acks the last', async () => {
+  const fixture = await loadFixture();
+  const transport = new ScriptedTransport(fixture);
+  const spy = new SpyStore(new MemoryReplicaStore());
+  const replica = new SessionReplica({ store: spy, transport });
+  const sessionId = fixture.session.session_id;
+  const report = await replica.recoverSnapshot(sessionId, { maxPageEntries: 2, maxEntries: 2 });
+  assert.deepEqual(transport.calls, ['snapshot:0:2', 'snapshot:2:2', 'ack:4', 'events:4:2', 'ack:6']);
+  assert.equal(report.confirmedCursor, 6);
+  assert.equal(report.inserted, 2);
+  // Only the last page leaves an acknowledgement pending: the first page is
+  // installed with ack_pending false, the second one with ack_pending true.
+  assert.deepEqual(spy.trace.slice(0, 2), ['save:2:2:noack', 'save:4:4:ack']);
+  const state = await replica.read(sessionId);
+  assert.equal(state?.ackPending, false);
+  assert.deepEqual(state?.entries.map((entry) => entry.session_cursor), [1, 2, 3, 4, 5, 6]);
+});
+
+test('an interrupted bootstrap leaves a contiguous prefix with no ack pending', async () => {
+  const fixture = await loadFixture();
+  const transport = new ScriptedTransport(fixture);
+  const replica = replicaFor(transport);
+  const sessionId = fixture.session.session_id;
+  transport.pageQueue.push(
+    pageFrom(transport, sessionId, [1, 2], { snapshotCursor: 4, hasMore: true }),
+  );
+  transport.failNextSnapshot = true;
+  await assert.rejects(replica.recoverSnapshot(sessionId, { maxPageEntries: 2 }), (error: unknown) => {
+    assert.ok(error instanceof ReplicaError);
+    assert.equal(error.code, 'offline');
+    return true;
+  });
+  const state = await replica.read(sessionId);
+  assert.equal(state?.confirmedCursor, 2);
+  assert.deepEqual(state?.entries.map((entry) => entry.session_cursor), [1, 2]);
+  assert.equal(state?.ackPending, false);
+  assert.deepEqual(transport.acks, []);
+});
+
+test('a page that is not the requested range is rejected before any write', async () => {
+  const fixture = await loadFixture();
+  const transport = new ScriptedTransport(fixture);
+  const replica = replicaFor(transport);
+  const sessionId = fixture.session.session_id;
+  transport.pageQueue.push(pageFrom(transport, sessionId, [6], { snapshotCursor: 9, hasMore: true }));
+  await assert.rejects(replica.recoverSnapshot(sessionId, { maxPageEntries: 2 }), (error: unknown) => {
+    assert.ok(error instanceof ReplicaError);
+    assert.equal(error.code, 'page_after_cursor');
+    return true;
+  });
+  assert.equal(await replica.read(sessionId), null);
+  assert.deepEqual(transport.acks, []);
+});
+
+test('a page whose next_cursor does not match its log is rejected', async () => {
+  const fixture = await loadFixture();
+  const transport = new ScriptedTransport(fixture);
+  const replica = replicaFor(transport);
+  const sessionId = fixture.session.session_id;
+  transport.pageQueue.push(
+    pageFrom(transport, sessionId, [1, 2], { nextCursor: 3, snapshotCursor: 9, hasMore: true }),
+  );
+  await assert.rejects(replica.recoverSnapshot(sessionId, { maxPageEntries: 2 }), (error: unknown) => {
+    assert.ok(error instanceof ReplicaError);
+    assert.equal(error.code, 'page_next_cursor');
+    return true;
+  });
+  assert.equal(await replica.read(sessionId), null);
+});
+
+test('a page that claims continuation without progress is rejected', async () => {
+  const fixture = await loadFixture();
+  const transport = new ScriptedTransport(fixture);
+  const replica = replicaFor(transport);
+  const sessionId = fixture.session.session_id;
+  transport.pageQueue.push(pageFrom(transport, sessionId, [], { nextCursor: 0, snapshotCursor: 4, hasMore: true }));
+  await assert.rejects(replica.recoverSnapshot(sessionId, { maxPageEntries: 2 }), (error: unknown) => {
+    assert.ok(error instanceof ReplicaError);
+    assert.equal(error.code, 'page_no_progress');
+    return true;
+  });
+  assert.equal(await replica.read(sessionId), null);
+});
+
+test('has_more must agree with next_cursor and snapshot_cursor', async () => {
+  const fixture = await loadFixture();
+  const transport = new ScriptedTransport(fixture);
+  const replica = replicaFor(transport);
+  const sessionId = fixture.session.session_id;
+  transport.pageQueue.push(pageFrom(transport, sessionId, [1], { snapshotCursor: 4, hasMore: false }));
+  await assert.rejects(replica.recoverSnapshot(sessionId, { maxPageEntries: 2 }), (error: unknown) => {
+    assert.ok(error instanceof ReplicaError);
+    assert.equal(error.code, 'page_flag');
+    return true;
+  });
+  assert.equal(await replica.read(sessionId), null);
+});
+
+test('tasks may not change during one bootstrap', async () => {
+  const fixture = await loadFixture();
+  const transport = new ScriptedTransport(fixture);
+  const replica = replicaFor(transport);
+  const sessionId = fixture.session.session_id;
+  transport.pageQueue.push(
+    pageFrom(transport, sessionId, [1, 2], { snapshotCursor: 4, hasMore: true }),
+    pageFrom(transport, sessionId, [3, 4], {
+      snapshotCursor: 4,
+      hasMore: false,
+      tasks: [{ task_id: '00000000-0000-4000-8000-000000000099', state: 'queued', attempts: [] }],
+    }),
+  );
+  await assert.rejects(replica.recoverSnapshot(sessionId, { maxPageEntries: 2 }), (error: unknown) => {
+    assert.ok(error instanceof ReplicaError);
+    assert.equal(error.code, 'tasks_changed');
+    return true;
+  });
+  // The first page stands: it is a contiguous, correctly installed prefix.
+  const state = await replica.read(sessionId);
+  assert.equal(state?.confirmedCursor, 2);
+  assert.deepEqual(transport.acks, []);
+});
+
+test('a page watermark may not regress between pages', async () => {
+  const fixture = await loadFixture();
+  const transport = new ScriptedTransport(fixture);
+  const replica = replicaFor(transport);
+  const sessionId = fixture.session.session_id;
+  transport.pageQueue.push(
+    pageFrom(transport, sessionId, [1, 2], { snapshotCursor: 4, hasMore: true }),
+    pageFrom(transport, sessionId, [3], { snapshotCursor: 3, hasMore: false }),
+  );
+  await assert.rejects(replica.recoverSnapshot(sessionId, { maxPageEntries: 2 }), (error: unknown) => {
+    assert.ok(error instanceof ReplicaError);
+    assert.equal(error.code, 'page_regression');
+    return true;
+  });
+  const state = await replica.read(sessionId);
+  assert.equal(state?.confirmedCursor, 2);
+});
+
+test('page validators reject oversized pages, holes and duplicate identities', () => {
+  const fixtureLog = [
+    {
+      schema: 'roverire.session-event.v1',
+      session_id: '00000000-0000-4000-8000-000000000010',
+      session_cursor: 2,
+      event_kind: 'user_input',
+      occurred_at: 1,
+      payload: { text: 'x' },
+    },
+  ];
+  const sessionId = '00000000-0000-4000-8000-000000000010';
+  const page = {
+    session: { schema: 'roverire.session.v1', session_id: sessionId, workspace_id: 'w', owner: 'o', created_at: 1 },
+    tasks: [
+      {
+        task_id: '00000000-0000-4000-8000-000000000011',
+        state: 'running',
+        attempts: [
+          { attempt_id: '00000000-0000-4000-8000-000000000012', outcome: 'running', resumes_attempt_id: null },
+        ],
+      },
+    ],
+    log: [...fixtureLog, { ...fixtureLog[0]!, session_cursor: 3 }],
+    nextCursor: 3,
+    snapshotCursor: 3,
+    hasMore: false,
+  };
+  assert.throws(
+    () => validateSnapshotPage(page, { sessionId, afterCursor: 1, maxEntries: 1, previousTasks: [] }),
+    (error: unknown) => error instanceof ReplicaError && error.code === 'page_oversized',
+  );
+
+  const duplicateTasks = [
+    {
+      task_id: '00000000-0000-4000-8000-000000000011',
+      state: 'running',
+      attempts: [],
+    },
+    {
+      task_id: '00000000-0000-4000-8000-000000000011',
+      state: 'queued',
+      attempts: [],
+    },
+  ];
+  assert.throws(
+    () =>
+      validateSnapshotPage(
+        { ...page, log: [fixtureLog[0]!], nextCursor: 2, snapshotCursor: 2, tasks: duplicateTasks },
+        { sessionId, afterCursor: 1, maxEntries: 2 },
+      ),
+    (error: unknown) => error instanceof ReplicaError && error.code === 'snapshot_invalid',
+  );
+
+  const foreignEntry = { ...fixtureLog[0]!, session_id: '00000000-0000-4000-8000-000000000099' };
+  assert.throws(
+    () =>
+      validateSnapshotPage(
+        { ...page, log: [foreignEntry], nextCursor: 2, snapshotCursor: 2 },
+        { sessionId, afterCursor: 1, maxEntries: 2 },
+      ),
+    (error: unknown) => error instanceof ReplicaError && error.code === 'foreign_session',
+  );
+
+  assert.throws(
+    () => validateInstalledPrefix(sessionId, [fixtureLog[0]!], 3),
+    (error: unknown) => error instanceof ReplicaError && error.code === 'page_gap',
+  );
+  assert.throws(
+    () => validateInstalledPrefix(sessionId, [{ ...fixtureLog[0]!, session_cursor: 1 }], 3),
+    (error: unknown) => error instanceof ReplicaError && error.code === 'page_watermark',
+  );
 });
 
 test('incremental pulls match the fixture report fields and acks', async () => {
@@ -400,7 +690,7 @@ test('a snapshot cannot move the confirmed cursor backwards', async () => {
   await replica.pull(fixture.session.session_id, { maxEntries: 256 });
   await assert.rejects(replica.recoverSnapshot(fixture.session.session_id), (error: unknown) => {
     assert.ok(error instanceof ReplicaError);
-    assert.equal(error.code, 'snapshot_regression');
+    assert.equal(error.code, 'page_regression');
     return true;
   });
 });

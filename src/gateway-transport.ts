@@ -72,12 +72,12 @@ import {
   parseCoreSession,
   parseEventBatch,
   parseLookup,
-  parseSessionSnapshot,
+  parseSnapshotPage,
   parseTurnOutcome,
   type CoreSession,
   type EventBatch,
   type LookupResult,
-  type SessionSnapshot,
+  type SnapshotPage,
   type TurnOutcome,
 } from './gateway-wire.js';
 import { formatLookupOutput, type Receipt } from './receipts.js';
@@ -190,9 +190,13 @@ export interface AckCursorInput {
   readonly cursor: number;
 }
 
-/** get_session_snapshot input. */
+/** get_session_snapshot input: one bounded, resumable page. */
 export interface SessionSnapshotInput {
   readonly sessionId: string;
+  /** Resume position; 0 starts a fresh bootstrap. */
+  readonly afterCursor?: number;
+  /** Page size hint, clamped to 1-256. */
+  readonly maxEntries?: number;
 }
 
 /** get_detail input. */
@@ -305,7 +309,7 @@ async function readStreamFrame(
         fail(asGatewayError(error));
         return;
       }
-      fail(new GatewayError('invalid_message', 'Gateway stream ended without a frame'));
+      fail(new GatewayError('invalid_request', 'Gateway stream ended without a frame'));
     }
     function onError(error: Error): void {
       fail(new GatewayError('disconnected', 'Gateway stream failed: ' + error.message, { cause: error }));
@@ -884,18 +888,29 @@ export class GatewayTransport implements ConnectionTransport {
     if (held !== undefined && input.cursor >= held) this.#pullSlots.delete(input.sessionId);
   }
 
-  /** get_session_snapshot: one consistent read including the watermark. */
-  async getSessionSnapshot(input: SessionSnapshotInput, options?: GatewayCallOptions): Promise<SessionSnapshot> {
+  /**
+   * get_session_snapshot: one bounded, resumable page of a consistent snapshot.
+   *
+   * The reply carries session, tasks, log, next_cursor, snapshot_cursor and
+   * has_more from one read. Paging invariants are the replica's business; this
+   * call only clamps the page size and rejects a malformed or oversized page.
+   */
+  async getSessionSnapshot(input: SessionSnapshotInput, options?: GatewayCallOptions): Promise<SnapshotPage> {
     if (!isSessionId(input.sessionId)) {
       throw new GatewayError('ingress_rejected', "'sessionId' must be a Core session identity");
     }
+    const afterCursor = input.afterCursor ?? 0;
+    if (!isInteger(afterCursor, 0, Number.MAX_SAFE_INTEGER)) {
+      throw new GatewayError('ingress_rejected', "'afterCursor' must be a non-negative integer");
+    }
+    const maxEntries = Math.min(MAX_BATCH_ENTRIES, Math.max(MIN_BATCH_ENTRIES, input.maxEntries ?? MAX_BATCH_ENTRIES));
     const data = await this.#invoke(
       'get_session_snapshot',
-      { session_id: input.sessionId },
+      { session_id: input.sessionId, after_cursor: afterCursor, max_entries: maxEntries },
       options,
       REPLY_FRAME_LIMIT,
     );
-    return parseSessionSnapshot(data);
+    return parseSnapshotPage(data, { sessionId: input.sessionId, afterCursor, maxEntries });
   }
 
   /** get_detail: Core-verified content for one detail reference. */
@@ -913,7 +928,7 @@ export class GatewayTransport implements ConnectionTransport {
       REPLY_FRAME_LIMIT,
     );
     if (typeof data !== 'string') {
-      throw new GatewayError('invalid_message', "Gateway 'get_detail' data must be a string", {
+      throw new GatewayError('invalid_request', "Gateway 'get_detail' data must be a string", {
         method: 'get_detail',
       });
     }
