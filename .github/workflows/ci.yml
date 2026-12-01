@@ -41,5 +41,14 @@ jobs:
       - name: Build package
         run: npm run build
 
+      - name: Build Android relay probe
+        run: |
+          rustup target add x86_64-linux-android
+          mkdir -p bin
+          sh native/relay-probe/build.sh bin/relay-probe
+
       - name: Verify package tarball
-        run: npm pack --dry-run
+        run: |
+          archive=$(npm pack --silent)
+          tar -xOf "$archive" package/bin/relay-probe | cmp - bin/relay-probe
+          tar -tf "$archive" package/dist/index.js
