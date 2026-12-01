@@ -524,8 +524,11 @@ export class DefaultPeerClient implements PeerClient {
     if (binding === null) return null;
     const receipt = await this.lookupReceipt(requestId, options);
     const state = stateForReceipt(receipt);
-    if (state === binding.state) return { binding, receipt };
-    const updated: RequestBinding = { ...binding, state };
+    // Cancellation and event checkpoints can advance while the peer is answering.
+    const current = await this.store.read(requestId);
+    if (current === null) return null;
+    if (state === current.state) return { binding: current, receipt };
+    const updated: RequestBinding = { ...current, state };
     await this.store.write(updated);
     return { binding: updated, receipt };
   }
