@@ -270,6 +270,25 @@ test('recover returns the original receipt for a persisted request identity', as
   assert.equal(recovered.binding.cursor, 'c2');
 });
 
+test('recovery retains a cancellation recorded during the receipt lookup', async () => {
+  const store = new MemoryRequestStore();
+  await store.write(binding({ state: 'running' }));
+  const transport = new ScriptedTransport();
+  const client = clientWith(transport, store);
+  transport.on('negotiate', () => negotiationAck());
+  transport.on('cancel', () => ({ accepted: false, state: 'rejected' }));
+  transport.on('lookup_receipt', async () => {
+    await client.cancel(REQUEST_ID);
+    return { receipt: formatLookupOutput(REQUESTER, { state: 'exited', taskId: TASK_ID, exitCode: 0 }) };
+  });
+
+  const recovered = await client.recover(REQUEST_ID);
+  assert.equal(recovered?.binding.state, 'exited');
+  assert.equal(recovered.binding.cancellation?.requested, true);
+  assert.equal(recovered.binding.cancellation.acknowledged, false);
+  assert.deepEqual(await store.read(REQUEST_ID), recovered.binding);
+});
+
 test('resumeEvents starts from the persisted cursor and persists each advance', async () => {
   const store = new MemoryRequestStore();
   await store.write(binding({ cursor: 'c0' }));
