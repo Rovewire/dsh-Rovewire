@@ -1,0 +1,435 @@
+{
+  "contract_version": 1,
+  "session": {
+    "schema": "roverire.session.v1",
+    "session_id": "00000000-0000-0000-0000-000000000010",
+    "owner": "requester-1",
+    "workspace_id": "fixture",
+    "profile_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "created_at": 1700000000,
+    "busy": false
+  },
+  "snapshot": {
+    "schema": "roverire.session-snapshot.v1",
+    "session": {
+      "schema": "roverire.session.v1",
+      "session_id": "00000000-0000-0000-0000-000000000010",
+      "owner": "requester-1",
+      "workspace_id": "fixture",
+      "profile_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "created_at": 1700000000,
+      "busy": true
+    },
+    "tasks": [
+      {
+        "task_id": "00000000-0000-0000-0000-000000000011",
+        "state": "running",
+        "attempts": [
+          {
+            "attempt_id": "00000000-0000-0000-0000-000000000012",
+            "outcome": "running",
+            "resumes_attempt_id": null
+          }
+        ]
+      }
+    ],
+    "log": [
+      {
+        "schema": "roverire.session-event.v1",
+        "session_id": "00000000-0000-0000-0000-000000000010",
+        "session_cursor": 1,
+        "event_kind": "user_input",
+        "occurred_at": 1700000001,
+        "task_id": "00000000-0000-0000-0000-000000000011",
+        "attempt_id": "00000000-0000-0000-0000-000000000012",
+        "payload": {
+          "text": "Inspect the workspace."
+        }
+      },
+      {
+        "schema": "roverire.session-event.v1",
+        "session_id": "00000000-0000-0000-0000-000000000010",
+        "session_cursor": 2,
+        "event_kind": "attempt_state",
+        "occurred_at": 1700000002,
+        "task_id": "00000000-0000-0000-0000-000000000011",
+        "attempt_id": "00000000-0000-0000-0000-000000000012",
+        "payload": {
+          "outcome": "running"
+        }
+      },
+      {
+        "schema": "roverire.session-event.v1",
+        "session_id": "00000000-0000-0000-0000-000000000010",
+        "session_cursor": 3,
+        "event_kind": "host.event",
+        "occurred_at": 1700000003,
+        "payload": {
+          "host": "fixture-host",
+          "event": "extra-diagnostics",
+          "optional": true,
+          "render_hint": "omit"
+        }
+      },
+      {
+        "schema": "roverire.session-event.v1",
+        "session_id": "00000000-0000-0000-0000-000000000010",
+        "session_cursor": 4,
+        "event_kind": "tool_call",
+        "occurred_at": 1700000004,
+        "task_id": "00000000-0000-0000-0000-000000000011",
+        "attempt_id": "00000000-0000-0000-0000-000000000012",
+        "step_id": "00000000-0000-0000-0000-000000000013",
+        "payload": {
+          "tool_call_id": "call-1",
+          "name": "an_unknown_tool",
+          "operation": "inspect",
+          "status": "completed",
+          "summary": {
+            "target": "<b>literal</b>"
+          },
+          "detail_ref": "detail-1",
+          "step_id": "00000000-0000-0000-0000-000000000013"
+        }
+      }
+    ],
+    "snapshot_cursor": 4
+  },
+  "suffix": [
+    {
+      "schema": "roverire.session-event.v1",
+      "session_id": "00000000-0000-0000-0000-000000000010",
+      "session_cursor": 5,
+      "event_kind": "agent_output",
+      "occurred_at": 1700000005,
+      "task_id": "00000000-0000-0000-0000-000000000011",
+      "attempt_id": "00000000-0000-0000-0000-000000000012",
+      "payload": {
+        "text": "Done."
+      }
+    },
+    {
+      "schema": "roverire.session-event.v1",
+      "session_id": "00000000-0000-0000-0000-000000000010",
+      "session_cursor": 6,
+      "event_kind": "attempt_state",
+      "occurred_at": 1700000006,
+      "task_id": "00000000-0000-0000-0000-000000000011",
+      "attempt_id": "00000000-0000-0000-0000-000000000012",
+      "payload": {
+        "outcome": "completed"
+      }
+    },
+    {
+      "schema": "roverire.session-event.v1",
+      "session_id": "00000000-0000-0000-0000-000000000010",
+      "session_cursor": 7,
+      "event_kind": "task_state",
+      "occurred_at": 1700000007,
+      "task_id": "00000000-0000-0000-0000-000000000011",
+      "attempt_id": "00000000-0000-0000-0000-000000000012",
+      "payload": {
+        "state": "completed"
+      }
+    },
+    {
+      "schema": "roverire.session-event.v1",
+      "session_id": "00000000-0000-0000-0000-000000000010",
+      "session_cursor": 8,
+      "event_kind": "user_input",
+      "occurred_at": 1700000008,
+      "task_id": "00000000-0000-0000-0000-000000000014",
+      "payload": {
+        "text": "Follow up."
+      }
+    },
+    {
+      "schema": "roverire.session-event.v1",
+      "session_id": "00000000-0000-0000-0000-000000000010",
+      "session_cursor": 9,
+      "event_kind": "task_state",
+      "occurred_at": 1700000009,
+      "task_id": "00000000-0000-0000-0000-000000000014",
+      "payload": {
+        "state": "queued"
+      }
+    }
+  ],
+  "incremental": [
+    {
+      "after": 0,
+      "max": 2,
+      "delivered": [
+        1,
+        2
+      ],
+      "latest": 9,
+      "confirmed": 2,
+      "inserted": 2,
+      "duplicates": 0,
+      "ack": 2
+    },
+    {
+      "after": 2,
+      "max": 3,
+      "delivered": [
+        2,
+        3,
+        4
+      ],
+      "latest": 9,
+      "confirmed": 4,
+      "inserted": 2,
+      "duplicates": 1,
+      "ack": 4
+    },
+    {
+      "after": 4,
+      "max": 256,
+      "delivered": [
+        5,
+        6,
+        7,
+        8,
+        9
+      ],
+      "latest": 9,
+      "confirmed": 9,
+      "inserted": 5,
+      "duplicates": 0,
+      "ack": 9
+    },
+    {
+      "after": 9,
+      "max": 256,
+      "delivered": [],
+      "latest": 9,
+      "confirmed": 9,
+      "inserted": 0,
+      "duplicates": 0,
+      "ack": null
+    }
+  ],
+  "rejected_after_four": [
+    {
+      "reason": "gap",
+      "max": 2,
+      "delivered": [
+        6
+      ],
+      "latest": 9
+    },
+    {
+      "reason": "reordered",
+      "max": 2,
+      "delivered": [
+        5,
+        4
+      ],
+      "latest": 9
+    },
+    {
+      "reason": "in_batch_repeat",
+      "max": 2,
+      "delivered": [
+        5,
+        5
+      ],
+      "latest": 9
+    },
+    {
+      "reason": "oversized",
+      "max": 1,
+      "delivered": [
+        5,
+        6
+      ],
+      "latest": 9
+    },
+    {
+      "reason": "regressive_watermark",
+      "max": 2,
+      "delivered": [
+        5,
+        6
+      ],
+      "latest": 5
+    },
+    {
+      "reason": "false_empty",
+      "max": 2,
+      "delivered": [],
+      "latest": 9
+    },
+    {
+      "reason": "foreign_session",
+      "max": 2,
+      "delivered": [
+        5
+      ],
+      "latest": 9,
+      "replace_session_id": "00000000-0000-0000-0000-000000000099"
+    },
+    {
+      "reason": "conflicting_duplicate",
+      "max": 2,
+      "delivered": [
+        4,
+        5
+      ],
+      "latest": 9,
+      "replace_first_payload": {
+        "tool_call_id": "other-call",
+        "name": "an_unknown_tool",
+        "status": "completed",
+        "summary": {
+          "target": "different"
+        }
+      }
+    },
+    {
+      "reason": "unknown_required_kind",
+      "max": 2,
+      "delivered": [
+        5
+      ],
+      "latest": 9,
+      "replace_first_kind": "unknown.control"
+    },
+    {
+      "reason": "required_host_event",
+      "max": 2,
+      "delivered": [
+        5
+      ],
+      "latest": 9,
+      "replace_first_kind": "host.event",
+      "replace_first_payload": {
+        "host": "fixture-host",
+        "event": "required",
+        "optional": false
+      }
+    }
+  ],
+  "snapshot_then_suffix": {
+    "max": 2,
+    "delivered": [
+      5,
+      6
+    ],
+    "trace": [
+      "snapshot",
+      "ack:4",
+      "events:4:2",
+      "ack:6"
+    ],
+    "confirmed": 6
+  },
+  "crash_before_commit": {
+    "delivered": [
+      1,
+      2
+    ],
+    "latest": 9,
+    "confirmed_after_reopen": 0,
+    "cursors_after_reopen": [],
+    "acks": []
+  },
+  "lost_ack": {
+    "delivered": [
+      1,
+      2
+    ],
+    "latest": 9,
+    "cursor_after_failure": 2,
+    "resume_batch": [
+      3,
+      4
+    ],
+    "resume_trace": [
+      "ack:2",
+      "events:2:2",
+      "ack:4"
+    ]
+  },
+  "offline": {
+    "confirmed": 9,
+    "cursors": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "tasks": [
+      {
+        "task_id": "00000000-0000-0000-0000-000000000011",
+        "state": "completed",
+        "attempts": [
+          {
+            "attempt_id": "00000000-0000-0000-0000-000000000012",
+            "outcome": "completed",
+            "resumes_attempt_id": null
+          }
+        ]
+      },
+      {
+        "task_id": "00000000-0000-0000-0000-000000000014",
+        "state": "queued",
+        "attempts": []
+      }
+    ],
+    "uncached_message": "reconnect required"
+  },
+  "detail": {
+    "session_cursor": 4,
+    "reference": {
+      "id": "detail-1",
+      "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    },
+    "plain_summary": "{\"target\":\"<b>literal</b>\"}",
+    "verified_utf8": "hello",
+    "tampered_utf8": "hello!",
+    "expected_on_bad_digest": "integrity_error"
+  },
+  "recovery": {
+    "approved_input_digest": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "pending": {
+      "key": {
+        "executor_id": "executor-1",
+        "request_id": "01-pending"
+      },
+      "session_id": null,
+      "task_id": null,
+      "attempt_id": null,
+      "state": "pending",
+      "submission_digest": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    },
+    "running": {
+      "key": {
+        "executor_id": "executor-1",
+        "request_id": "02-running"
+      },
+      "session_id": "00000000-0000-0000-0000-000000000010",
+      "task_id": "00000000-0000-0000-0000-000000000011",
+      "attempt_id": "00000000-0000-0000-0000-000000000012",
+      "state": "running",
+      "submission_digest": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    },
+    "cancellation_pending": {
+      "key": {
+        "executor_id": "executor-1",
+        "request_id": "03-cancellation"
+      },
+      "session_id": "00000000-0000-0000-0000-000000000010",
+      "task_id": "00000000-0000-0000-0000-000000000011",
+      "attempt_id": "00000000-0000-0000-0000-000000000012",
+      "state": "cancellation_pending",
+      "submission_digest": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    }
+  }
+}
