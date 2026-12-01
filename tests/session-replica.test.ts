@@ -630,6 +630,37 @@ test('the durable replica is readable offline with its projected tasks', async (
   assert.equal(detail.state === 'reconnect_required' ? detail.message : '', fixture.offline.uncached_message);
 });
 
+test('an in-flight detail cannot overwrite a newly confirmed replica prefix', async () => {
+  const fixture = await loadFixture();
+  const sessionId = fixture.session.session_id;
+  const transport = new ScriptedTransport(fixture);
+  const originalGetDetail = transport.getDetail.bind(transport);
+  let entered!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  transport.getDetail = async () => {
+    entered();
+    await released;
+    return await originalGetDetail();
+  };
+  const replica = new SessionReplica({ store: new MemoryReplicaStore(), transport });
+  await replica.pull(sessionId, { maxEntries: 3 });
+  const loading = replica.detail(sessionId, fixture.detail.reference);
+  await started;
+  try {
+    await assert.rejects(replica.pull(sessionId), { code: 'busy' });
+  } finally {
+    release();
+    await loading;
+  }
+  const pulled = await replica.pull(sessionId);
+  assert.ok(pulled.confirmedCursor > 3);
+  const state = await replica.read(sessionId);
+  assert.equal(state?.confirmedCursor, pulled.confirmedCursor);
+  assert.equal(state?.details[0]?.sha256, fixture.detail.reference.sha256);
+});
+
 test('detail content is verified against its digest pin', async () => {
   const fixture = await loadFixture();
   const transport = new ScriptedTransport(fixture);

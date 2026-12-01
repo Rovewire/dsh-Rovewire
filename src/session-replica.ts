@@ -604,44 +604,47 @@ export class SessionReplica {
     if (reference.sha256 !== undefined && !isSha256(reference.sha256)) {
       throw new ReplicaError('integrity_error', 'Detail digest pin is not a SHA-256 value', { sessionId });
     }
-    const state = (await this.#load(sessionId)) ?? emptyReplicaState(sessionId);
-    const cached = findDetail(state.details, reference);
-    if (cached !== undefined) {
-      const digest = hashContent(cached.content);
-      if (digest === cached.sha256 && (reference.sha256 === undefined || reference.sha256 === cached.sha256)) {
-        return { state: 'verified', content: cached.content, sha256: cached.sha256 };
-      }
-    }
-    if (this.#transport === null) {
+    // Detail caching must not replace a newer confirmed prefix or its ack.
+    return await this.#withFlight(sessionId, async () => {
+      const state = (await this.#load(sessionId)) ?? emptyReplicaState(sessionId);
+      const cached = findDetail(state.details, reference);
       if (cached !== undefined) {
-        throw new ReplicaError('integrity_error', 'Cached detail failed its digest check', { sessionId });
+        const digest = hashContent(cached.content);
+        if (digest === cached.sha256 && (reference.sha256 === undefined || reference.sha256 === cached.sha256)) {
+          return { state: 'verified', content: cached.content, sha256: cached.sha256 };
+        }
       }
-      return { state: 'reconnect_required', message: 'reconnect required' };
-    }
-    const transport = this.#transport;
-    let content: string;
-    try {
-      content = (await transport.getDetail({ sessionId, detailRef: reference.id }, options)).content;
-    } catch (error) {
-      const mapped = mapTransportError(error, sessionId);
-      if (mapped.code === 'offline') {
+      if (this.#transport === null) {
         if (cached !== undefined) {
           throw new ReplicaError('integrity_error', 'Cached detail failed its digest check', { sessionId });
         }
         return { state: 'reconnect_required', message: 'reconnect required' };
       }
-      throw mapped;
-    }
-    const digest = hashContent(content);
-    if (reference.sha256 !== undefined && digest !== reference.sha256) {
-      throw new ReplicaError('integrity_error', 'Detail content does not match its digest pin', { sessionId });
-    }
-    const details = [
-      ...state.details.filter((entry) => entry.id !== reference.id),
-      { id: reference.id, sha256: digest, content },
-    ];
-    await this.#save({ ...state, details });
-    return { state: 'verified', content, sha256: digest };
+      const transport = this.#transport;
+      let content: string;
+      try {
+        content = (await transport.getDetail({ sessionId, detailRef: reference.id }, options)).content;
+      } catch (error) {
+        const mapped = mapTransportError(error, sessionId);
+        if (mapped.code === 'offline') {
+          if (cached !== undefined) {
+            throw new ReplicaError('integrity_error', 'Cached detail failed its digest check', { sessionId });
+          }
+          return { state: 'reconnect_required', message: 'reconnect required' };
+        }
+        throw mapped;
+      }
+      const digest = hashContent(content);
+      if (reference.sha256 !== undefined && digest !== reference.sha256) {
+        throw new ReplicaError('integrity_error', 'Detail content does not match its digest pin', { sessionId });
+      }
+      const details = [
+        ...state.details.filter((entry) => entry.id !== reference.id),
+        { id: reference.id, sha256: digest, content },
+      ];
+      await this.#save({ ...state, details });
+      return { state: 'verified', content, sha256: digest };
+    });
   }
 
   /** Close the store. Idempotent. */
