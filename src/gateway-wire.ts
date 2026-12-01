@@ -553,6 +553,9 @@ export const KNOWN_EVENT_KINDS: readonly string[] = [
   'task_state',
   'tool_call',
   'agent_output',
+  'reasoning_text',
+  'step_state',
+  'artifact_ref',
   'host.event',
 ];
 

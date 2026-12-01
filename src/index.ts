@@ -1,19 +1,4 @@
-/**
- * Cordis plugin entry for the Rovewire connection layer.
- *
- * `apply` wires exactly three things and nothing else: a request store, a
- * transport, and the client that ties them together. Nothing is spawned and no
- * storage handle is opened until a caller actually talks to a peer, so loading
- * the plugin into a host that never uses it costs nothing.
- *
- * Teardown is tied to the owning fiber. The registered effect closes the client,
- * which terminates the child process, waits for it to exit, and then closes the
- * storage handle — so a dispose, unload, or config reload leaves no orphan
- * process and no dangling KV unit behind.
- *
- * @module
- */
-
+/** Cordis entry point for the Rovewire connection and optional host adapter. */
 import { defaultProbePath } from './bridge.js';
 import { Service, type Context, type Plugin } from '@deepseek-ai/cordis';
 import { createPeerClient, type PeerClient } from './client.js';
@@ -30,9 +15,22 @@ import { REQUESTER_ID_PATTERN } from './receipts.js';
 import { DEFAULT_CAPABILITIES } from './client.js';
 import { StdioNdjsonTransport } from './transport.js';
 import { GATEWAY_CAPABILITIES } from './gateway-wire.js';
-import { GatewayTransport } from './gateway-transport.js';
+import { GatewayTransport, type GatewayAttach } from './gateway-transport.js';
 import { FileReplicaStore, MemoryReplicaStore, SessionReplica, type ReplicaStore } from './session-replica.js';
 
+import { Config as configSchema } from './config-schema.js';
+import { ConfigError, parseDevice, parseExposure, parsePresets } from './session-config.js';
+import { RovewireConnect, type RovewireConnectHost } from './rovewire-connect.js';
+import { RemoteLifecycleGate } from './remote-lifecycle.js';
+import {
+  authorizeWorkspace, type AgentPermissionPreset, type RemoteDevice, type WorkspaceExposure, type WorkspacePolicyHost,
+} from './workspace-policy.js';
+
+export { ConfigError };
+export * from './workspace-policy.js';
+export * from './remote-lifecycle.js';
+export * from './rovewire-connect.js';
+export type { ConversationRow, ConversationView } from './conversation-view.js';
 export * from './bridge.js';
 export * from './json.js';
 export * from './receipts.js';
@@ -72,6 +70,10 @@ export interface Config {
   readonly requesterId?: string;
   readonly requestTimeoutMs?: number;
   readonly capabilities?: readonly string[];
+  readonly gatewayMode?: 'owned' | 'attached';
+  readonly device?: RemoteDevice;
+  readonly workspaceExposure?: WorkspaceExposure;
+  readonly permissionPresets?: readonly AgentPermissionPreset[];
   /** R1: Gateway executable to spawn (owned mode). */
   readonly gatewayCommand?: string;
   readonly gatewayArgs?: readonly string[];
@@ -94,21 +96,19 @@ export interface ResolvedConfig {
   readonly requestTimeoutMs: number;
   readonly capabilities: readonly string[];
   readonly transport: 'stdio' | 'gateway';
+  readonly gatewayMode: 'owned' | 'attached';
+  readonly device: RemoteDevice | undefined;
+  readonly workspaceExposure: WorkspaceExposure;
+  readonly permissionPresets: readonly AgentPermissionPreset[];
   readonly gatewayCommand: string | undefined;
   readonly gatewayArgs: readonly string[];
   readonly identity: string | undefined;
   readonly replicaPath: string | undefined;
 }
 
-/** Raised when plugin configuration is unusable. */
-export class ConfigError extends Error {
-  readonly code = 'config_invalid';
-
-  constructor(message: string) {
-    super(message);
-    this.name = 'ConfigError';
-  }
-}
+export const Config = configSchema;
+// Cordis's TypeScript overloads distinguish a Standard Schema from a callable config transform.
+const pluginConfig: Pick<typeof Config, '~standard'> = Config;
 
 const BACKEND_NAME_PATTERN = /^[a-z][a-z0-9_]*$/;
 
@@ -166,16 +166,24 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
   if (transport !== 'stdio' && transport !== 'gateway') {
     throw new ConfigError("config.transport must be 'stdio' or 'gateway'");
   }
+  const gatewayMode = config.gatewayMode === undefined ? 'owned' : config.gatewayMode;
+  if (gatewayMode !== 'owned' && gatewayMode !== 'attached') {
+    throw new ConfigError("config.gatewayMode must be 'owned' or 'attached'");
+  }
   const gatewayCommand = config.gatewayCommand;
   if (gatewayCommand !== undefined && !isNonEmptyString(gatewayCommand)) {
     throw new ConfigError('config.gatewayCommand must be a non-empty string');
   }
-  if (transport === 'gateway' && gatewayCommand === undefined) {
+  if (transport === 'gateway' && gatewayMode === 'owned' && gatewayCommand === undefined) {
     throw new ConfigError("config.gatewayCommand is required when config.transport is 'gateway'");
   }
   const gatewayArgs = config.gatewayArgs;
   if (gatewayArgs !== undefined && !isStringArray(gatewayArgs)) {
     throw new ConfigError('config.gatewayArgs must be an array of strings');
+  }
+  if (transport === 'gateway' && gatewayMode === 'attached'
+      && (gatewayCommand !== undefined || (gatewayArgs?.length ?? 0) > 0)) {
+    throw new ConfigError('Attached Gateway mode cannot configure an owned Gateway command or arguments');
   }
   const identity = config.identity;
   if (identity !== undefined && (typeof identity !== 'string' || !REQUESTER_ID_PATTERN.test(identity))) {
@@ -200,6 +208,10 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
     requestTimeoutMs,
     capabilities,
     transport,
+    gatewayMode,
+    device: parseDevice(config.device),
+    workspaceExposure: parseExposure(config.workspaceExposure),
+    permissionPresets: parsePresets(config.permissionPresets),
     gatewayCommand,
     gatewayArgs: gatewayArgs ?? [],
     identity,
@@ -223,24 +235,37 @@ export class RovewireConnectionService extends Service {
   /** Durable session replica in 'gateway' mode; null for the R0 stdio probe. */
   readonly replica: SessionReplica | null;
 
-  constructor(ctx: Context, config: ResolvedConfig) {
+  readonly connect: RovewireConnect | null;
+  readonly lifecycle = new RemoteLifecycleGate();
+
+  constructor(ctx: Context, config: ResolvedConfig, attach?: GatewayAttach) {
+    if (config.transport === 'gateway' && config.gatewayMode === 'attached' && attach === undefined) {
+      throw new ConfigError('Attached Gateway mode requires an authenticated Gateway attachment adapter');
+    }
+    if (config.transport === 'gateway' && config.gatewayMode === 'attached' && attach?.identity !== undefined
+        && config.identity !== undefined && config.identity !== attach.identity) {
+      throw new ConfigError('Gateway attachment identity does not match config.identity');
+    }
     super(ctx, ROVEWIRE_SERVICE_NAME);
     const { store, kind } = createRequestStore(ctx, config);
     if (config.transport === 'gateway') {
-      const gatewayCommand = config.gatewayCommand;
-      if (gatewayCommand === undefined) {
-        throw new ConfigError('Gateway transport requires config.gatewayCommand');
-      }
+      const endpoint = config.gatewayMode === 'attached' && attach !== undefined
+        ? { attach }
+        : {
+            ...(config.gatewayCommand === undefined ? {} : { gatewayCommand: config.gatewayCommand }),
+            gatewayArgs: config.gatewayArgs,
+            ...(config.cwd === undefined ? {} : { cwd: config.cwd }),
+            ...(config.env === undefined ? {} : { env: config.env }),
+          };
       const transport = new GatewayTransport({
-        gatewayCommand,
-        gatewayArgs: config.gatewayArgs,
-        ...(config.cwd === undefined ? {} : { cwd: config.cwd }),
-        ...(config.env === undefined ? {} : { env: config.env }),
+        ...endpoint,
         ...(config.identity === undefined ? {} : { identity: config.identity }),
+        capabilities: config.capabilities,
         requestTimeoutMs: config.requestTimeoutMs,
       });
       this.gateway = transport;
       this.replica = new SessionReplica({ store: createReplicaStore(ctx, config), transport });
+      this.connect = new RovewireConnect(transport, this.replica, config.device, config.permissionPresets);
       this.client = createPeerClient({
         transport,
         store,
@@ -257,6 +282,7 @@ export class RovewireConnectionService extends Service {
       });
       this.gateway = null;
       this.replica = null;
+      this.connect = null;
       this.client = createPeerClient({
         transport,
         store,
@@ -282,12 +308,21 @@ export class RovewireConnectionService extends Service {
     return undefined;
   }
 
-  /** Close the peer and every store. Idempotent. */
+  async authorizeWorkspace(workspaceId: string, profile: unknown, host: WorkspacePolicyHost) {
+    return await authorizeWorkspace(this.config.workspaceExposure, workspaceId, profile, host);
+  }
+
+  /** Close the host registrations, peer, and stores. Idempotent. */
   async dispose(): Promise<void> {
+    this.lifecycle.close();
     try {
-      await this.client.close();
+      this.connect?.close();
     } finally {
-      await this.replica?.close();
+      try {
+        await this.client.close();
+      } finally {
+        await this.replica?.close();
+      }
     }
   }
 }
@@ -331,23 +366,31 @@ function readStorageHub(ctx: Context): StorageHub | undefined {
   return isStorageHub(candidate) ? candidate : undefined;
 }
 
-/**
- * Load the connection layer into a host context.
- *
- * @param ctx — owning Cordis context.
- * @param config — peer command and storage selection.
- * @throws {ConfigError} when configuration is invalid.
- */
-export function apply(ctx: Context, config?: Config): void {
-  const resolved = resolveConfig(config);
-  const service = new RovewireConnectionService(ctx, resolved);
-  ctx.fiber.effect(() => () => service.dispose(), 'rovewire:connection');
+export interface RovewireHostAdapters {
+  readonly attach?: GatewayAttach;
+  readonly connect?: RovewireConnectHost;
 }
 
-/** Cordis plugin object; load with `ctx.plugin(RovewirePlugin, config)`. */
-export const RovewirePlugin: Plugin.Object<Config> = {
-  name: ROVEWIRE_SERVICE_NAME,
-  apply,
-};
+function install(ctx: Context, config: Config | undefined, host?: RovewireHostAdapters): void {
+  const service = new RovewireConnectionService(ctx, resolveConfig(config), host?.attach);
+  ctx.fiber.effect(() => () => service.dispose(), 'rovewire:connection');
+  if (host?.connect !== undefined) service.connect?.mount(host.connect);
+}
 
+/** Load the packaged bundle through the normal Cordis entry point. */
+export function apply(ctx: Context, config?: Config): void {
+  install(ctx, config);
+}
+
+/** Integrate a host-supplied navigation adapter or authenticated Gateway attachment. */
+export function createRovewirePlugin(host: RovewireHostAdapters) {
+  return {
+    name: ROVEWIRE_SERVICE_NAME,
+    Config: pluginConfig,
+    apply: (ctx: Context, config?: Config) => install(ctx, config, host),
+  } satisfies Plugin.Object;
+}
+
+export const name = ROVEWIRE_SERVICE_NAME;
+export const RovewirePlugin = { name, Config: pluginConfig, apply } satisfies Plugin.Object;
 export default RovewirePlugin;

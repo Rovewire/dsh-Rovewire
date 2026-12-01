@@ -44,12 +44,15 @@ Attached mode uses an endpoint somebody else owns:
       attach: { open: () => openStreamPair(), dispose: () => detach(), identity: '...' },
     })
 
-Plugin configuration exposes the owned form:
+The plugin uses `gatewayMode` to select the endpoint. See
+[R1-A minimal DSH New Session](r1-minimal-ui.md) for the complete configuration
+and host adapter contract.
 
 | Key | Meaning |
 | --- | --- |
 | `transport: 'stdio' \| 'gateway'` | Which wire to use; `stdio` remains the default |
-| `gatewayCommand`, `gatewayArgs` | Owned Gateway executable; required for `gateway` |
+| `gatewayMode` | `owned` (default) or `attached` with an injected `GatewayAttach` |
+| `gatewayCommand`, `gatewayArgs` | Gateway bridge command and arguments for `owned` mode |
 | `identity` | Authenticated Gateway identity used to address receipts |
 | `replicaPath` | Directory for the durable replica; absent means process-local |
 | `capabilities` | Overrides the default capability offer |

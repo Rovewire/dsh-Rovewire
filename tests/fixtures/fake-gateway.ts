@@ -303,7 +303,7 @@ export class FakeCore {
       },
     ];
     const outcome = { task_id: taskId, attempt_id: attemptId, state: 'running' };
-    this.records.set(requestId, { kind: 'task', record: outcome });
+    this.records.set(requestId, { kind: 'task', record: { ...outcome, schema: 'roverire.agent-receipt.v1', session_id: this.sessionId, request_id: requestId } });
     return ok('submit_turn', outcome);
   }
 
