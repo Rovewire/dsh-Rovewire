@@ -1,308 +1,857 @@
 window.__ModuleLoader__.load({
   id: 'dsh-rovewire-local-lab',
-  factory(require) {
-    const { createElement: h, useEffect, useRef, useState } = require('react');
-    const { createScope, MutableSessionEventSource } = require('@deepseek-ai/dsh-api-session-controller');
-    const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
-    const kind = 'rovewire-conversation';
-    const label = 'Rovewire 对话';
-    const unsupported = async () => ({
-      ok: false, error: { code: 'rovewire/unsupported', message: '此联调会话仅支持串行文本指令', details: {} },
-    });
+  factory: function (require) {
+    var React = require('react');
+    var h = React.createElement;
+    var useEffect = React.useEffect;
+    var useMemo = React.useMemo;
+    var useRef = React.useRef;
+    var useState = React.useState;
+    var useSyncExternalStore = React.useSyncExternalStore;
+    var createScope = require('@deepseek-ai/dsh-api-session-controller').createScope;
+    var MutableSessionEventSource = require('@deepseek-ai/dsh-api-session-controller').MutableSessionEventSource;
+    var createSnapshotStore = require('@deepseek-ai/dsh-client-store').createSnapshotStore;
+    var reactDom = require('react-dom');
+    var createPortal = reactDom && reactDom.createPortal;
 
-    async function action(type, fields) {
-      const reply = await fetch('/rovewire-connect/action', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type, ...fields }),
+    var TAB_KIND = 'rovewire';
+    var TAB_ID = 'rovewire-panel';
+    var REMOTE_PANEL = 'rovewire.remote';
+    var REMOTE_SLOT = 'rovewire.remote.session';
+    var ROUTE = '/rovewire-connect';
+    var device = null;
+    var store = null;
+
+    function action(type, fields) {
+      return fetch(ROUTE + '/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(Object.assign({ type: type }, fields || {})),
+      }).then(function (reply) {
+        return reply.json().then(function (data) {
+          if (!reply.ok) throw new Error(data.message || 'Rovewire request failed');
+          return data;
+        });
       });
-      const data = await reply.json();
-      if (!reply.ok) throw new Error(data.message ?? 'Rovewire 请求失败');
-      return data;
     }
 
-    function makeBinding(ctx, viewId, initial) {
-      const sessionId = 'rovewire-lab-' + initial.sessionId;
-      const scoped = createScope(ctx, sessionId);
-      const empty = createSnapshotStore(undefined);
-      const state = createSnapshotStore({
-        sessionId, blank: false, running: false, openState: 'open', pendingSubmissions: [],
+    function tokenStyle(extra) {
+      return Object.assign({
+        fontFamily: 'inherit',
+        fontSize: 13,
+        lineHeight: '20px',
+        color: 'var(--dsw-alias-label-primary)',
+      }, extra || {});
+    }
+
+    function iconButtonStyle(disabled) {
+      return {
+        display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+        width: 28, height: 28, padding: 0, border: 'none', borderRadius: 'var(--dsw-radius-sm, 6px)',
+        background: 'transparent', color: 'var(--dsw-alias-label-secondary)',
+        cursor: disabled ? 'default' : 'pointer', opacity: disabled ? 0.45 : 1,
+      };
+    }
+
+    function createRemoteStore(ctx) {
+      var state = {
+        sessions: [], settings: null, device: null, presets: [], activeSessionId: undefined,
+        view: undefined, permission: null, binding: null, panel: 'devices',
+        settingsOpen: false, loading: false, error: '', creating: false, saveState: '', notice: '',
+      };
+      var listeners = new Set();
+      var shadowDisposers = [];
+      var activeBinding = null;
+      function emit() { listeners.forEach(function (listener) { listener(); }); }
+      function update(patch) { state = Object.assign({}, state, patch); emit(); }
+      function subscribe(listener) { listeners.add(listener); return function () { listeners.delete(listener); }; }
+      function snapshot() { return state; }
+
+      function installShadows() {
+        if (shadowDisposers.length > 0) return;
+        try {
+          shadowDisposers.push(ctx.slots.inject('conversation.input.permission', function () {
+            return ctx.slots.register({
+              name: 'conversation.input.permission', priority: -1,
+              inject: function () { return { hooks: { store: { getSnapshot: snapshot, subscribe: subscribe }, select: selectPermission } }; },
+            }, RemotePermissionControl);
+          }));
+          shadowDisposers.push(ctx.slots.inject('conversation.input.model', function () {
+            return ctx.slots.register({ name: 'conversation.input.model', priority: -1, inject: function () { return { available: false }; } }, function () { return null; });
+          }));
+        } catch (error) {
+          console.error('[rovewire] composer slot shadow failed:', error);
+          removeShadows();
+        }
+      }
+      function removeShadows() {
+        while (shadowDisposers.length > 0) {
+          try { shadowDisposers.pop()(); } catch (error) { console.error('[rovewire] shadow dispose failed:', error); }
+        }
+      }
+
+      function releaseBinding() {
+        if (activeBinding && typeof activeBinding.release === 'function') activeBinding.release();
+        activeBinding = null;
+      }
+
+      function refresh() {
+        update({ loading: true, error: '' });
+        return fetch(ROUTE + '/state').then(function (reply) {
+          if (!reply.ok) throw new Error('Rovewire state is unavailable');
+          return reply.json();
+        }).then(function (data) {
+          device = data.device || null;
+          update({ sessions: data.sessions || [], settings: data.settings || state.settings,
+            device: data.device || null, presets: (data.presets || []).map(clone), loading: false });
+        }).catch(function (error) {
+          // The first panel mount can race the host route registration; retry once.
+          setTimeout(function () {
+            fetch(ROUTE + '/state').then(function (reply) {
+              if (!reply.ok) throw new Error('Rovewire state is unavailable');
+              return reply.json();
+            }).then(function (data) {
+              device = data.device || device;
+              update({ sessions: data.sessions || [], settings: data.settings || state.settings,
+                device: data.device || device, presets: (data.presets || []).map(clone), loading: false, error: '' });
+            }).catch(function (retry) { update({ loading: false, error: retry.message || error.message }); });
+          }, 400);
+        });
+      }
+
+      function clone(value) { return JSON.parse(JSON.stringify(value)); }
+
+      function project(binding, payload, final) {
+        if (!binding || typeof binding.project !== 'function') return;
+        binding.project(payload.view === undefined ? payload : payload.view);
+        update({ view: payload.view, permission: payload.permission || state.permission,
+          activeSessionId: payload.summary ? payload.summary.sessionId : state.activeSessionId,
+          sessions: mergeSummary(state.sessions, payload.summary) });
+      }
+
+      function mergeSummary(sessions, summary) {
+        if (!summary) return sessions;
+        var found = false;
+        var next = sessions.map(function (row) {
+          if (row.sessionId !== summary.sessionId) return row;
+          found = true;
+          return summary;
+        });
+        if (!found) next.unshift(summary);
+        return next;
+      }
+
+      function open(sessionId) {
+        update({ activeSessionId: sessionId, view: undefined, error: '', permission: state.permission });
+        return action('open', { sessionId: sessionId }).then(function (result) {
+          if (result.status !== 'ok') throw new Error(result.message || 'Cannot open this session');
+          releaseBinding();
+          activeBinding = createBinding(ctx, result.summary, result.view, result.permission);
+          update({ binding: activeBinding, sessions: mergeSummary(state.sessions, result.summary) });
+          project(activeBinding, result, false);
+          installShadows();
+          ctx.layout.selectPanel(REMOTE_PANEL);
+          return action('sync', { sessionId: sessionId }).then(function (synced) {
+            if (synced.status === 'ok') project(activeBinding, synced, true);
+            return synced;
+          }, function () { return undefined; });
+        }).catch(function (error) { update({ error: error.message }); throw error; });
+      }
+
+      function create(selection, confirmed) {
+        update({ creating: true, error: '' });
+        return action('create', { selection: selection, confirmed: confirmed === true }).then(function (result) {
+          if (result.status === 'confirmation_required') { update({ creating: false }); return result; }
+          if (result.status !== 'ok') throw new Error(result.message || 'Cannot create the remote session');
+          releaseBinding();
+          activeBinding = createBinding(ctx, result.summary, result.view, result.permission);
+          update({ binding: activeBinding, activeSessionId: result.summary.sessionId,
+            sessions: mergeSummary(state.sessions, result.summary), creating: false });
+          project(activeBinding, result, false);
+          installShadows();
+          ctx.layout.selectPanel(REMOTE_PANEL);
+          return result;
+        }).catch(function (error) { update({ creating: false, error: error.message }); throw error; });
+      }
+
+      function submit(prompt) {
+        if (!activeBinding) return Promise.reject(new Error('Open a remote session first'));
+        update({ error: '' });
+        return activeBinding.submit(prompt);
+      }
+
+      function selectPermission(presetId, confirmed) {
+        if (!state.activeSessionId) return Promise.resolve({ status: 'error', message: 'No active session' });
+        return action('set-permission', { sessionId: state.activeSessionId, presetId: presetId, confirmed: confirmed === true })
+          .then(function (result) {
+            if (result.status === 'ok') update({ permission: result.permission, notice: '权限已更新' });
+            return result;
+          });
+      }
+
+      function saveSettings(patch, confirmed) {
+        update({ saveState: 'saving', error: '' });
+        return action('update-settings', { settings: patch, confirmed: confirmed === true }).then(function (result) {
+          if (result.status === 'confirmation_required') { update({ saveState: '' }); return result; }
+          if (result.status !== 'ok') throw new Error(result.message || 'Cannot save settings');
+          update({ settings: result.settings, saveState: 'saved', notice: '设置已保存' });
+          return result;
+        }).catch(function (error) { update({ saveState: '', error: error.message }); throw error; });
+      }
+
+      function addDirectory() {
+        update({ error: '' });
+        return ctx.uiWorkspace.pickDirectory().then(function (directory) {
+          if (directory === null) return { status: 'cancelled' };
+          return action('add-directory', { directory: directory }).then(function (result) {
+            if (result.status === 'ok') update({ settings: result.settings, notice: '目录已加入暴露列表' });
+            else if (result.message) update({ error: result.message });
+            return result;
+          });
+        }).catch(function (error) { update({ error: error.message }); return { status: 'error', message: error.message }; });
+      }
+
+      function removeDirectory(id) {
+        return action('remove-directory', { id: id }).then(function (result) {
+          if (result.status === 'ok') update({ settings: result.settings });
+          return result;
+        });
+      }
+
+      function localSessionSelected() {
+        if (state.activeSessionId === undefined) return;
+        releaseBinding();
+        removeShadows();
+        try { ctx.layout.selectPanel(null); } catch (ignored) {}
+        update({ activeSessionId: undefined, binding: null, view: undefined, permission: null });
+      }
+
+      function dispose() {
+        releaseBinding();
+        removeShadows();
+      }
+
+      return {
+        getSnapshot: snapshot, subscribe: subscribe, refresh: refresh, open: open, create: create,
+        submit: submit, selectPermission: selectPermission, saveSettings: saveSettings,
+        addDirectory: addDirectory, removeDirectory: removeDirectory, localSessionSelected: localSessionSelected,
+        setPanel: function (panel) { update({ panel: panel }); },
+        toggleSettings: function () { update({ settingsOpen: !state.settingsOpen }); },
+        dispose: dispose,
+        get binding() { return activeBinding; },
+      };
+    }
+
+    function createBinding(ctx, summary, view, permission) {
+      var serverId = summary.sessionId;
+      var sessionId = 'rovewire-remote-' + serverId;
+      var scoped = createScope(ctx, sessionId);
+      var empty = createSnapshotStore(undefined);
+      var sessionState = createSnapshotStore({
+        sessionId: sessionId, blank: false, running: false, openState: 'open', pendingSubmissions: [],
         subagent: null, removed: false, openError: null, hasMore: false, historyWasPartial: false,
         loadingOlder: false, historyLoadStatus: 'idle', promptError: null, lastAgentError: null,
         promptAttempted: false, awaitingFirstTurn: false,
       });
-      const eventSource = new MutableSessionEventSource();
-      const detailRefs = new Map();
-      const detailsInFlight = new Set();
-      let syncRequest;
-      let busy = false;
-      let disposed = false;
-      let synced = false;
-      let confirmed = 0;
-      let sequence = 0;
-      let turn = 0;
-      let step = 0;
-      let reasoning = '';
-      let toolId;
-      let stepOpen = false;
-      let submission;
+      var eventSource = new MutableSessionEventSource();
+      var detailRefs = new Map();
+      var detailsInFlight = new Set();
+      var disposed = false;
+      var sequence = 0;
+      var turn = 0;
+      var step = 0;
+      var reasoning = '';
+      var toolId;
+      var stepOpen = false;
+      var submission;
+      var confirmed = 0;
+      var busy = false;
+      var syncRequest;
 
-      const update = (delta) => state.set({ ...state.getSnapshot(), ...delta });
+      function update(delta) { sessionState.set(Object.assign({}, sessionState.getSnapshot(), delta)); }
 
-      function project(snapshot) {
-        const entries = [];
-        const append = (type, data, surface = false) => {
-          const seq = sequence++;
-          entries.push({
-            type: 'event',
-            event: { seq, time: Date.now(), type, data, ...(surface ? { surfaceOp: 'append' } : {}) },
-          });
-        };
-        for (const row of snapshot.rows.filter(({ cursor }) => cursor > confirmed)) {
-          const boundary = () => ({ turn, step });
-          const text = (value) => ({ type: 'text', text: value });
-          const assistant = (...parts) => append('assistant/message', {
-            ...boundary(), message: { id: sessionId + '/assistant/' + sequence, role: 'assistant', source: { kind: 'model', provider: 'rovewire', model: 'simulator' }, content: parts }, stream: [],
-          }, true);
+      function projectedEvents(snapshot) {
+        var entries = [];
+        function append(type, data, surface) {
+          var seq = sequence++;
+          entries.push({ type: 'event', event: Object.assign({ seq: seq, time: Date.now(), type: type, data: data }, surface ? { surfaceOp: 'append' } : {}) });
+        }
+        function boundary() { return { turn: turn, step: step }; }
+        function text(value) { return { type: 'text', text: value }; }
+        function assistant() {
+          var parts = Array.prototype.slice.call(arguments);
+          append('assistant/message', Object.assign({}, boundary(), {
+            message: { id: sessionId + '/assistant/' + sequence, role: 'assistant',
+              source: { kind: 'model', provider: 'rovewire', model: 'remote' }, content: parts }, stream: [],
+          }), true);
+        }
+        var rows = (snapshot.rows || []).filter(function (row) { return row.cursor > confirmed; });
+        rows.forEach(function (row) {
           switch (row.kind) {
             case 'user':
-              turn++;
-              step = 0;
-              toolId = undefined;
-              reasoning = '';
-              append('turn/start', { turn });
-              append('user/message', {
-                id: sessionId + '/user/' + turn, role: 'user', source: { kind: 'user' }, content: [text(row.text)],
-              }, true);
+              turn += 1; step = 0; toolId = undefined; reasoning = '';
+              append('turn/start', { turn: turn });
+              append('user/message', { id: sessionId + '/user/' + turn, role: 'user', source: { kind: 'user' }, content: [text(row.text)] }, true);
               break;
             case 'reasoning':
               reasoning += row.text;
               break;
             case 'step':
-              if (row.status === 'running') {
-                step++;
-                stepOpen = true;
-                append('step/start', boundary());
-              } else if (stepOpen) {
-                append('step/end', boundary());
-                stepOpen = false;
-              }
+              if (row.status === 'running') { step += 1; stepOpen = true; append('step/start', boundary()); }
+              else if (stepOpen) { append('step/end', boundary()); stepOpen = false; }
               break;
             case 'tool':
               if (row.status === 'running') {
                 toolId = sessionId + '/tool/' + row.cursor;
-                const args = JSON.stringify({ operation: row.operation });
-                assistant(...(reasoning ? [{ type: 'reasoning', text: reasoning }] : []),
-                  { type: 'tool-call', id: toolId, name: row.name, arguments: args });
+                var args = JSON.stringify({ operation: row.operation });
+                assistant.apply(null, (reasoning ? [{ type: 'reasoning', text: reasoning }] : []).concat([{ type: 'tool-call', id: toolId, name: row.name, arguments: args }]));
                 reasoning = '';
-                append('tool/call', { ...boundary(), callId: toolId, name: row.name, arguments: args });
+                append('tool/call', Object.assign({}, boundary(), { callId: toolId, name: row.name, arguments: args }));
               } else if (toolId) {
                 if (row.hasDetail) detailRefs.set(toolId, { cursor: row.cursor, summary: row.summary });
-                append('tool/result', {
-                  ...boundary(), message: {
-                    id: sessionId + '/result/' + row.cursor, role: 'tool', source: { kind: 'tool', callId: toolId }, toolCallId: toolId,
-                    content: [text(row.summary)], isError: row.status === 'failed',
-                  },
-                }, true);
+                append('tool/result', Object.assign({}, boundary(), {
+                  message: { id: sessionId + '/result/' + row.cursor, role: 'tool', source: { kind: 'tool', callId: toolId }, toolCallId: toolId,
+                    content: [text(row.summary)], isError: row.status === 'failed' },
+                }, true));
               }
               break;
             case 'agent':
-              if (!stepOpen) {
-                step++;
-                append('step/start', boundary());
-              }
-              assistant(...(reasoning ? [{ type: 'reasoning', text: reasoning }] : []), text(row.text));
+              if (!stepOpen) { step += 1; append('step/start', boundary()); }
+              assistant.apply(null, (reasoning ? [{ type: 'reasoning', text: reasoning }] : []).concat([text(row.text)]));
               reasoning = '';
               if (!stepOpen) append('step/end', boundary());
               break;
             case 'task':
-              if (['completed', 'failed', 'cancelled', 'outcome_unknown'].includes(row.status)) {
-                append('turn/end', { turn, reason: { kind: row.status === 'completed' ? 'completed' : 'interrupted' } });
+              if (['completed', 'failed', 'cancelled', 'outcome_unknown'].indexOf(row.status) >= 0) {
+                append('turn/end', { turn: turn, reason: { kind: row.status === 'completed' ? 'completed' : 'interrupted' } });
               }
               break;
           }
-        }
+        });
         confirmed = snapshot.confirmedCursor;
-        for (const entry of entries) eventSource.append(entry);
-        update({ running: !snapshot.canSubmit });
+        entries.forEach(function (entry) { eventSource.append(entry); });
+        update({ running: pendingOf(snapshot) });
       }
 
-      const timer = window.setInterval(async () => {
-        if (disposed || synced || busy || detailsInFlight.size || !state.getSnapshot().running) return;
-        synced = true;
-        syncRequest = action('sync', { viewId });
-        try {
-          const snapshot = await syncRequest;
-          if (!disposed) project(snapshot);
-        } catch (error) {
-          if (!disposed) update({ lastAgentError: error.message });
-        } finally { synced = false; syncRequest = undefined; }
-      }, 250);
+      function pendingOf(snapshot) {
+        return (snapshot.tasks || []).some(function (task) {
+          return ['completed', 'failed', 'cancelled', 'outcome_unknown'].indexOf(task.state) < 0;
+        });
+      }
 
-      async function expandTool(callId) {
-        const reference = detailRefs.get(callId);
-        if (disposed || reference === undefined || detailsInFlight.has(callId)) return;
+      function project(snapshot) { projectedEvents(snapshot); }
+
+      function expandTool(callId) {
+        var reference = detailRefs.get(callId);
+        if (disposed || !reference || detailsInFlight.has(callId)) return;
         detailsInFlight.add(callId);
-        let content;
-        try {
-          await syncRequest?.catch(() => {});
-          const result = await action('detail', { viewId, cursor: reference.cursor });
-          if (result.state !== 'verified') throw new Error(result.message);
-          content = [result.content, 'SHA-256 ' + result.sha256].join('\n');
+        var content;
+        action('detail', { sessionId: serverId, cursor: reference.cursor }).then(function (result) {
+          if (result.status !== 'ok') throw new Error(result.message || 'Detail unavailable');
+          if (result.detail.state !== 'verified') throw new Error(result.detail.message || 'Reconnect required');
+          content = [result.detail.content, 'SHA-256 ' + result.detail.sha256].join('\n');
           detailRefs.delete(callId);
-        } catch (error) {
+        }).catch(function (error) {
           content = 'Rovewire detail unavailable: ' + error.message;
-        } finally { detailsInFlight.delete(callId); }
-        if (disposed) return;
-
-        // Keep the native Tool node identity and disclosure state while upgrading its result.
-        const value = reference.summary + '\n\n' + content;
-        const window = eventSource.getSnapshot();
-        eventSource.replace(window.entries.map((entry) => {
-          const event = entry.event;
-          if (event.type !== 'tool/result' || event.data.message.toolCallId !== callId) return entry;
-          const message = { ...event.data.message, content: [{ type: 'text', text: value }] };
-          return { ...entry, event: { ...event, data: { ...event.data, message } } };
-        }), false);
+        }).then(function () {
+          detailsInFlight.delete(callId);
+          if (disposed || content === undefined) return;
+          var value = reference.summary + '\n\n' + content;
+          var window = eventSource.getSnapshot();
+          eventSource.replace(window.entries.map(function (entry) {
+            var event = entry.event;
+            if (event.type !== 'tool/result' || event.data.message.toolCallId !== callId) return entry;
+            var message = Object.assign({}, event.data.message, { content: [{ type: 'text', text: value }] });
+            return Object.assign({}, entry, { event: Object.assign({}, event, { data: Object.assign({}, event.data, { message: message }) }) });
+          }), false);
+        });
       }
 
-      const session = {
-        sessionId,
-        getSnapshot: () => state.getSnapshot(),
-        subscribe: (listener) => state.subscribe(listener),
-        projections: { faceOf: () => empty },
-        beginSubmission(input) {
-          const requestId = crypto.randomUUID();
-          submission = { input, requestId };
-          return { requestId, abandon() { if (submission?.requestId === requestId) submission = undefined; } };
+      var session = {
+        sessionId: sessionId,
+        getSnapshot: function () { return sessionState.getSnapshot(); },
+        subscribe: function (listener) { return sessionState.subscribe(listener); },
+        projections: { faceOf: function (name) { return empty; } },
+        beginSubmission: function (input) {
+          var requestId = crypto.randomUUID();
+          submission = { input: input, requestId: requestId };
+          return { requestId: requestId, abandon: function () { if (submission && submission.requestId === requestId) submission = undefined; } };
         },
-        async prompt(content, _mode, signal, requestId) {
-          if (busy || state.getSnapshot().running || signal?.aborted) return unsupported();
-          if (content.some((part) => part.type !== 'text')) return unsupported();
-          const pending = submission?.requestId === requestId ? submission : undefined;
+        prompt: function (content, mode, signal, requestId) {
+          if (busy || sessionState.getSnapshot().running || (signal && signal.aborted)) return Promise.resolve(unsupported());
+          if (content.some(function (part) { return part.type !== 'text'; })) return Promise.resolve(unsupported());
+          var pending = submission && submission.requestId === requestId ? submission : undefined;
           submission = undefined;
           busy = true;
           update({ running: true, promptAttempted: true, lastAgentError: null });
-          try {
-            project(await action('submit', { viewId, prompt: content.map((part) => part.text).join('\n') }));
-            pending?.input.onAccept?.();
-            pending?.input.onRetire?.({ reason: 'observed', attachments: [] });
-            return { ok: true, value: { accepted: true } };
-          } catch (error) {
-            update({ running: false, lastAgentError: error.message });
-            pending?.input.onRetire?.({ reason: 'failed' });
-            return { ok: false, error: { code: 'rovewire/failed', message: error.message, details: {} } };
-          } finally { busy = false; }
+          return action('submit', { sessionId: serverId, prompt: content.map(function (part) { return part.text; }).join('\n') })
+            .then(function (result) {
+              if (result.status !== 'ok') throw new Error(result.message || 'Remote submission failed');
+              project(result.view);
+              if (pending) { pending.input.onAccept && pending.input.onAccept(); pending.input.onRetire && pending.input.onRetire({ reason: 'observed', attachments: [] }); }
+              busy = false;
+              return { ok: true, value: { accepted: true } };
+            }).catch(function (error) {
+              update({ running: false, lastAgentError: error.message });
+              if (pending && pending.input.onRetire) pending.input.onRetire({ reason: 'failed' });
+              busy = false;
+              return { ok: false, error: { code: 'rovewire/failed', message: error.message, details: {} } };
+            });
         },
         cancel: unsupported, updateQueue: unsupported, rename: unsupported, command: unsupported,
-        readAttachment: unsupported, loadOlder: async () => {}, loadThrough: async () => {}, consumeOlder: () => false,
+        readAttachment: unsupported, loadOlder: function () { return Promise.resolve(); },
+        loadThrough: function () { return Promise.resolve(); }, consumeOlder: function () { return false; },
+        submit: function (prompt) {
+          if (!prompt || !prompt.trim()) return Promise.reject(new Error('Enter an instruction'));
+          if (busy) return Promise.reject(new Error('The previous turn must be resolved first'));
+          busy = true;
+          update({ running: true });
+          return action('submit', { sessionId: serverId, prompt: prompt }).then(function (result) {
+            if (result.status !== 'ok') throw new Error(result.message || 'Remote submission failed');
+            project(result.view);
+            busy = false;
+            return result;
+          }).catch(function (error) { busy = false; update({ running: false }); throw error; });
+        },
       };
-      const binding = { sessionId, session, eventSource, ctx: scoped.ctx };
-      let remove;
-      try {
-        remove = ctx.sessions.registerRovewireLabBinding(binding);
-        project(initial);
-      } catch (error) {
-        window.clearInterval(timer);
-        void scoped.fiber.dispose();
-        throw error;
-      }
+      var binding = { sessionId: sessionId, session: session, eventSource: eventSource, ctx: scoped.ctx };
+      var remove = ctx.sessions.registerRovewireLabBinding(binding);
       function release() {
         if (disposed) return;
         disposed = true;
-        window.clearInterval(timer);
-        remove();
+        try { remove(); } catch (error) { console.error('[rovewire] binding release failed:', error); }
         detailRefs.clear();
-        void scoped.fiber.dispose();
+        if (scoped.fiber) void scoped.fiber.dispose();
       }
-      return { sessionId, binding, ready: Promise.resolve(binding), release, expandTool, [Symbol.dispose]: release };
+      return {
+        sessionId: sessionId, serverId: serverId, binding: binding, session: session,
+        ready: Promise.resolve(binding), release: release, expandTool: expandTool, project: project,
+        submit: session.submit, get canSubmit() { return !sessionState.getSnapshot().running; },
+      };
     }
 
-    function MountedConversation({ renderFactorySlot }) {
-      return renderFactorySlot('conversation.content', {
-        variant: 'embedded', phase: 'active', hero: false, onWorkspaceSelected: () => {},
-      }, { slots: { views: ({ renderSlot }) => renderSlot('conversation.session', { view: 'chat' }) } });
+    function unsupported() {
+      return { ok: false, error: { code: 'rovewire/unsupported', message: 'This remote session only supports serial text instructions', details: {} } };
     }
 
-    function Setup({ ctx, SessionProvider, renderSlot }) {
-      const nativeChat = useRef(null);
-      const [configuration, setConfiguration] = useState();
-      const [reference, setReference] = useState();
-      const [error, setError] = useState('');
-      const [creating, setCreating] = useState(false);
-      useEffect(() => {
-        let alive = true;
-        action('open').then((result) => { if (alive) setConfiguration(result); },
-          (failure) => { if (alive) setError(failure.message); });
-        return () => { alive = false; };
-      }, []);
-      useEffect(() => {
-        if (!reference || !nativeChat.current) return;
-        const frame = nativeChat.current;
-        // Observe the official ToolRow's ARIA disclosure. The native row owns all clicks and keys.
-        const observer = new MutationObserver((records) => {
-          for (const record of records) {
-            const element = record.target;
-            if (element.getAttribute('aria-expanded') !== 'true') continue;
-            const row = element.closest('[data-tool]')?.closest('[data-chat-call-id]');
-            if (row) void reference.expandTool(row.getAttribute('data-chat-call-id'));
-          }
-        });
-        observer.observe(frame, { subtree: true, attributes: true, attributeFilter: ['aria-expanded'] });
-        return () => { observer.disconnect(); reference.release(); };
-      }, [reference]);
-      async function create(event) {
-        event.preventDefault();
-        if (!configuration || creating) return;
-        const data = new FormData(event.currentTarget);
-        setCreating(true);
-        setError('');
+    function useStoreValue() {
+      return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+    }
+
+    function FooterEntry(props) {
+      var snapshot = useStoreValue();
+      var wide = props.wide;
+      var openTab = function () { ctxRef.sidebarRight.openTab(TAB_KIND); };
+      var onClick = function () {
+        if (snapshot.binding) {
+          try { ctxRef.layout.selectPanel(REMOTE_PANEL); } catch (ignored) {}
+          return;
+        }
         try {
-          const { viewId, device } = configuration;
-          const snapshot = await action('create', {
-            viewId, selection: { deviceId: device.id, workspaceId: data.get('workspace'), presetId: data.get('preset') },
-          });
-          setReference(makeBinding(ctx, viewId, snapshot));
-        } catch (failure) { setError(failure.message); }
-        finally { setCreating(false); }
-      }
-      if (reference) {
-        return h('div', { ref: nativeChat, 'data-rovewire-native-chat': '', style: { display: 'flex', flexDirection: 'column',
-          minHeight: 0, height: '100%', overflow: 'hidden' } },
-        h('style', {}, '[data-rovewire-native-chat] [data-composer-card] button[aria-haspopup="menu"][aria-busy] { display: none; }'),
-        h(SessionProvider, { session: reference }, renderSlot('rovewire.lab.conversation', {})));
-      }
-      return h('div', { style: { padding: '1rem' } },
-        error && h('p', { role: 'alert' }, error),
-        configuration && h('form', { onSubmit: create },
-          h('p', {}, configuration.device.label),
-          h('label', { style: { display: 'block' } }, '工作区 ', h('select', { name: 'workspace' },
-            configuration.device.workspaces.map((item) => h('option', { value: item.id, key: item.id }, item.label)))),
-          h('label', { style: { display: 'block' } }, '权限预设 ', h('select', { name: 'preset' },
-            configuration.presets.map((item) => h('option', { value: item.id, key: item.id }, item.label)))),
-          h('button', { type: 'submit', disabled: creating, style: { marginTop: '1rem' } }, '新建远端会话')),
+          openTab();
+          return;
+        } catch (error) {
+          console.error('[rovewire] right sidebar is unavailable:', error);
+        }
+        // Pinned rc.3 has no root-level command that expands the right column.
+        // Press its own header affordance, then open the tab once the session
+        // surface it mounts exists; the follow-up request removes this bridge.
+        var attempts = 0;
+        var expandWhenReady = function () {
+          var expand = document.querySelector('[data-sidebar-right-expand]');
+          if (expand) {
+            expand.click();
+            setTimeout(function () {
+              try {
+                openTab();
+              } catch (error) {
+                console.error('[rovewire] right sidebar is unavailable after expand:', error);
+                try { ctxRef.layout.openRightbar(true, false); } catch (ignored) {}
+              }
+            }, 150);
+            return;
+          }
+          if (attempts++ < 20) { setTimeout(expandWhenReady, 100); return; }
+          try { ctxRef.layout.openRightbar(true, false); } catch (ignored) {}
+        };
+        expandWhenReady();
+      };
+      return h('button', {
+        type: 'button', title: 'Rovewire Connect', 'aria-label': 'Rovewire Connect',
+        onClick: onClick,
+        style: Object.assign(tokenStyle({
+          display: 'flex', alignItems: 'center', gap: 8, width: wide ? '100%' : 40,
+          height: 40, padding: wide ? '0 10px' : 0, margin: wide ? '0 0 2px' : '0 auto 2px',
+          border: 'none', borderRadius: 'var(--dsw-radius-md, 8px)', background: 'transparent',
+          cursor: 'pointer', justifyContent: wide ? 'flex-start' : 'center',
+        }), { color: 'var(--dsw-alias-label-secondary)' }),
+      },
+        h('span', { 'aria-hidden': 'true', style: { fontSize: 16, lineHeight: '16px' } }, '◈'),
+        wide ? h('span', { style: { color: 'var(--dsw-alias-label-primary)' } }, 'Rovewire Connect') : null,
       );
     }
 
+    function SectionTabs(props) {
+      var snapshot = props.snapshot;
+      return h('div', { style: { display: 'flex', alignItems: 'center', gap: 4 } },
+        h('button', {
+          type: 'button', onClick: function () { store.setPanel('devices'); },
+          style: tokenStyle({ padding: '4px 10px', border: 'none', borderRadius: 'var(--dsw-radius-md, 8px)',
+            background: snapshot.panel === 'devices' ? 'var(--dsw-alias-interactive-bg-active)' : 'transparent',
+            color: snapshot.panel === 'devices' ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-tertiary)',
+            cursor: 'pointer', fontWeight: 500 }),
+        }, '设备'),
+        h('button', {
+          type: 'button', disabled: true, title: '工作空间视图尚未实现', 'aria-disabled': 'true',
+          style: tokenStyle({ padding: '4px 10px', border: 'none', borderRadius: 'var(--dsw-radius-md, 8px)',
+            background: 'transparent', color: 'var(--dsw-alias-label-dimmed, var(--dsw-alias-label-tertiary))', cursor: 'default' }),
+        }, '工作空间'),
+      );
+    }
+
+    function SettingsCard(props) {
+      var snapshot = props.snapshot;
+      var settings = snapshot.settings;
+      if (!settings) return h('div', { style: { padding: 12, color: 'var(--dsw-alias-label-tertiary)' } }, '正在加载设置…');
+      var [draft, setDraft] = useState(settings);
+      var [confirmFull, setConfirmFull] = useState(false);
+      var [ack, setAck] = useState(false);
+      useEffect(function () { setDraft(settings); }, [settings]);
+      var exposure = draft.workspaceExposure || { mode: 'whitelist', directories: [] };
+      var update = function (patch) { setDraft(Object.assign({}, draft, patch)); };
+      var changeMode = function (mode) {
+        if (mode === 'unrestricted' && exposure.mode !== 'unrestricted') { setAck(false); setConfirmFull(true); return; }
+        update({ workspaceExposure: Object.assign({}, exposure, { mode: mode }) });
+      };
+      var save = function (confirmed) {
+        store.saveSettings(draft, confirmed === true).then(function (result) {
+          if (result.status === 'confirmation_required') { setAck(false); setConfirmFull(true); return; }
+          setConfirmFull(false);
+        }, function () {});
+      };
+      return h('div', { style: { margin: '8px 12px 12px', padding: 12, border: '0.5px solid var(--dsw-alias-border-l3)',
+        borderRadius: 'var(--dsw-radius-lg, 12px)', background: 'var(--dsw-alias-bg-layer-1)' } },
+        h('div', { style: tokenStyle({ fontWeight: 600, marginBottom: 8 }) }, 'Rovewire 设置'),
+        h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, 'Gateway 模式',
+          h('select', { value: draft.gatewayMode, onChange: function (event) { update({ gatewayMode: event.target.value }); },
+            style: tokenStyle({ display: 'block', width: '100%', marginTop: 2, padding: 4 }) },
+            h('option', { value: 'owned' }, 'owned（本机启动）'),
+            h('option', { value: 'attached' }, 'attached（外部托管）'))),
+        h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, 'Replica 目录',
+          h('input', { value: draft.replicaPath || '', onChange: function (event) { update({ replicaPath: event.target.value }); },
+            placeholder: '留空则仅进程内', style: tokenStyle({ display: 'block', width: '100%', marginTop: 2, padding: 4 }) }),
+          h('div', { style: tokenStyle({ marginTop: 2, fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }) },
+            '修改保存后需重启 DSH 才会按新目录重新绑定运行中的 ReplicaStore；当前进程不会热切换。')),
+        h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, '模型偏好',
+          h('input', { value: draft.model || '', onChange: function (event) { update({ model: event.target.value }); },
+            style: tokenStyle({ display: 'block', width: '100%', marginTop: 2, padding: 4 }) })),
+        h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, '默认权限预设',
+          h('select', { value: draft.defaultPresetId, onChange: function (event) { update({ defaultPresetId: event.target.value }); },
+            style: tokenStyle({ display: 'block', width: '100%', marginTop: 2, padding: 4 }) },
+            snapshot.presets.map(function (preset) { return h('option', { value: preset.id, key: preset.id }, preset.label || preset.id); }))),
+        h('div', { style: tokenStyle({ marginTop: 10, marginBottom: 4, fontWeight: 600 }) }, '本地工作区暴露'),
+        h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, '模式',
+          h('select', { value: exposure.mode, onChange: function (event) { changeMode(event.target.value); },
+            style: tokenStyle({ display: 'block', width: '100%', marginTop: 2, padding: 4 }) },
+            h('option', { value: 'whitelist' }, 'Workspace Whitelist（默认）'),
+            h('option', { value: 'unrestricted' }, 'Full Access（unrestricted）'))),
+        exposure.mode === 'unrestricted' ? h('div', { role: 'alert', style: tokenStyle({ color: 'var(--dsw-alias-state-error-primary)', marginBottom: 6 }) },
+          'Full Access 会以宿主用户权限暴露工作区之外的本地文件，必须显式确认。') : null,
+        (exposure.directories || []).map(function (entry) {
+          return h('div', { key: entry.id, style: { display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 } },
+            h('span', { style: tokenStyle({ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }), title: entry.directory }, entry.label || entry.directory),
+            h('button', { type: 'button', onClick: function () { store.removeDirectory(entry.id); }, style: tokenStyle({ border: 'none', background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', cursor: 'pointer' }) }, '移除'));
+        }),
+        h('button', { type: 'button', onClick: function () { store.addDirectory(); },
+          style: tokenStyle({ marginTop: 4, padding: '4px 8px', border: '0.5px solid var(--dsw-alias-border-l3)',
+            borderRadius: 'var(--dsw-radius-sm, 6px)', background: 'transparent', cursor: 'pointer' }) }, '+ 添加暴露目录'),
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginTop: 10 } },
+          h('button', { type: 'button', onClick: function () { save(false); },
+            style: tokenStyle({ padding: '5px 12px', border: 'none', borderRadius: 'var(--dsw-radius-md, 8px)',
+              background: 'var(--dsw-alias-state-business-primary)', color: '#fff', cursor: 'pointer' }) }, '保存'),
+          snapshot.saveState === 'saved' ? h('span', { style: tokenStyle({ color: 'var(--dsw-alias-label-tertiary)' }) }, '已保存') : null),
+        confirmFull ? ConfirmOverlay({
+          title: '启用 Full Access？', description: '这会把主机用户的完整执行面暴露给已授权对端。目录白名单不再作为安全边界。',
+          ack: ack, onAck: setAck, onCancel: function () { setConfirmFull(false); setAck(false); },
+          onConfirm: function () {
+            var next = Object.assign({}, draft, { workspaceExposure: Object.assign({}, exposure, { mode: 'unrestricted' }) });
+            setDraft(next);
+            store.saveSettings(next, true).then(function () { setConfirmFull(false); setAck(false); }, function () {});
+          },
+        }) : null,
+      );
+    }
+
+    function ConfirmOverlay(props) {
+      var content = h('div', { role: 'dialog', 'aria-modal': 'true', style: {
+        position: 'fixed', inset: 0, zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center',
+        background: 'rgba(0,0,0,0.45)' } },
+      h('div', { style: tokenStyle({ width: 380, maxWidth: '90vw', padding: 18, borderRadius: 'var(--dsw-radius-lg, 12px)',
+        background: 'var(--dsw-alias-bg-layer-1)', border: '0.5px solid var(--dsw-alias-border-l3)' }) },
+        h('div', { style: tokenStyle({ fontWeight: 600, fontSize: 15, marginBottom: 8 }) }, props.title),
+        h('div', { style: tokenStyle({ color: 'var(--dsw-alias-label-secondary)', marginBottom: 12 }) }, props.description),
+        h('label', { style: tokenStyle({ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 12 }) },
+          h('input', { type: 'checkbox', checked: props.ack, onChange: function (event) { props.onAck(event.target.checked); } }),
+          '我已了解风险并确认继续'),
+        h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8 } },
+          h('button', { type: 'button', onClick: props.onCancel, style: tokenStyle({ padding: '5px 12px', border: '0.5px solid var(--dsw-alias-border-l3)', borderRadius: 'var(--dsw-radius-md, 8px)', background: 'transparent', cursor: 'pointer' }) }, '取消'),
+          h('button', { type: 'button', disabled: !props.ack, onClick: props.onConfirm,
+            style: tokenStyle({ padding: '5px 12px', border: 'none', borderRadius: 'var(--dsw-radius-md, 8px)',
+              background: props.ack ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-interactive-bg-active)',
+              color: '#fff', cursor: props.ack ? 'pointer' : 'default' }) }, '确认继续'))));
+      return createPortal ? createPortal(content, document.body) : content;
+    }
+
+    function SessionRow(props) {
+      var snapshot = useStoreValue();
+      var active = snapshot.activeSessionId === props.session.sessionId;
+      return h('button', { type: 'button', onClick: function () { store.open(props.session.sessionId).catch(function () {}); },
+        style: tokenStyle({
+          display: 'flex', alignItems: 'center', gap: 8, width: '100%', padding: '5px 10px', border: 'none',
+          borderRadius: 'var(--dsw-radius-md, 8px)', background: active ? 'var(--dsw-alias-interactive-bg-active)' : 'transparent',
+          cursor: 'pointer', textAlign: 'left' }),
+        onMouseEnter: function (event) { if (!active) event.currentTarget.style.background = 'var(--dsw-alias-interactive-bg-hover)'; },
+        onMouseLeave: function (event) { if (!active) event.currentTarget.style.background = 'transparent'; } },
+        h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, props.session.title || '未命名远端会话'),
+        props.session.pending ? h('span', { title: '远端正在执行', style: { width: 6, height: 6, borderRadius: 3, background: 'var(--dsw-alias-state-business-primary)' } }) : null,
+        h('span', { style: tokenStyle({ fontSize: 12, color: 'var(--dsw-alias-label-caption)' }) }, '#' + String(props.session.confirmedCursor)));
+    }
+
+    function NewSessionForm(props) {
+      var snapshot = useStoreValue();
+      var [workspace, setWorkspace] = useState(snapshot.device && snapshot.device.workspaces[0] ? snapshot.device.workspaces[0].id : '');
+      var [preset, setPreset] = useState(snapshot.presets[0] ? snapshot.presets[0].id : '');
+      var [confirm, setConfirm] = useState(false);
+      var [ack, setAck] = useState(false);
+      var create = function (confirmed) {
+        var selection = { deviceId: snapshot.device ? snapshot.device.id : '', workspaceId: workspace, presetId: preset };
+        store.create(selection, confirmed === true).then(function (result) {
+          if (result && result.status === 'confirmation_required') setConfirm(true);
+          else props.onDone && props.onDone();
+        }, function () {});
+      };
+      return h('div', { style: { margin: '0 12px 10px', padding: 10, border: '0.5px solid var(--dsw-alias-border-l3)', borderRadius: 'var(--dsw-radius-lg, 12px)' } },
+        h('div', { style: tokenStyle({ fontWeight: 600, marginBottom: 8 }) }, '新建远端会话'),
+        h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, '工作区',
+          h('select', { value: workspace, onChange: function (event) { setWorkspace(event.target.value); },
+            style: tokenStyle({ display: 'block', width: '100%', marginTop: 2, padding: 4 }) },
+            (snapshot.device ? snapshot.device.workspaces : []).map(function (item) {
+              return h('option', { value: item.id, key: item.id }, item.label || item.id);
+            }))),
+        h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, '权限预设',
+          h('select', { value: preset, onChange: function (event) { setPreset(event.target.value); },
+            style: tokenStyle({ display: 'block', width: '100%', marginTop: 2, padding: 4 }) },
+            snapshot.presets.map(function (item) { return h('option', { value: item.id, key: item.id }, item.label || item.id); }))),
+        h('div', { style: { display: 'flex', gap: 8, marginTop: 10 } },
+          h('button', { type: 'button', disabled: snapshot.creating, onClick: function () { create(false); },
+            style: tokenStyle({ padding: '5px 12px', border: 'none', borderRadius: 'var(--dsw-radius-md, 8px)',
+              background: 'var(--dsw-alias-state-business-primary)', color: '#fff', cursor: 'pointer' }) }, snapshot.creating ? '创建中…' : '新建会话'),
+          h('button', { type: 'button', onClick: props.onCancel,
+            style: tokenStyle({ padding: '5px 12px', border: '0.5px solid var(--dsw-alias-border-l3)', borderRadius: 'var(--dsw-radius-md, 8px)', background: 'transparent', cursor: 'pointer' }) }, '取消')),
+        confirm ? ConfirmOverlay({
+          title: '以 Full Access 创建远端会话？', description: '所选工作区已标记为 unrestricted。远端 Agent 将以宿主权限运行，目录白名单不是安全边界。',
+          ack: ack, onAck: setAck, onCancel: function () { setConfirm(false); setAck(false); },
+          onConfirm: function () { setConfirm(false); setAck(false); create(true); },
+        }) : null,
+      );
+    }
+
+    function RemotePanel(props) {
+      var snapshot = useStoreValue();
+      var [creating, setCreating] = useState(false);
+      useEffect(function () { store.refresh(); }, []);
+      var settings = snapshot.settings;
+      var settingsOpen = snapshot.settingsOpen;
+      return h('div', { style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, background: 'var(--dsw-alias-bg-base)' } },
+        h('div', { style: { display: 'flex', alignItems: 'center', height: 38, padding: '0 6px 0 12px', gap: 4,
+          borderBottom: '0.5px solid var(--dsw-alias-border-l3)', flex: 'none' } },
+          h(SectionTabs, { snapshot: snapshot }),
+          h('div', { style: { flex: 1 } }),
+          h('button', { type: 'button', title: '设置', 'aria-label': '设置', onClick: function () { store.toggleSettings(); },
+            style: iconButtonStyle(false) }, '⚙')),
+        settingsOpen ? h(SettingsCard, { snapshot: snapshot }) : null,
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, padding: '8px 12px', flex: 'none' } },
+          h('button', { type: 'button', onClick: function () { setCreating(true); },
+            style: tokenStyle({ padding: '5px 10px', border: '0.5px solid var(--dsw-alias-border-l3)', borderRadius: 'var(--dsw-radius-md, 8px)',
+              background: 'transparent', cursor: 'pointer', fontWeight: 500 }) }, '+ 新建会话'),
+          h('button', { type: 'button', title: '刷新', 'aria-label': '刷新', onClick: function () { store.refresh(); }, style: iconButtonStyle(false) }, '⟳'),
+          h('div', { style: { flex: 1 } }),
+          snapshot.loading ? h('span', { style: tokenStyle({ fontSize: 12, color: 'var(--dsw-alias-label-caption)' }) }, '同步中…') : null),
+        snapshot.error ? h('div', { role: 'alert', style: tokenStyle({ color: 'var(--dsw-alias-state-error-primary)', padding: '0 12px 8px' }) }, snapshot.error) : null,
+        creating ? h(NewSessionForm, { onCancel: function () { setCreating(false); }, onDone: function () { setCreating(false); } }) : null,
+        h('div', { style: { flex: 1, minHeight: 0, overflow: 'auto', padding: '4px 8px 12px' } },
+          snapshot.device ? h('div', { style: { marginTop: 4 } },
+            h('div', { style: tokenStyle({ display: 'flex', alignItems: 'center', gap: 6, padding: '4px 10px',
+              color: 'var(--dsw-alias-label-secondary)', fontWeight: 600 }) },
+              h('span', { style: { width: 6, height: 6, borderRadius: 3, background: 'var(--dsw-alias-state-business-primary)' } }),
+              snapshot.device.label || snapshot.device.id),
+            (snapshot.device.workspaces || []).map(function (workspace) {
+              var rows = snapshot.sessions.filter(function (session) { return session.workspaceId === workspace.id; });
+              return h('div', { key: workspace.id, style: { marginTop: 4 } },
+                h('div', { style: tokenStyle({ padding: '4px 10px', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }) },
+                  workspace.label || workspace.id,
+                  workspace.mode === 'unrestricted' ? h('span', { style: { marginLeft: 6, color: 'var(--dsw-alias-state-error-primary)' } }, 'Full Access') : null),
+                rows.length === 0
+                  ? h('div', { style: tokenStyle({ padding: '3px 10px', fontSize: 12, color: 'var(--dsw-alias-label-dimmed, var(--dsw-alias-label-tertiary))' }) }, '暂无远端会话')
+                  : rows.map(function (session) { return h(SessionRow, { key: session.sessionId, session: session }); }));
+            })) : h('div', { style: tokenStyle({ padding: 12, color: 'var(--dsw-alias-label-tertiary)' }) }, '未配置远端设备。请在设置中配置。'),
+        ),
+        snapshot.notice ? h('div', { style: tokenStyle({ padding: '4px 12px', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }) }, snapshot.notice) : null,
+      );
+    }
+
+    function RemotePermissionControl(props) {
+      var snapshot = useStoreValue();
+      var permission = snapshot.permission;
+      var [open, setOpen] = useState(false);
+      var [confirmPreset, setConfirmPreset] = useState(null);
+      var [ack, setAck] = useState(false);
+      if (!snapshot.binding || !permission) return null;
+      var pick = function (preset) {
+        setOpen(false);
+        if (preset.id === permission.currentPresetId) return;
+        var full = preset.profile && preset.profile.permissions && preset.profile.permissions.workspace_write;
+        if (full) { setAck(false); setConfirmPreset(preset); return; }
+        store.selectPermission(preset.id, false);
+      };
+      return h('div', { style: { position: 'relative' } },
+        h('button', { type: 'button', disabled: props.locked, onClick: function () { setOpen(!open); },
+          style: tokenStyle({ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '3px 8px', border: 'none',
+            borderRadius: 'var(--dsw-radius-md, 8px)', background: 'transparent', color: 'var(--dsw-alias-label-secondary)',
+            cursor: 'pointer', opacity: props.locked ? 0.5 : 1 }) },
+          permission.mode === 'full-access' ? '完全权限' : '标准模式',
+          h('span', { 'aria-hidden': 'true', style: { fontSize: 10 } }, '▾')),
+        open ? h('div', { role: 'menu', style: tokenStyle({ position: 'absolute', bottom: '100%', left: 0, marginBottom: 4,
+          minWidth: 140, padding: 4, background: 'var(--dsw-alias-bg-layer-1)', border: '0.5px solid var(--dsw-alias-border-l3)',
+          borderRadius: 'var(--dsw-radius-md, 8px)', boxShadow: 'var(--dsw-elevation-prominent, 0 6px 20px rgba(0,0,0,.18))', zIndex: 20 }) },
+          permission.presets.map(function (preset) {
+            var full = preset.profile && preset.profile.permissions && preset.profile.permissions.workspace_write;
+            return h('button', { type: 'button', key: preset.id, role: 'menuitemradio', 'aria-checked': preset.id === permission.currentPresetId,
+              onClick: function () { pick(preset); },
+              style: tokenStyle({ display: 'block', width: '100%', padding: '5px 8px', border: 'none', borderRadius: 'var(--dsw-radius-sm, 6px)',
+                background: preset.id === permission.currentPresetId ? 'var(--dsw-alias-interactive-bg-active)' : 'transparent',
+                textAlign: 'left', cursor: 'pointer' }) },
+              (preset.label || preset.id) + (full ? ' · Full Access' : ''));
+          })) : null,
+        confirmPreset ? ConfirmOverlay({
+          title: '切换到完全权限？', description: '这会把当前远端会话的权限投影切换为 Full Access。远端内核仍会在提交时校验策略；此构建不会把该选择写入已创建的 Core 会话。',
+          ack: ack, onAck: setAck, onCancel: function () { setConfirmPreset(null); setAck(false); },
+          onConfirm: function () { var preset = confirmPreset; setConfirmPreset(null); setAck(false); store.selectPermission(preset.id, true); },
+        }) : null,
+      );
+    }
+
+    function RemoteMain(props) {
+      var snapshot = useStoreValue();
+      var binding = snapshot.binding;
+      var frameRef = useRef(null);
+      useEffect(function () {
+        if (!binding || !frameRef.current) return;
+        var observer = new MutationObserver(function (records) {
+          records.forEach(function (record) {
+            var element = record.target;
+            if (!element || element.getAttribute('aria-expanded') !== 'true') return;
+            var row = element.closest('[data-tool]');
+            if (row) row = row.closest('[data-chat-call-id]');
+            if (!row && element.closest) row = element.closest('[data-chat-call-id]');
+            if (row) binding.expandTool(row.getAttribute('data-chat-call-id'));
+          });
+        });
+        observer.observe(frameRef.current, { subtree: true, attributes: true, attributeFilter: ['aria-expanded'] });
+        return function () { observer.disconnect(); };
+      }, [binding]);
+      var management = h('aside', { 'data-rovewire-management': '', style: {
+        width: 360, flex: 'none', minHeight: 0, display: 'flex', flexDirection: 'column',
+        borderLeft: '0.5px solid var(--dsw-alias-border-l3)',
+      } }, h(RemotePanel, { embedded: true }));
+      if (!binding) {
+        return h('div', { style: { display: 'flex', height: '100%', minWidth: 0, background: 'var(--dsw-alias-bg-base)' } },
+          h('div', { style: tokenStyle({ flex: 1, padding: 24, color: 'var(--dsw-alias-label-tertiary)' }) },
+            '从右侧 Rovewire 面板选择一个远端会话。'),
+          management);
+      }
+      var summary = snapshot.sessions.filter(function (row) { return row.sessionId === snapshot.activeSessionId; })[0];
+      var title = summary ? summary.title : '远端会话';
+      return h('div', { style: { display: 'flex', height: '100%', minWidth: 0, background: 'var(--dsw-alias-bg-base)' } },
+        h('div', { style: { display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, minHeight: 0 } },
+          h('header', { 'data-window-drag': '', style: { display: 'flex', alignItems: 'center', gap: 10,
+            minHeight: 76, padding: '10px 20px 0 20px', borderBottom: '0.5px solid var(--dsw-alias-border-l3)', boxSizing: 'border-box' } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 } },
+              h('span', { style: tokenStyle({ fontWeight: 500, fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }) }, title),
+              h('span', { title: 'This conversation is a replica of a remote Session', style: tokenStyle({
+                display: 'inline-flex', alignItems: 'center', height: 18, padding: '0 6px', fontSize: 11, fontWeight: 600,
+                letterSpacing: 0.2, borderRadius: 9, border: '0.5px solid var(--dsw-alias-border-l3)',
+                color: 'var(--dsw-alias-label-secondary)', background: 'var(--dsw-alias-bg-layer-1)' }) }, 'Remote')),
+          ),
+          h('div', { ref: frameRef, style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' } },
+            h(props.SessionProvider, { session: binding }, props.renderSlot(REMOTE_SLOT, {}))),
+        ),
+        management,
+      );
+    }
+
+    function RemoteConversation(props) {
+      return h('div', { 'data-rovewire-native-chat': '', style: { display: 'flex', flexDirection: 'column', minHeight: 0, height: '100%', overflow: 'hidden' } },
+        h('style', {}, '[data-rovewire-native-chat] [data-composer-card] button[aria-haspopup="menu"][aria-busy] { display: none !important; }'),
+        props.renderFactorySlot('conversation.content', { variant: 'main', phase: 'active', hero: false }, {
+          slots: { views: function (localProps) { return localProps.renderSlot('conversation.session', { view: 'chat' }); } },
+        }),
+      );
+    }
+
+    var ctxRef = null;
+
     return {
-      inject: ['slots', 'sessions', 'sidebarRightTabs'],
-      apply(ctx) {
+      inject: ['slots', 'sessions', 'sidebarRightTabs', 'sidebarRight', 'layout', 'uiWorkspace', 'uiSession'],
+      apply: function (ctx) {
+        ctxRef = ctx;
         if (typeof ctx.sessions.registerRovewireLabBinding !== 'function') {
-          throw new Error('The isolated DSH external-binding adapter was not installed');
+          // Pinned rc.3 has no public foreign-binding API. Keep the ordinary
+          // local Session untouched and leave the panel unavailable until the
+          // host supplies the adapter described in docs/host-interface-requests.md.
+          console.warn('[rovewire] external Session binding adapter unavailable; three-column UI disabled');
+          return;
         }
-        ctx.effect(() => ctx.sidebarRightTabs.register({
-          id: kind, kind, keepMounted: true,
-          title: () => label,
-          guide: [{ id: kind, order: 80, title: () => label, description: () => '在右侧打开独立的远端对话' }],
-        }), 'Rovewire right sidebar tab');
-        ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
-          name: 'sidebar.right.pane.tab', key: kind,
-          children: { 'rovewire.lab.conversation': { kind: 'single', scope: 'session' } },
-        }, (props) => h(Setup, { ...props, ctx }))), 'Rovewire tab body');
-        ctx.effect(() => ctx.slots.inject('rovewire.lab.conversation', () => ctx.slots.register({
-          name: 'rovewire.lab.conversation',
-        }, MountedConversation)), 'Native conversation factory');
+        store = createRemoteStore(ctx);
+        ctx.effect(function () {
+          return function () { try { store.dispose(); } catch (error) { console.error('[rovewire] dispose failed:', error); } };
+        }, 'rovewire: remote store');
+        ctx.effect(function () { return ctx.sidebarRightTabs.register({
+          id: TAB_ID, kind: TAB_KIND, keepMounted: true,
+          title: function () { return 'Rovewire'; },
+          guide: [{ id: TAB_KIND, order: 80, title: function () { return 'Rovewire'; },
+            description: function () { return '远端设备与远端会话管理'; } }],
+        }); }, 'rovewire: right tab type');
+        ctx.effect(function () { return ctx.slots.inject('sidebar.footer.action', function () {
+          return ctx.slots.register({ name: 'sidebar.footer.action', id: 'rovewire-connect', order: 10, label: function () { return 'Rovewire Connect'; } }, FooterEntry);
+        }); }, 'rovewire: sidebar footer');
+        ctx.effect(function () { return ctx.slots.inject('sidebar.right.pane.tab', function () {
+          return ctx.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID }, RemotePanel);
+        }); }, 'rovewire: right tab body');
+        ctx.effect(function () { return ctx.slots.inject('main', function () {
+          return ctx.slots.register({ name: 'main', key: REMOTE_PANEL, children: { 'rovewire.remote.session': { kind: 'single', scope: 'session' } } }, RemoteMain);
+        }); }, 'rovewire: remote main panel');
+        ctx.effect(function () { return ctx.slots.inject(REMOTE_SLOT, function () {
+          return ctx.slots.register({ name: REMOTE_SLOT }, RemoteConversation);
+        }); }, 'rovewire: native conversation');
+        ctx.effect(function () {
+          var unsubscribe = ctx.uiSession.adapter.current.subscribe(function () {
+            if (store && store.getSnapshot().activeSessionId !== undefined) store.localSessionSelected();
+          });
+          return unsubscribe;
+        }, 'rovewire: local session switch');
+        // A new local draft may have no Session id yet, but selecting it still
+        // returns the main column to the native Conversation; release the remote
+        // binding and composer shadows when that panel selection becomes null.
+        ctx.effect(function () {
+          var panelInfo = ctx.layout.panelInfo;
+          var unsubscribe = panelInfo.subscribe(function () {
+            var info = panelInfo.getSnapshot ? panelInfo.getSnapshot() : undefined;
+            if (info && !info.activePanelId && store && store.getSnapshot().activeSessionId !== undefined) store.localSessionSelected();
+          });
+          return unsubscribe;
+        }, 'rovewire: local panel switch');
       },
     };
-
   },
 });
