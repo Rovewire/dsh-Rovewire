@@ -7,18 +7,27 @@ const manifest = JSON.parse(await readFile(join(pkg, 'package.json'), 'utf8'));
 if (manifest.version !== '0.2.2-rc.3') throw new Error('The native lab targets DSH 0.2.2-rc.3');
 const path = join(pkg, 'lib/client.js');
 let client = await readFile(path, 'utf8');
-if (client.includes('registerRovewireLabBinding(')) process.exit(0);
 
 function replaceOnce(before, after) {
   if (client.split(before).length !== 2) throw new Error('DSH Session Controller bundle layout does not match the lab overlay');
   client = client.replace(before, after);
 }
 
+if (client.includes("id.startsWith('rovewire-remote-')")) process.exit(0);
+if (client.includes('registerRovewireLabBinding(')) {
+  // Upgrade an overlay written before the three-column UI: widen the prefix guard.
+  replaceOnce("if (!id.startsWith('rovewire-lab-') || this.binding(id) !== undefined || scopeOf(binding.ctx) !== id) {",
+    "if (!(id.startsWith('rovewire-lab-') || id.startsWith('rovewire-remote-'))\n        || this.binding(id) !== undefined || scopeOf(binding.ctx) !== id) {");
+  await writeFile(path, client);
+  process.exit(0);
+}
+
 replaceOnce('scope(id){return this.scopes.get(id)?.ctx}', `
   rovewireLabBindings = new Map();
   registerRovewireLabBinding(binding) {
     const id = binding.sessionId;
-    if (!id.startsWith('rovewire-lab-') || this.binding(id) !== undefined || scopeOf(binding.ctx) !== id) {
+    if (!(id.startsWith('rovewire-lab-') || id.startsWith('rovewire-remote-'))
+        || this.binding(id) !== undefined || scopeOf(binding.ctx) !== id) {
       throw new Error('Invalid external Rovewire lab Session binding');
     }
     this.rovewireLabBindings.set(id, binding);

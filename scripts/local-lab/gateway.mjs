@@ -1,9 +1,27 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { authorizeWorkspace, RemoteLifecycleGate, SESSION_EVENT_SCHEMA } from '../../dist/index.js';
+import {
+  AGENT_PROFILE_SCHEMA, authorizeWorkspace, READ_ONLY_PRESET, RemoteLifecycleGate, SESSION_EVENT_SCHEMA,
+} from '../../dist/index.js';
 import { FakeCore } from '../../.test-dist/tests/fixtures/fake-gateway.js';
 
 export const WORKSPACE_ID = 'sample-workspace';
+
+// The simulator never executes tools, so its ceiling may allow the lab-only
+// Full Access preset. This is a test fixture, not a production policy default.
+export const LAB_CEILING = { software: 'dsh', workspaceWrite: true, network: true };
+export const LAB_PERMISSION_PRESETS = [
+  READ_ONLY_PRESET,
+  {
+    id: 'full-access',
+    label: 'Full access (lab)',
+    profile: {
+      schema: AGENT_PROFILE_SCHEMA,
+      software: 'dsh',
+      permissions: { workspace_write: true, network: true, approval_policy: 'never' },
+    },
+  },
+];
 const tool = { name: 'workspace_inventory', operation: 'inspect', summary: '3 entries in the simulated workspace' };
 const samples = ['README.md', 'fixtures/', 'src/'];
 const digest = (content) => createHash('sha256').update(content).digest('hex');
@@ -45,7 +63,7 @@ export class LabGateway extends FakeCore {
       if (this.#sessions.size >= 128) return failure('backpressure', 'Local lab Session limit reached');
       try {
         await authorizeWorkspace(
-          { directories: [{ id: WORKSPACE_ID, directory: this.#fixtureDirectory }] },
+          { directories: [{ id: WORKSPACE_ID, directory: this.#fixtureDirectory }], ceiling: LAB_CEILING },
           input.workspace_id, JSON.parse(input.profile_json),
           { canEnforce: async () => true }, // The simulator performs only in-memory fixture operations.
         );
