@@ -29,7 +29,13 @@
       "default": "./dist/index.js"
     }
   },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "files": [
+    "cordis.patch.yml",
     "dist",
     "bin",
     "scripts/verify-package-inputs.mjs",
