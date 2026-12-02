@@ -276,7 +276,7 @@ test('recovery retains a cancellation recorded during the receipt lookup', async
   const transport = new ScriptedTransport();
   const client = clientWith(transport, store);
   transport.on('negotiate', () => negotiationAck());
-  transport.on('cancel', () => ({ accepted: false, state: 'rejected' }));
+  transport.on('cancel', () => ({ requestId: REQUEST_ID, accepted: false, state: 'rejected' }));
   transport.on('lookup_receipt', async () => {
     await client.cancel(REQUEST_ID);
     return { receipt: formatLookupOutput(REQUESTER, { state: 'exited', taskId: TASK_ID, exitCode: 0 }) };
@@ -350,6 +350,22 @@ test('cancel records intent before asking the peer and settles the acknowledgeme
   assert.equal(recorded.cancellation?.requested, true);
   assert.equal(recorded.cancellation?.acknowledged, false);
   assert.equal((await store.read(REQUEST_ID))?.cancellation?.acknowledged, true);
+});
+
+test('a cancellation acknowledgement for another request cannot settle the local task', async () => {
+  const store = new MemoryRequestStore();
+  await store.write(binding());
+  const transport = new ScriptedTransport();
+  transport.on('cancel', () => ({ requestId: OTHER_ID, accepted: true, state: 'cancelled' }));
+  const client = clientWith(transport, store);
+
+  await assert.rejects(
+    client.cancel(REQUEST_ID),
+    (error: unknown) => error instanceof ClientError && error.code === 'client_protocol_violation',
+  );
+  const pending = await store.read(REQUEST_ID);
+  assert.equal(pending?.state, 'running');
+  assert.equal(pending?.cancellation?.acknowledged, false);
 });
 
 test('a terminal cancel state settles the binding as cancelled', async () => {

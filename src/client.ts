@@ -492,6 +492,9 @@ export class DefaultPeerClient implements PeerClient {
       { requestId, ...(options?.reason === undefined ? {} : { reason: options.reason }) },
       options,
     );
+    if (ack.requestId !== requestId) {
+      throw new ClientError('client_protocol_violation', 'Cancel acknowledgement belongs to a different request');
+    }
     if (!isCancelState(ack.state)) {
       throw new ClientError(
         'client_protocol_violation',
