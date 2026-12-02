@@ -8,6 +8,8 @@ This repository follows Rovewire's release policy:
 - **Attestation**: npm Provenance (`--provenance`)
 - **Release cadence**: Explicit release decision only (never auto-published on `main` merge)
 
+Pack the Android distribution with Linux npm (including WSL). The extracted archive must contain an executable `package/bin/relay-probe` with mode `0755`. Native Windows npm can emit mode `0644`, which prevents Android from starting the probe.
+
 ## One-Time Setup
 
 ### 1. Log in to npm locally (WSL)
