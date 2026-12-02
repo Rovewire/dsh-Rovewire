@@ -315,7 +315,7 @@ export class DefaultPeerClient implements PeerClient {
       throw new ClientError('client_protocol_violation', 'Peer returned a malformed submit acknowledgement');
     }
 
-    const binding: RequestBinding = { ...pending, state: 'running', cursor: ack.cursor };
+    const binding: RequestBinding = { ...pending, taskId: ack.taskId, state: 'running', cursor: ack.cursor };
     await this.store.write(binding);
     return { requestId, taskId: ack.taskId, cursor: ack.cursor, binding };
   }
@@ -329,7 +329,11 @@ export class DefaultPeerClient implements PeerClient {
     }
     const negotiation = await this.#ensureNegotiated(options);
     const ack = await this.transport.lookupReceipt({ requestId, workerId: binding.workerId }, options);
-    return decodeLookupOutput(ack.receipt, negotiation.requesterId);
+    const receipt = decodeLookupOutput(ack.receipt, negotiation.requesterId);
+    if (binding.taskId !== undefined && receipt.state !== 'not_found' && receipt.taskId !== binding.taskId) {
+      throw new ClientError('client_protocol_violation', 'Lookup receipt belongs to a different accepted task');
+    }
+    return receipt;
   }
 
   async resumeEvents(requestId: string, options?: ResumeOptions): Promise<AsyncIterable<PeerEvent>> {

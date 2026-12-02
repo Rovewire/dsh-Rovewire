@@ -200,6 +200,13 @@ test('submit writes the pending binding before the peer sees the request', async
   assert.equal(result.binding.cursor, 'c0');
   assert.equal((await store.read(result.requestId))?.state, 'running');
   assert.deepEqual(transport.calls, ['negotiate', 'submit']);
+  const restarted = clientWith(transport, store);
+  transport.on('lookup_receipt', () => ({
+    receipt: formatLookupOutput(REQUESTER, { state: 'exited', taskId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', exitCode: 0 }),
+  }));
+  await assert.rejects(restarted.recover(result.requestId), { code: 'client_protocol_violation' });
+  assert.deepEqual(await store.read(result.requestId), result.binding);
+  assert.equal(result.binding.taskId, TASK_ID);
 });
 
 test('a capability the peer never negotiated is refused before anything is stored', async () => {

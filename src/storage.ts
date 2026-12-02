@@ -41,6 +41,7 @@
 
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { TASK_ID_PATTERN } from './receipts.js';
 import { isInteger, isLowerHex, isNonEmptyString, isRecord } from './json.js';
 
 /** Request identity width: 32 lowercase hex characters. */
@@ -102,6 +103,7 @@ export interface ArtifactBinding {
 /** Complete, validated local binding for one request. */
 export interface RequestBinding {
   readonly requestId: string;
+  readonly taskId?: string;
   readonly workerId: string;
   readonly inputDigest: string;
   readonly state: RequestState;
@@ -252,6 +254,10 @@ export function parseRequestBinding(raw: unknown, expectedRequestId: string): Re
       'requestId',
     );
   }
+  const taskId = raw.taskId;
+  if (taskId !== undefined && (typeof taskId !== 'string' || !TASK_ID_PATTERN.test(taskId))) {
+    throw new StorageError('binding_invalid', 'Invalid accepted task identifier', 'taskId');
+  }
   assertDigest(raw.workerId, 'workerId');
   assertDigest(raw.inputDigest, 'inputDigest');
   const state = raw.state;
@@ -272,6 +278,7 @@ export function parseRequestBinding(raw: unknown, expectedRequestId: string): Re
   const artifacts = raw.artifacts;
   return {
     requestId: raw.requestId,
+    ...(taskId === undefined ? {} : { taskId }),
     workerId: raw.workerId,
     inputDigest: raw.inputDigest,
     state: state as RequestState,
