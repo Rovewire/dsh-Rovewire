@@ -28,7 +28,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { isInteger, isJsonValue, isNonEmptyString, type JsonValue } from './json.js';
 import {
-  cancelOutcomeForReceipt,
+  isCancelledExitCode,
   decodeLookupOutput,
   isCancelState,
   isTerminalCancelState,
@@ -213,15 +213,12 @@ function assertClientDigest(value: unknown, field: string): asserts value is str
 /**
  * Map a receipt onto the local lifecycle state it proves.
  *
- * `125` and `-9` are the canonical cancellation statuses, so they settle as
- * `cancelled`; any other exit status ended on its own and settles as
- * `exited`. `not_found` and `outcome_unknown` remain `unknown` — absence
- * of a receipt is never evidence that a task did not run.
+ * Numeric receipts prove exit. A terminal cancellation acknowledgement is stored separately.
  */
 export function stateForReceipt(receipt: Receipt): RequestState {
   switch (receipt.state) {
     case 'exited':
-      return cancelOutcomeForReceipt(receipt) === 'cancelled' ? 'cancelled' : 'exited';
+      return 'exited';
     case 'dispatch_denied':
       return 'failed';
     case 'not_found':
@@ -486,7 +483,7 @@ export class DefaultPeerClient implements PeerClient {
     // otherwise look like a request that is still running.
     await this.store.write({
       ...binding,
-      cancellation: { requested: true, requestedAt, acknowledged: false },
+      cancellation: binding.cancellation?.terminalConfirmed ? binding.cancellation : { requested: true, requestedAt, acknowledged: false },
     });
     const ack = await this.transport.cancel(
       { requestId, ...(options?.reason === undefined ? {} : { reason: options.reason }) },
@@ -502,10 +499,11 @@ export class DefaultPeerClient implements PeerClient {
       );
     }
     const current = (await this.store.read(requestId)) ?? binding;
+    const terminal = current.cancellation?.terminalConfirmed === true || (ack.accepted && isTerminalCancelState(ack.state));
     await this.store.write({
       ...current,
-      ...(isTerminalCancelState(ack.state) ? { state: 'cancelled' as const } : {}),
-      cancellation: { requested: true, requestedAt, acknowledged: ack.accepted },
+      ...(terminal ? { state: 'cancelled' as const } : {}),
+      cancellation: { requested: true, requestedAt, acknowledged: terminal || ack.accepted, ...(terminal ? { terminalConfirmed: true } : {}) },
     });
     return ack;
   }
@@ -526,10 +524,12 @@ export class DefaultPeerClient implements PeerClient {
     const binding = await this.store.read(requestId);
     if (binding === null) return null;
     const receipt = await this.lookupReceipt(requestId, options);
-    const state = stateForReceipt(receipt);
     // Cancellation and event checkpoints can advance while the peer is answering.
     const current = await this.store.read(requestId);
     if (current === null) return null;
+    const confirmedCancellation = current.cancellation?.terminalConfirmed === true &&
+      receipt.state === 'exited' && isCancelledExitCode(receipt.exitCode);
+    const state = confirmedCancellation ? 'cancelled' : stateForReceipt(receipt);
     if (state === current.state) return { binding: current, receipt };
     const updated: RequestBinding = { ...current, state };
     await this.store.write(updated);

@@ -85,8 +85,8 @@ test('cancellation is classified by the canonical exit statuses, not by 130', ()
   assert.equal(isCancelledExitCode(-9), true);
   assert.equal(isCancelledExitCode(130), false, '130 is a shell convention, not a receipt outcome');
 
-  assert.equal(cancelOutcomeForReceipt({ state: 'exited', taskId: TASK, exitCode: 125 }), 'cancelled');
-  assert.equal(cancelOutcomeForReceipt({ state: 'exited', taskId: TASK, exitCode: -9 }), 'cancelled');
+  assert.equal(cancelOutcomeForReceipt({ state: 'exited', taskId: TASK, exitCode: 125 }), 'unknown');
+  assert.equal(cancelOutcomeForReceipt({ state: 'exited', taskId: TASK, exitCode: -9 }), 'unknown');
   assert.equal(cancelOutcomeForReceipt({ state: 'exited', taskId: TASK, exitCode: 0 }), 'failed');
   assert.equal(cancelOutcomeForReceipt({ state: 'exited', taskId: TASK, exitCode: 137 }), 'failed');
   assert.equal(cancelOutcomeForReceipt({ state: 'outcome_unknown', taskId: TASK }), 'unknown');
