@@ -21,6 +21,10 @@ import { FileReplicaStore, MemoryReplicaStore, SessionReplica, type ReplicaStore
 import { Config as configSchema } from './config-schema.js';
 import { ConfigError, parseDevice, parseExposure, parsePresets } from './session-config.js';
 import { RovewireConnect, type RovewireConnectHost } from './rovewire-connect.js';
+import { SessionCatalog, FileSessionCatalogStore, MemorySessionCatalogStore } from './session-catalog.js';
+import { RemoteUiBridge, RemoteUiSettingsController } from './remote-ui.js';
+import { FileRemoteUiSettingsStore, MemoryRemoteUiSettingsStore } from './remote-ui-settings.js';
+import { registerRemoteUiRoutes, type RemoteUiWebServer } from './web-host.js';
 import { RemoteLifecycleGate } from './remote-lifecycle.js';
 import {
   authorizeWorkspace, type AgentPermissionPreset, type RemoteDevice, type WorkspaceExposure, type WorkspacePolicyHost,
@@ -40,6 +44,11 @@ export * from './client.js';
 export * from './gateway-wire.js';
 export * from './gateway-transport.js';
 export * from './session-replica.js';
+export * from './session-catalog.js';
+export * from './remote-ui.js';
+export * from './remote-ui-settings.js';
+export * from './web-host.js';
+export * from './three-column.js';
 
 /** Service name the plugin registers on the context. */
 export const ROVEWIRE_SERVICE_NAME = 'rovewire';
@@ -236,6 +245,10 @@ export class RovewireConnectionService extends Service {
   readonly replica: SessionReplica | null;
 
   readonly connect: RovewireConnect | null;
+  /** Three-column management bridge; null outside gateway mode. */
+  readonly ui: RemoteUiBridge | null;
+  readonly uiSettings: RemoteUiSettingsController | null;
+  readonly catalog: SessionCatalog | null;
   readonly lifecycle = new RemoteLifecycleGate();
 
   constructor(ctx: Context, config: ResolvedConfig, attach?: GatewayAttach) {
@@ -266,6 +279,15 @@ export class RovewireConnectionService extends Service {
       this.gateway = transport;
       this.replica = new SessionReplica({ store: createReplicaStore(ctx, config), transport });
       this.connect = new RovewireConnect(transport, this.replica, config.device, config.permissionPresets);
+      this.catalog = new SessionCatalog(createCatalogStore(config));
+      this.uiSettings = new RemoteUiSettingsController(config, createUiSettingsStore(config));
+      this.ui = new RemoteUiBridge({
+        connect: this.connect,
+        replica: this.replica,
+        catalog: this.catalog,
+        config,
+        settings: this.uiSettings,
+      });
       this.client = createPeerClient({
         transport,
         store,
@@ -283,6 +305,9 @@ export class RovewireConnectionService extends Service {
       this.gateway = null;
       this.replica = null;
       this.connect = null;
+      this.catalog = null;
+      this.uiSettings = null;
+      this.ui = null;
       this.client = createPeerClient({
         transport,
         store,
@@ -321,7 +346,12 @@ export class RovewireConnectionService extends Service {
       try {
         await this.client.close();
       } finally {
-        await this.replica?.close();
+        try {
+          await this.replica?.close();
+        } finally {
+          await this.catalog?.close();
+          await this.uiSettings?.close();
+        }
       }
     }
   }
@@ -340,6 +370,28 @@ function createReplicaStore(ctx: Context, config: ResolvedConfig): ReplicaStore 
     .logger('rovewire')
     .warn('Gateway mode without replicaPath; the session replica will not survive a restart');
   return new MemoryReplicaStore();
+}
+
+/** The management catalog shares the replica directory's lifetime. */
+function createCatalogStore(config: ResolvedConfig) {
+  if (config.replicaPath !== undefined) return new FileSessionCatalogStore(config.replicaPath);
+  return new MemorySessionCatalogStore();
+}
+
+/** Runtime settings survive only with a durable replica directory. */
+function createUiSettingsStore(config: ResolvedConfig) {
+  if (config.replicaPath !== undefined) return new FileRemoteUiSettingsStore(config.replicaPath);
+  return new MemoryRemoteUiSettingsStore();
+}
+
+/** Read the optional DSH web server service structurally. */
+function readWebServer(ctx: Context): RemoteUiWebServer | undefined {
+  const candidate = ctx.reflect.get('webServer', false) as unknown;
+  if (typeof candidate !== 'object' || candidate === null) return undefined;
+  const server = candidate as Partial<RemoteUiWebServer>;
+  if (typeof server.register !== 'function' || typeof server.host !== 'string'
+      || typeof server.port !== 'number') return undefined;
+  return server as RemoteUiWebServer;
 }
 
 function createRequestStore(ctx: Context, config: ResolvedConfig): { store: RequestStateStore; kind: StoreKind } {
@@ -375,6 +427,15 @@ function install(ctx: Context, config: Config | undefined, host?: RovewireHostAd
   const service = new RovewireConnectionService(ctx, resolveConfig(config), host?.attach);
   ctx.fiber.effect(() => () => service.dispose(), 'rovewire:connection');
   if (host?.connect !== undefined) service.connect?.mount(host.connect);
+  // The Web host is optional: Desktop profiles without a local web server keep
+  // the service usable through the host adapter only.
+  ctx.inject(['webServer'], (scope) => {
+    const server = readWebServer(scope);
+    const bridge = service.ui;
+    const settings = service.uiSettings;
+    if (server === undefined || bridge === null || settings === null) return;
+    scope.fiber.effect(() => registerRemoteUiRoutes(server, bridge, settings), 'rovewire:web-host');
+  });
 }
 
 /** Load the packaged bundle through the normal Cordis entry point. */

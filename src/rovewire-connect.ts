@@ -26,6 +26,9 @@ export interface NewSessionScreen {
 
 export interface RemoteConversation {
   readonly sessionId: string;
+  readonly workspaceId: string;
+  readonly createdAt: number;
+  readonly presetId: string;
   readonly canSubmit: boolean;
   submit(prompt: string): Promise<TurnOutcome>;
   recoverTurn(): Promise<TurnOutcome | null>;
@@ -54,6 +57,9 @@ function rejectedBeforeAdmission(error: unknown): boolean {
 
 class Conversation implements RemoteConversation {
   readonly sessionId: string;
+  readonly workspaceId: string;
+  readonly createdAt: number;
+  readonly presetId: string;
   readonly #gateway: SessionGateway;
   readonly #replica: SessionReplica;
   readonly #isOpen: () => boolean;
@@ -61,8 +67,17 @@ class Conversation implements RemoteConversation {
   #inFlight = false;
   #activeTask: string | undefined;
 
-  constructor(session: CoreSession, gateway: SessionGateway, replica: SessionReplica, isOpen: () => boolean) {
+  constructor(
+    session: Pick<CoreSession, 'session_id' | 'workspace_id' | 'created_at'>,
+    gateway: SessionGateway,
+    replica: SessionReplica,
+    isOpen: () => boolean,
+    presetId: string,
+  ) {
     this.sessionId = session.session_id;
+    this.workspaceId = session.workspace_id;
+    this.createdAt = session.created_at;
+    this.presetId = presetId;
     this.#gateway = gateway;
     this.#replica = replica;
     this.#isOpen = isOpen;
@@ -109,7 +124,12 @@ class Conversation implements RemoteConversation {
 
   async read(): Promise<ConversationView> {
     this.#requireOpen();
-    return presentConversation(await this.#replica.read(this.sessionId));
+    const state = await this.#replica.read(this.sessionId);
+    if (this.#activeTask === undefined) {
+      const active = state?.tasks.find((task) => !TERMINAL_STATES.has(task.state));
+      if (active !== undefined) this.#activeTask = active.task_id;
+    }
+    return presentConversation(state);
   }
 
   async refresh(): Promise<PullReport> {
@@ -143,6 +163,11 @@ class Conversation implements RemoteConversation {
     return outcome;
   }
 
+  /** The preset the Session was created with; an empty string means it came from a restored record. */
+  get permissionPresetId(): string {
+    return this.presetId;
+  }
+
   #requireOpen(): void {
     if (!this.#isOpen()) throw new GatewayError('closed', 'Rovewire Connect was disposed');
   }
@@ -163,6 +188,32 @@ export class RovewireConnect {
     this.#replica = replica;
     this.#device = device;
     this.#presets = presets;
+  }
+
+  /** Open a New Session screen bound to this connection (host adapter entry point). */
+  open(confirmFullAccess?: ConfirmFullAccess): NewSessionScreen {
+    if (this.#closed) throw new GatewayError('closed', 'Rovewire Connect was disposed');
+    const isOpen = () => !this.#closed;
+    return this.#newSessionScreen(isOpen, confirmFullAccess ?? (async () => false));
+  }
+
+  /**
+   * Bind an already known Session to its durable replica for offline reads.
+   * The caller supplies only metadata the replica may not have persisted yet;
+   * no Gateway call is made here, so a click opens instantly from cache.
+   */
+  openExisting(
+    sessionId: string,
+    metadata: { workspaceId: string; createdAt: number; presetId: string },
+  ): RemoteConversation {
+    if (this.#closed) throw new GatewayError('closed', 'Rovewire Connect was disposed');
+    return new Conversation(
+      { session_id: sessionId, workspace_id: metadata.workspaceId, created_at: metadata.createdAt },
+      this.#gateway,
+      this.#replica,
+      () => !this.#closed,
+      metadata.presetId,
+    );
   }
 
   mount(host: RovewireConnectHost): () => void {
@@ -192,16 +243,17 @@ export class RovewireConnect {
   #newSessionScreen(isOpen: () => boolean, confirm: ConfirmFullAccess): NewSessionScreen {
     let inFlight = false;
     let pending: CreateSessionInput | undefined;
+    let pendingPresetId = this.#presets[0]?.id ?? 'read-only';
     const requireReady = () => {
       if (!isOpen()) throw new GatewayError('closed', 'Rovewire Connect was disposed');
       if (inFlight) throw new GatewayError('backpressure', 'Session creation is in progress');
     };
-    const complete = (session: CoreSession) => {
+    const complete = (session: CoreSession, presetId: string) => {
       if (session.workspace_id !== pending?.workspaceId) {
         throw new GatewayError('conflict', 'Gateway Session did not match the selected workspace');
       }
       pending = undefined;
-      return new Conversation(session, this.#gateway, this.#replica, isOpen);
+      return new Conversation(session, this.#gateway, this.#replica, isOpen, presetId);
     };
 
     return {
@@ -223,7 +275,8 @@ export class RovewireConnect {
             { scope: 'create-session', workspaceId: workspace.id, deviceId: device.id }, confirm);
           if (!isOpen()) throw new GatewayError('closed', 'Rovewire Connect was disposed');
           pending = { requestId: randomUUID(), workspaceId: workspace.id, profileJson: JSON.stringify(profile) };
-          return complete(await this.#gateway.createSession(pending));
+          pendingPresetId = preset.id;
+          return complete(await this.#gateway.createSession(pending), preset.id);
         } catch (error) {
           if (rejectedBeforeAdmission(error)) pending = undefined;
           throw error;
@@ -239,7 +292,7 @@ export class RovewireConnect {
           const result = await this.#gateway.lookup({ requestId: pending.requestId });
           if (result.kind === 'not_found') return null;
           if (result.kind !== 'session_created') throw new GatewayError('invalid_request', 'Expected a Session receipt');
-          return complete(parseCoreSession(result.record, 'lookup'));
+          return complete(parseCoreSession(result.record, 'lookup'), pendingPresetId);
         } finally {
           inFlight = false;
         }
