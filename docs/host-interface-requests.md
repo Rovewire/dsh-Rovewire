@@ -18,6 +18,12 @@ the mock host, and a scripted Gateway. No running DSH profile is required.
 
 ## 1. Navigation, Host bridge, and native Conversation source
 
+The pinned 0.2.2-rc.3 Web lab demonstrates the native path with a
+disposable Controller adapter and the public Sidebar and Slot contracts.
+The follow-up request is to expose foreign binding registration and a
+tool disclosure callback as supported host APIs. See
+[the native right-sidebar lab](r1-native-dsh-lab.md).
+
 **Reproduction.** Mount the mock host, open Rovewire Connect, and create a
 Session. The fixture returns an empty confirmed Conversation until the first
 turn is explicitly submitted. Replacement of the mock needs a supported
