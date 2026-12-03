@@ -164,7 +164,7 @@ test('crash, restart, recover by request id, resume by cursor, cancel, dispose',
   });
 });
 
-test('a cancelled request recovers as cancelled, and a lost receipt stays unknown without a resubmit', async () => {
+test('a numeric receipt recovers as exited, and a lost receipt stays unknown without a resubmit', async () => {
   await withTempDir(async (dir) => {
     const storePath = join(dir, 'host-store.json');
     const statePath = join(dir, 'peer-state.json');
@@ -184,7 +184,7 @@ test('a cancelled request recovers as cancelled, and a lost receipt stays unknow
     await clientA.cancel(submitted.requestId, { reason: 'cooperative stop' });
     await clientA.close();
 
-    // Same peer, new host: the receipt proves the canonical cancelled state.
+    // Same peer, new host: the receipt records exit without identifying its cause.
     const storeB = new FileRequestStore(storePath);
     const secondTransport = new StdioNdjsonTransport({
       command: process.execPath,
@@ -196,8 +196,8 @@ test('a cancelled request recovers as cancelled, and a lost receipt stays unknow
       const recovered = await clientB.recover(submitted.requestId);
       assert.ok(recovered);
       assert.deepEqual(recovered.receipt, { state: 'exited', taskId: submitted.taskId, exitCode: 125 });
-      assert.equal(recovered.binding.state, 'cancelled');
-      assert.equal((await storeB.read(submitted.requestId))?.state, 'cancelled');
+      assert.equal(recovered.binding.state, 'exited');
+      assert.equal((await storeB.read(submitted.requestId))?.state, 'exited');
     } finally {
       await clientB.close();
     }
@@ -231,7 +231,7 @@ test('a cancelled request recovers as cancelled, and a lost receipt stays unknow
   });
 });
 
-test('a signal-terminated cancel (-9) is cancelled, never a failure', async () => {
+test('a signal exit preserves its numeric status after a cancellation request', async () => {
   await withTempDir(async (dir) => {
     const store = new FileRequestStore(join(dir, 'host-store.json'));
     const transport = new StdioNdjsonTransport({
@@ -249,7 +249,7 @@ test('a signal-terminated cancel (-9) is cancelled, never a failure', async () =
     await client.cancel(submitted.requestId, { reason: 'SIGKILL' });
     const recovered = await client.recover(submitted.requestId);
     assert.deepEqual(recovered?.receipt, { state: 'exited', taskId: submitted.taskId, exitCode: -9 });
-    assert.equal(recovered?.binding.state, 'cancelled');
+    assert.equal(recovered?.binding.state, 'exited');
     await client.close();
   });
 });

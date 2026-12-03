@@ -53,7 +53,7 @@ receipt=<receipt value>
 
 The value is `not_found`, or `<taskId> running`, `<taskId> outcome_unknown`, `<taskId> dispatch_denied`, or `<taskId> <signed 32-bit exit code>`. Everything else is rejected, including leading zeros, `-0`, `+1`, out-of-range or non-integer codes, uppercase identities, doubled or trailing spaces, trailing tokens, extra lines, and a reply addressed to a different requester. The canonical vectors live in `tests/fixtures/lookup-receipts-v1.json` and are exercised in full.
 
-Cancellation follows the same vectors: a stopped task reports `125` (cooperative stop) or `-9` (SIGKILL), and `cancelOutcomeForReceipt` is the only place that turns a receipt into a cancel verdict. The shell's `130` convention is never produced or accepted. A cancel reply's `state` must be one of `cancelling`, `cancelled`, `cancelled_before_acceptance`, or `rejected`.
+Receipt recovery preserves the numeric exit status. Codes `125` and `-9` are compatible with cancellation, but the receipt alone gives no cause. The client records a terminal cancellation acknowledgement separately from an accepted request to begin cancelling.
 
 Recovery never resubmits. When a restarted peer answers `receipt=not_found` for an identity the host still holds, the task may have run without leaving a receipt, so the binding is kept and downgraded to `state: unknown` for the caller to surface. Starting a new request is an explicit decision and needs a new `requestId`.
 
