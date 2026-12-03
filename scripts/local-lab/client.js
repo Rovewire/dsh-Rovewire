@@ -315,7 +315,7 @@ window.__ModuleLoader__.load({
                 append('tool/result', Object.assign({}, boundary(), {
                   message: { id: sessionId + '/result/' + row.cursor, role: 'tool', source: { kind: 'tool', callId: toolId }, toolCallId: toolId,
                     content: [text(row.summary)], isError: row.status === 'failed' },
-                }, true));
+                }), true);
                 toolId = undefined;
               }
               break;

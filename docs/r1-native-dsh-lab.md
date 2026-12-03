@@ -34,10 +34,12 @@ first expansion reads `RemoteConversation.expandDetail()`, which calls
 digest. The Gateway checks stored content integrity, and the Replica verifies
 or computes the digest under the frozen detail contract.
 
-The pinned rc.3 card owns its own output projection, so the verified detail is
-not repainted inside the card in this lab build. The run confirms the detail
-round-trip and digest, not an in-card digest; a supported disclosure callback
-would close that presentation gap (see the host-interface requests).
+The adapter publishes `tool/result` as an append-origin surface event so the
+native card can associate the result with the original invocation. After a
+successful detail fetch it updates that presentation event's content with the
+verified text and SHA-256 digest. The pinned rc.3 card renders the updated
+content. A supported disclosure callback would remove the DOM observation
+dependency (see the host-interface requests).
 
 ## Three-column behavior
 
@@ -154,9 +156,9 @@ middle Conversation, existing row → cached view plus incremental
 `detail` round-trip, remote composer permission chip, hidden local model
 selector, Full Access creation and switch confirmations, and local Session
 restore including a fresh local draft. The Replica advanced to cursor 24 for
-the fixture conversation. The native card did not repaint the verified digest
-in this build; that presentation gap is documented above and in the host
-requests. This run used the vendor rc.3 Web
+the fixture conversation. This earlier run verified the detail response.
+The later `owned` run also verified the native card's displayed digest.
+This run used the vendor rc.3 Web
 modules in a disposable WSL-local runtime copy; the npm-installed runtime on
 the Windows-mounted filesystem accepted the Controller overlay but did not
 reach readiness in the bounded startup check. The launcher can use a
@@ -167,7 +169,7 @@ disposable Linux-side copy by reading its absolute directory from the ignored
 The `owned` rc.3 Web run opened the right tab from the footer, created a
 read-only remote Session in the native middle column, and submitted two
 serial prompts. The native tool card expanded a terminal-only HostAdapter
-record and the detail action returned verified content with its SHA-256
+record and displayed its completed status, verified content, and SHA-256
 digest. Refresh showed cursor 16 in the catalog, and switching to a new local
 draft restored the native model selector. The isolated host, bridge, and
 Gateway all exited after stopping the lab, and the Web port was released.
