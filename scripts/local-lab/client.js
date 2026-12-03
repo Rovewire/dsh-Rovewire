@@ -53,6 +53,42 @@ window.__ModuleLoader__.load({
       };
     }
 
+    function createDshMutationSender(send) {
+      // An unanswered mutation may already have reached DSH. Retain the ID
+      // until an authoritative reply, even when the user reopens the Session.
+      var unresolved = new Map();
+      return function (type, target, fields, preferredId) {
+        var key = JSON.stringify([type, target]);
+        var payload = JSON.stringify(fields);
+        var pending = unresolved.get(key);
+        if (pending && pending.payload !== payload) {
+          return Promise.reject(new Error('Previous remote request is unresolved; retry it with the original input first.'));
+        }
+        if (pending && pending.inFlight) return pending.inFlight;
+        if (!pending) {
+          pending = { payload: payload, requestId: preferredId || crypto.randomUUID() };
+          unresolved.set(key, pending);
+        }
+        pending.inFlight = send(type, Object.assign({}, fields, { requestId: pending.requestId })).then(function (result) {
+          if (result.status !== 'ok') throw Object.assign(new Error(result.message || 'Remote request failed'), { code: result.code });
+          unresolved.delete(key);
+          return result;
+        }).catch(function (error) {
+          pending.inFlight = undefined;
+          if (error.code === 'ingress_rejected' || (!pending.uncertain
+            && ['authentication', 'revoked', 'grant_denied', 'invalid_request', 'unsupported_capability', 'not_found'].includes(error.code))) {
+            unresolved.delete(key);
+            throw error;
+          }
+          // A later access or validation error does not resolve an earlier
+          // lost reply. Only an authoritative admission verdict can do that.
+          pending.uncertain = true;
+          throw new Error('Remote outcome is unknown; retry with the original input to reuse the request ID. ' + error.message);
+        });
+        return pending.inFlight;
+      };
+    }
+
     function createRemoteStore(ctx) {
       var state = {
         sessions: [], settings: null, device: null, presets: [], activeSessionId: undefined,
@@ -62,6 +98,7 @@ window.__ModuleLoader__.load({
       var listeners = new Set();
       var shadowDisposers = [];
       var activeBinding = null;
+      var dshMutation = createDshMutationSender(action);
       function emit() { listeners.forEach(function (listener) { listener(); }); }
       function update(patch) { state = Object.assign({}, state, patch); emit(); }
       function subscribe(listener) { listeners.add(listener); return function () { listeners.delete(listener); }; }
@@ -152,7 +189,7 @@ window.__ModuleLoader__.load({
         return action('open', { sessionId: sessionId }).then(function (result) {
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot open this session');
           releaseBinding();
-          activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess);
+          activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess, dshMutation);
           update({ binding: activeBinding, sessions: mergeSummary(state.sessions, result.summary) });
           project(activeBinding, result, false);
           installShadows();
@@ -171,7 +208,7 @@ window.__ModuleLoader__.load({
           if (result.status === 'confirmation_required') { update({ creating: false }); return result; }
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot create the remote session');
           releaseBinding();
-          activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess);
+          activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess, dshMutation);
           update({ binding: activeBinding, activeSessionId: result.summary.sessionId,
             sessions: mergeSummary(state.sessions, result.summary), creating: false });
           project(activeBinding, result, false);
@@ -251,7 +288,7 @@ window.__ModuleLoader__.load({
 
     function isAccessFailure(error) { return error.code === 'authentication' || error.code === 'revoked'; }
 
-    function createBinding(ctx, summary, view, permission, loseAccess) {
+    function createBinding(ctx, summary, view, permission, loseAccess, dshMutation) {
       var serverId = summary.sessionId;
       var sessionId = 'rovewire-remote-' + serverId;
       var scoped = createScope(ctx, sessionId);
@@ -278,6 +315,13 @@ window.__ModuleLoader__.load({
       var syncRequest;
       var dshWatch;
       var dshCursor = -1;
+
+      function sendPrompt(prompt, requestId) {
+        var fields = { sessionId: serverId, prompt: prompt };
+        return view && view.kind === 'dsh'
+          ? dshMutation('submit', [summary.deviceId, serverId], fields, requestId)
+          : action('submit', fields);
+      }
 
       function update(delta) { sessionState.set(Object.assign({}, sessionState.getSnapshot(), delta)); }
 
@@ -421,7 +465,7 @@ window.__ModuleLoader__.load({
           submission = undefined;
           busy = true;
           update({ running: true, promptAttempted: true, lastAgentError: null });
-          return action('submit', { sessionId: serverId, prompt: content.map(function (part) { return part.text; }).join('\n') })
+          return sendPrompt(content.map(function (part) { return part.text; }).join('\n'), requestId)
             .then(function (result) {
               if (result.status !== 'ok') throw new Error(result.message || 'Remote submission failed');
               project(result.view);
@@ -443,7 +487,7 @@ window.__ModuleLoader__.load({
           if (busy) return Promise.reject(new Error('The previous turn must be resolved first'));
           busy = true;
           update({ running: true });
-          return action('submit', { sessionId: serverId, prompt: prompt }).then(function (result) {
+          return sendPrompt(prompt).then(function (result) {
             if (result.status !== 'ok') throw new Error(result.message || 'Remote submission failed');
             project(result.view);
             busy = false;
