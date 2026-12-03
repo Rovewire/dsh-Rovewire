@@ -1,8 +1,10 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
+import { resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { isRecord } from './json.js';
+import { DshSubmissionStateError, DshSubmitJournal } from './dsh-submit-journal.js';
 
 const REQUEST_LIMIT = 64 * 1024 + 256;
 const PAGE_BYTES = 4 * 1024 * 1024;
@@ -16,7 +18,7 @@ type SessionSummary = {
   sessionId: string; cwd?: string; updatedAt: number; running?: boolean;
   projections?: { values?: Record<string, unknown> };
 };
-type Event = { seq: number; type: string; data: unknown };
+type Event = { seq: number; time?: number; type: string; data: unknown };
 type Observation = { header: { cwd?: string; origin?: string }; events: Event[]; [Symbol.dispose](): void };
 type Host = Context & {
   workspaceRegistry: { list(): Workspace[]; get(id: string): Workspace | undefined };
@@ -45,13 +47,15 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const token = Buffer.from((await readFile(config.tokenFile, 'utf8')).trim());
   if (token.length !== 64 || !/^[a-f0-9]{64}$/i.test(token.toString())) throw new Error('Invalid DSH adapter token');
   if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) throw new Error('Invalid DSH adapter port');
+  const journal = new DshSubmitJournal(resolve(config.tokenFile + '.submissions'));
+  await journal.init();
   const sockets = new Set<Socket>();
   const server = createServer({ allowHalfOpen: true }, (socket) => {
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
     socket.on('error', () => socket.destroy());
     socket.setTimeout(15000, () => socket.destroy());
-    void respond(socket, host, token);
+    void respond(socket, host, token, journal);
   });
   server.maxConnections = 32;
   ctx.fiber.effect(() => () => {
@@ -67,7 +71,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   });
 }
 
-async function respond(socket: Socket, host: Host, token: Buffer): Promise<void> {
+async function respond(socket: Socket, host: Host, token: Buffer, journal: DshSubmitJournal): Promise<void> {
   const controller = new AbortController();
   socket.once('close', () => controller.abort());
   let reply: unknown;
@@ -80,17 +84,18 @@ async function respond(socket: Socket, host: Host, token: Buffer): Promise<void>
     if (!isRecord(input) || typeof input.peer !== 'string' || !/^[a-f0-9]{64}$/.test(input.peer) || !isRecord(input.request)) {
       throw new RequestError('invalid_request', 'Invalid DSH session request');
     }
-    const body = await dispatch(host, input.peer, input.request, controller.signal);
+    const body = await dispatch(host, input.peer, input.request, controller.signal, journal);
     reply = { status: 'ok', body };
   } catch (error) {
     const hostCode = isRecord(error) ? error.code : undefined;
-    const code = error instanceof RequestError ? error.code
+    const typed = error instanceof RequestError || error instanceof DshSubmissionStateError;
+    const code = typed ? error.code
       : hostCode === 'session/not-found' || hostCode === 'SESSION_QUERY_SESSION_NOT_FOUND' ? 'not_found'
       : hostCode === 'session/conflict' ? 'conflict' : 'execution_failed';
-    if (!(error instanceof RequestError) && !controller.signal.aborted) {
+    if (!typed && !controller.signal.aborted) {
       host.logger('rovewire').warn('DSH session operation failed', typeof hostCode === 'string' ? hostCode : error instanceof Error ? error.name : 'unknown');
     }
-    reply = { status: 'error', body: { code, message: error instanceof RequestError ? error.message : 'DSH could not complete the session operation' } };
+    reply = { status: 'error', body: { code, message: typed ? error.message : 'DSH could not complete the session operation' } };
   }
   if (socket.destroyed) return;
   let body = Buffer.from(JSON.stringify(reply));
@@ -126,7 +131,7 @@ function scopedId(peer: string, request: unknown): string {
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-a${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
 }
 
-async function dispatch(host: Host, peer: string, request: Record<string, unknown>, signal: AbortSignal): Promise<object> {
+async function dispatch(host: Host, peer: string, request: Record<string, unknown>, signal: AbortSignal, journal: DshSubmitJournal): Promise<object> {
   switch (request.op) {
     case 'catalog': return catalog(host, signal);
     case 'create': {
@@ -145,8 +150,11 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
     case 'submit': {
       const sessionId = identifier(request.session_id, SESSION_ID);
       if (typeof request.prompt !== 'string' || !request.prompt.trim()) throw new RequestError('invalid_request', 'Enter a text instruction');
-      const promptId = scopedId(peer, request.request_id);
-      return host.sessionController.prompt({ sessionId, requestId: promptId, content: [{ type: 'text', text: request.prompt }], mode: 'queue' }, signal);
+      const requestId = identifier(request.request_id, REQUEST_ID);
+      const prompt = request.prompt;
+      const promptId = scopedId(peer, requestId);
+      return journal.submit(peer, requestId, sessionId, prompt, () =>
+        host.sessionController.prompt({ sessionId, requestId: promptId, content: [{ type: 'text', text: prompt }], mode: 'queue' }, signal));
     }
     default: throw new RequestError('invalid_request', 'Unsupported DSH session operation');
   }
@@ -191,25 +199,131 @@ async function read(host: Host, sessionId: string, after: number, signal: AbortS
   }
 }
 
+/**
+ * DSH stores runtime-only events and arbitrary properties in its native log.
+ * Only these presentation events are safe to send to a paired node. Retain
+ * their native display shapes, but assign a separate contiguous wire sequence.
+ */
+function projectEvent(event: Event, seq: number): Event | undefined {
+  if (!isRecord(event.data)) return undefined;
+  const data = event.data;
+  const turn = displayIndex(data.turn);
+  const step = displayIndex(data.step);
+  const boundary = { ...(turn === undefined ? {} : { turn }), ...(step === undefined ? {} : { step }) };
+  let projected: unknown;
+  switch (event.type) {
+    case 'user/message': {
+      const message = displayMessage(data, 'user');
+      if (!message) return undefined;
+      projected = message;
+      break;
+    }
+    case 'assistant/message': {
+      const message = displayMessage(data.message, 'assistant');
+      if (!message) return undefined;
+      projected = { ...boundary, message, stream: [] };
+      break;
+    }
+    case 'turn/start':
+    case 'step/start':
+    case 'step/end':
+      if (turn === undefined || (event.type.startsWith('step/') && step === undefined)) return undefined;
+      projected = boundary;
+      break;
+    case 'turn/end':
+      if (turn === undefined) return undefined;
+      projected = { turn, reason: {
+        kind: isRecord(data.reason) && data.reason.kind === 'completed' ? 'completed' : 'interrupted',
+      } };
+      break;
+    case 'tool/call': {
+      const callId = displayId(data.callId);
+      const name = toolName(data.name);
+      if (!callId || !name) return undefined;
+      projected = { ...boundary, callId, name, arguments: '{}' };
+      break;
+    }
+    case 'tool/result': {
+      const message = data.message;
+      if (!isRecord(message)) return undefined;
+      const id = displayId(message.id);
+      const callId = displayId(message.toolCallId);
+      if (!id || !callId) return undefined;
+      const isError = message.isError === true;
+      projected = { ...boundary, message: {
+        id, role: 'tool', source: { kind: 'tool', callId }, toolCallId: callId, isError,
+        content: [{ type: 'text', text: isError ? 'Remote tool failed' : 'Remote tool completed' }],
+      } };
+      break;
+    }
+    default:
+      return undefined;
+  }
+  return {
+    seq, type: event.type, data: projected,
+    ...(typeof event.time === 'number' && Number.isFinite(event.time) ? { time: event.time } : {}),
+  };
+}
+
+function displayIndex(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function displayId(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256 ? value : undefined;
+}
+
+function toolName(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value) ? value : undefined;
+}
+
+function displayMessage(value: unknown, role: 'user' | 'assistant'): object | undefined {
+  if (!isRecord(value) || value.role !== role || !Array.isArray(value.content)) return undefined;
+  const id = displayId(value.id);
+  if (!id) return undefined;
+  const content: object[] = [];
+  for (const part of value.content) {
+    if (!isRecord(part)) continue;
+    if (part.type === 'text' && typeof part.text === 'string') {
+      content.push({ type: 'text', text: part.text });
+    } else if (role === 'assistant' && part.type === 'tool-call') {
+      const callId = displayId(part.id);
+      const name = toolName(part.name);
+      if (callId && name) content.push({ type: 'tool-call', id: callId, name, arguments: '{}' });
+    }
+  }
+  if (content.length === 0) return undefined;
+  return { id, role, source: role === 'user' ? { kind: 'user' }
+    : { kind: 'model', provider: 'rovewire', model: 'remote' }, content };
+}
+
+function pagePresentation(events: Event[], after: number): { events: Event[]; cursor: number; more: boolean } {
+  const page: Event[] = [];
+  let sequence = -1;
+  let bytes = 0;
+  let more = false;
+  for (const event of events) {
+    const projected = projectEvent(event, sequence + 1);
+    if (!projected) continue;
+    sequence++;
+    if (sequence <= after) continue;
+    const size = Buffer.byteLength(JSON.stringify(projected));
+    if (page.length >= PAGE_EVENTS || bytes + size > PAGE_BYTES) {
+      if (page.length === 0) throw new RequestError('payload_too_large', 'DSH session event exceeds the page limit');
+      more = true;
+      break;
+    }
+    bytes += size;
+    page.push(projected);
+  }
+  if (after > sequence) throw new RequestError('stale_cursor', 'DSH session event cursor is stale');
+  return { events: page, cursor: page.at(-1)?.seq ?? after, more };
+}
+
 async function historyPage(host: Host, sessionId: string, after: number): Promise<{ events: Event[]; cursor: number; more: boolean }> {
   const observation = await host.sessionQuery.observeSession(sessionId);
   try {
     if (observation.header.origin === 'subagent') throw new RequestError('not_found', 'Ordinary DSH session not found');
-    const last = observation.events.at(-1)?.seq ?? -1;
-    if (after > last) throw new RequestError('stale_cursor', 'DSH session event cursor is stale');
-    const events: Event[] = [];
-    let bytes = 0;
-    for (let index = after + 1; index < observation.events.length && events.length < PAGE_EVENTS; index++) {
-      const event = observation.events[index];
-      if (!event) break;
-      bytes += Buffer.byteLength(JSON.stringify(event));
-      if (bytes > PAGE_BYTES) {
-        if (events.length === 0) throw new RequestError('payload_too_large', 'DSH session event exceeds the page limit');
-        break;
-      }
-      events.push(event);
-    }
-    const cursor = events.at(-1)?.seq ?? after;
-    return { events, cursor, more: cursor < last };
+    return pagePresentation(observation.events, after);
   } finally { observation[Symbol.dispose](); }
 }

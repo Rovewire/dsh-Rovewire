@@ -41,7 +41,7 @@ export class DshRequesterUi {
       case 'create': {
         if (!isRecord(body.selection)) throw invalid('Choose a registered workspace');
         const workspace = text(body.selection.workspaceId);
-        const created = record(await this.transport.dshSession({ op: 'create', workspace_id: workspace, request_id: requestId() }));
+        const created = record(await this.transport.dshSession({ op: 'create', workspace_id: workspace, request_id: randomBytes(16).toString('hex') }));
         return this.open(text(created.session_id), workspace);
       }
       case 'open': return this.open(text(body.sessionId));
@@ -51,8 +51,11 @@ export class DshRequesterUi {
       }
       case 'submit': {
         const sessionId = text(body.sessionId);
-        const result = record(await this.transport.dshSession({ op: 'submit', session_id: sessionId, request_id: requestId(), prompt: text(body.prompt) }));
-        if (result.accepted !== true) throw new GatewayError('execution_failed', 'DSH did not accept the instruction');
+        const result = record(await this.transport.dshSession({ op: 'submit', session_id: sessionId, request_id: mutationId(body.requestId), prompt: text(body.prompt) }));
+        // This is an authoritative denial, unlike a transport failure or
+        // a malformed admission acknowledgement.
+        if (result.accepted === false) throw new GatewayError('ingress_rejected', 'DSH did not accept the instruction');
+        if (result.accepted !== true) throw new GatewayError('execution_failed', 'DSH admission result is unavailable');
         return { status: 'ok', view: { kind: 'dsh', events: [], running: true } };
       }
       default: throw invalid('Operation is unavailable for the remote DSH');
@@ -92,7 +95,13 @@ export class DshRequesterUi {
 
 function invalid(message: string): GatewayError { return new GatewayError('invalid_request', message); }
 
-function requestId(): string { return randomBytes(16).toString('hex'); }
+function mutationId(value: unknown): string {
+  if (typeof value !== 'string'
+    || !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(value)) {
+    throw invalid('Expected a stable DSH mutation request ID');
+  }
+  return value.replace(/-/g, '').toLowerCase();
+}
 
 function record(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) throw invalid('Expected a DSH record');
