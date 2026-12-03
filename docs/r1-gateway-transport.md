@@ -64,17 +64,62 @@ its six-operation `PeerClient` contract in both modes.
 
 | | Owned | Attached |
 | --- | --- | --- |
-| Readiness | Length-prefixed address object from the child | First Hello exchange |
-| `close()` | Closes stdin, waits for exit, bounded `SIGKILL` fallback | Calls `attach.dispose()` and detaches |
+| Readiness | Length-prefixed address object from the bridge | First Hello exchange |
+| `close()` | Closes bridge stdin and waits for exit with a bounded kill fallback. The bridge closes Gateway stdin and reaps its child. | Calls `attach.dispose()` and detaches |
 | External process | Spawned and reaped by this transport | Left running by design |
-| `pid` | Available | `undefined` |
+| `pid` | Bridge PID. The native Gateway PID is logged on stderr. | `undefined` |
 
 `disconnect()` closes the current link but leaves the transport reusable:
 pending calls fail with `disconnected`, and the next `connect()` starts a fresh
-link, which is what incremental reconnect needs. A disconnect is never
-interpreted as a cancellation: the local binding and its cancellation intent
-are untouched, and Core keeps ownership of any admitted attempt that `lookup`
-can recover.
+link after the old owned process exits. Core continues admitted work during
+Gateway shutdown and persists the result for `lookup`. The bridge allows five
+seconds for graceful shutdown before it kills and reaps the Gateway. The
+transport's outer shutdown grace is 7.5 seconds by default. A forced process
+stop can interrupt execution, so recover the request with the same key and
+database after restart.
+
+### Native Iroh bridge
+
+`native/owned-gateway/build.sh` stages the pinned upstream source
+(`a5d2853`) inside `.test-dist` and builds three Linux/WSL executables there.
+
+- `rovewire-gateway-bridge` exposes the existing stdio contract to TypeScript.
+  It starts the selected Gateway executable with `CONFIG --owned`, reads the
+  length-prefixed Iroh `EndpointAddr`, and connects with the configured Iroh
+  requester key on ALPN `rovewire/gateway/1`.
+- `rovewire-gateway` is the upstream CLI. With a database configured it
+  serves the Core read and Session APIs. Its CLI configuration builds Core
+  with `executor: None`, so `submit_turn` returns `gateway_unavailable`
+  before admission.
+- `rovewire-gateway-fixture` uses the same upstream Gateway library and
+  SQLite-backed NodeCore with `HostAdapter<FakeHost>` injected through
+  `CoreConfig.executor`. This loopback qualification entry point supplies
+  deterministic native output and content-addressed tool details.
+
+The bridge forwards Hello and Native API JSON without translating fields.
+The first frame uses the Hello stream, and each later request opens a fresh
+Iroh bidirectional stream. It finishes the request direction, reads exactly
+one bounded reply and its FIN, and preserves stdio FIFO order. The two
+processes use separate stdin/stdout pipes. Gateway stdout carries readiness
+only, and Gateway stdin carries the shutdown EOF.
+
+For a disposable loopback configuration, run the following from the plugin
+worktree in WSL. The optional build argument is the upstream checkout path.
+
+```sh
+bash native/owned-gateway/build.sh
+bin="$PWD/.test-dist/rust-gateway-target/debug"
+state="$PWD/.test-dist/loopback"
+"$bin/rovewire-gateway-bridge" prepare "$state" fixture
+ROVEWIRE_RUN_OWNED_E2E=1 npm test
+```
+
+Set `gatewayMode: 'owned'`, use `rovewire-gateway-bridge` as
+`gatewayCommand`, and pass the Gateway executable, `gateway.json`, and
+`requester.json` in that order as `gatewayArgs`. Set `identity` to the
+public requester ID printed by `prepare`. The private key stays in the
+local state directory. The bridge currently binds a loopback requester with
+relays disabled and is built separately from the npm package.
 
 ## Native API mapping
 
@@ -253,11 +298,9 @@ The replica maps transport failures onto its own codes: `disconnected` and
    have no Gateway equivalent and fail with `unsupported_capability`. Local
    cancellation intent is still recorded by the client before the call, and a
    disconnect never settles a request as cancelled.
-4. Owned endpoint shape. P2B assigns one stream per RPC; over a single stdio
-   pipe the transport serializes calls FIFO. The spawned binary must announce
-   a length-prefixed readiness object and answer length-prefixed Native API
-   frames on stdin/stdout, matching the `OwnedGatewayProcess` lifecycle. A
-   native Iroh endpoint is out of scope for this phase.
+4. Owned endpoint shape. TypeScript reads stdio replies in request order. The native
+   bridge uses the upstream readiness and EOF lifecycle and maps each
+   exchange onto the Iroh stream defined by P2B.
 5. Schema spelling. The replica contract spells its schemas `roverire.*`; this
    implementation reproduces them verbatim and treats the fixtures as
    authoritative. The frozen snapshot reply has no schema tag of its own, and
@@ -289,6 +332,12 @@ suffix, multi-page bootstrap, an interrupted bootstrap, every misaligned-page
 rejection, incremental pulls, every rejected batch reason, a lost ack, a crash
 before commit, offline reads, and detail digests. `tests/gateway-plugin.test.ts`
 covers configuration.
+`tests/owned-gateway-e2e.test.ts` checks the stock CLI contract and runs all
+seven Native APIs against real Gateway, Core and HostAdapter processes.
+It verifies two serial turns, pull/ack paging, snapshot paging, a pinned tool
+detail, `lookup`, process reaping, disconnect after admission, and FIFO
+reply handling after a timeout. This suite requires the explicit WSL/Linux
+build and environment flag above.
 
 For Android packaging, the archive must be built with Linux npm (WSL
 included) so the packaged probe keeps mode 0755; a Windows `npm pack` output

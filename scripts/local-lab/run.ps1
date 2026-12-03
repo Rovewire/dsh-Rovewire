@@ -1,6 +1,8 @@
 param(
   [ValidateSet('Start', 'Status', 'Stop')]
   [string]$Action = 'Status',
+  [ValidateSet('simulated', 'owned')]
+  [string]$Mode = 'simulated',
   [ValidateRange(5, 900)]
   [int]$StartupTimeoutSeconds = 180
 )
@@ -20,12 +22,13 @@ $url = 'http://127.0.0.1:18471'
 $statusUrl = "$url/rovewire-connect/health"
 $launchArguments = @($arguments | ForEach-Object {
   if ($_ -match '\s') { '"' + $_ + '"' } else { $_ }
-}) + @('serve')
+}) + @('serve', $Mode)
 $runner = Start-Process -FilePath 'wsl.exe' -ArgumentList $launchArguments -WindowStyle Hidden -PassThru
 $startup = [Diagnostics.Stopwatch]::StartNew()
 while ($startup.Elapsed.TotalSeconds -lt $StartupTimeoutSeconds) {
   $health = & curl.exe --noproxy '*' --fail --silent --max-time 1 $statusUrl
   if ($LASTEXITCODE -eq 0) {
+    if ($runner.HasExited -and $runner.ExitCode -ne 0) { break }
     Write-Output "$url/ $health"
     exit 0
   }

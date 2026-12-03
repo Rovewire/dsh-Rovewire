@@ -1,0 +1,14 @@
+[package]
+name = "dsh-owned-gateway"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[dependencies]
+iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring"] }
+rovewire-core = { path = "../crates/core" }
+rovewire-gateway = { path = "../crates/gateway" }
+rovewire-host-adapter = { path = "../crates/host-adapter" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }

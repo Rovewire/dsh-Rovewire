@@ -505,7 +505,7 @@ const SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 /** Task and attempt identities share the Core UUID shape. */
 const ID_PATTERN = SESSION_ID_PATTERN;
 /** Detail reference name, per the P2C replica contract. */
-const DETAIL_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
+const DETAIL_REF_PATTERN = /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,255}|sha256\/[0-9a-f]{64})$/;
 /** SHA-256 pin as authenticated metadata carries it. */
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 
@@ -620,7 +620,9 @@ export function parseLogEntry(value: unknown, method?: string): SessionLogEntry 
     entry.attempt_id = value.attempt_id;
   }
   if (value.step_id !== undefined) {
-    if (!isCoreId(value.step_id)) invalid("'step_id' must be a Core identity", method);
+    // Steps carry the host adapter's local identifiers. Core allocates UUIDs
+    // for Sessions, Tasks and Attempts.
+    if (!isNonEmptyString(value.step_id)) invalid("'step_id' must be a non-empty string", method);
     entry.step_id = value.step_id;
   }
   return entry;

@@ -101,7 +101,7 @@ export const DEFAULT_GATEWAY_TIMEOUT_MS = 15_000;
 /** Default time allowed for spawn plus Hello, in milliseconds. */
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 /** Default grace period before an owned Gateway is force-killed. */
-export const DEFAULT_GATEWAY_SHUTDOWN_MS = 2_000;
+export const DEFAULT_GATEWAY_SHUTDOWN_MS = 7_500;
 
 /** One bidirectional stream pair supplied by an attached Gateway. */
 export interface GatewayStreams {
@@ -428,7 +428,6 @@ class OwnedExchange implements GatewayEndpoint {
   #child: ChildProcessWithoutNullStreams | undefined;
   #waiters: OwnedWaiter[] = [];
   #decoder = new FrameDecoder(REPLY_FRAME_LIMIT);
-  #queue = 0;
   #closed = false;
   #lost: GatewayError | undefined;
   #address: string | undefined;
@@ -512,70 +511,65 @@ class OwnedExchange implements GatewayEndpoint {
     const child = this.#child;
     if (child === undefined) throw new GatewayError('disconnected', 'Gateway process is not running');
     const maxQueue = this.#options.maxWriteQueue ?? MAX_RPC_IN_FLIGHT;
-    if (this.#queue >= maxQueue) {
+    if (this.#waiters.length >= maxQueue) {
       throw new GatewayError('backpressure', 'Gateway write queue is full (' + String(maxQueue) + ' pending)');
     }
     const bytes = encodeGatewayFrame(text, REQUEST_FRAME_LIMIT);
-    this.#queue += 1;
-    try {
-      return await new Promise<string>((resolve, reject) => {
-        let settled = false;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const entry: OwnedWaiter = {
-          resolve: (frame: string): void => succeed(frame),
-          reject: (error: Error): void => fail(error),
-        };
-        const cleanup = (): void => {
-          if (timer !== undefined) clearTimeout(timer);
-          options.signal?.removeEventListener('abort', onAbort);
-        };
-        const succeed = (frame: string): void => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          this.#dropWaiter(entry);
-          resolve(frame);
-        };
-        const fail = (error: Error): void => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          this.#dropWaiter(entry);
-          reject(error);
-        };
-        function onAbort(): void {
-          fail(new GatewayError('aborted', 'Gateway call was aborted'));
+    return await new Promise<string>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const entry: OwnedWaiter = {
+        resolve: (frame: string): void => succeed(frame),
+        reject: (error: Error): void => fail(error),
+      };
+      const cleanup = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        options.signal?.removeEventListener('abort', onAbort);
+      };
+      const succeed = (frame: string): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(frame);
+      };
+      const fail = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        // Keep the FIFO slot until its reply arrives. A timeout or abort
+        // cannot give the next caller this request's reply.
+        reject(error);
+      };
+      function onAbort(): void {
+        fail(new GatewayError('aborted', 'Gateway call was aborted'));
+      }
+      if (options.timeoutMs > 0) {
+        timer = setTimeout(() => {
+          fail(new GatewayError('timeout', 'Gateway call timed out after ' + options.timeoutMs + 'ms'));
+        }, options.timeoutMs);
+        timer.unref();
+      }
+      if (options.signal !== undefined) options.signal.addEventListener('abort', onAbort, { once: true });
+      this.#waiters.push(entry);
+      child.stdin.write(Buffer.from(bytes), (error?: Error | null) => {
+        if (error !== null && error !== undefined) {
+          this.#markLost('Cannot write Gateway frame: ' + error.message);
         }
-        if (options.timeoutMs > 0) {
-          timer = setTimeout(() => {
-            fail(new GatewayError('timeout', 'Gateway call timed out after ' + options.timeoutMs + 'ms'));
-          }, options.timeoutMs);
-          timer.unref();
-        }
-        if (options.signal !== undefined) options.signal.addEventListener('abort', onAbort, { once: true });
-        this.#waiters.push(entry);
-        child.stdin.write(Buffer.from(bytes), (error?: Error | null) => {
-          if (error !== null && error !== undefined) {
-            fail(new GatewayError('disconnected', 'Cannot write Gateway frame: ' + error.message, { cause: error }));
-          }
-        });
       });
-    } finally {
-      this.#queue -= 1;
-    }
+    });
   }
 
-  async dispose(): Promise<void> {
+  async dispose(failure = new GatewayError('closed', 'Gateway transport closed')): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    this.#failAll(new GatewayError('closed', 'Gateway transport closed'));
+    this.#failAll(failure);
     const child = this.#child;
     this.#child = undefined;
     if (child === undefined) return;
     if (child.exitCode !== null || child.signalCode !== null) return;
     const grace = this.#options.shutdownTimeoutMs ?? DEFAULT_GATEWAY_SHUTDOWN_MS;
     const exited = new Promise<void>((resolve) => {
-      child.once('exit', () => resolve());
+      child.once('close', () => resolve());
     });
     try {
       child.stdin.end();
@@ -592,11 +586,6 @@ class OwnedExchange implements GatewayEndpoint {
     timer.unref();
     await exited;
     clearTimeout(timer);
-  }
-
-  #dropWaiter(waiter: OwnedWaiter): void {
-    const index = this.#waiters.indexOf(waiter);
-    if (index >= 0) this.#waiters.splice(index, 1);
   }
 
   #awaitReady(timeoutMs: number, signal?: AbortSignal): Promise<void> {
@@ -686,6 +675,7 @@ class OwnedExchange implements GatewayEndpoint {
 export class GatewayTransport implements ConnectionTransport {
   readonly #options: GatewayTransportOptions;
   #endpoint: GatewayEndpoint | undefined;
+  #retiring: Promise<void> | undefined;
   #state: GatewayTransportState = 'idle';
   #session: GatewaySessionInfo | undefined;
   #connecting: Promise<GatewaySessionInfo> | undefined;
@@ -750,6 +740,7 @@ export class GatewayTransport implements ConnectionTransport {
    * @throws {GatewayError} on spawn, readiness, negotiation, or Hello failures.
    */
   async connect(options?: GatewayCallOptions): Promise<GatewaySessionInfo> {
+    if (this.#retiring !== undefined) await this.#retiring;
     if (this.#closed) throw new GatewayError('closed', 'Gateway transport is closed');
     const session = this.#session;
     if (session !== undefined) return session;
@@ -774,23 +765,26 @@ export class GatewayTransport implements ConnectionTransport {
     this.#endpoint = undefined;
     this.#session = undefined;
     this.#pullSlots.clear();
-    if (this.#state === 'ready') this.#state = 'disconnected';
+    if (!this.#closed) this.#state = 'disconnected';
     if (endpoint !== undefined) {
       this.#diagnose(reason);
-      await endpoint.dispose();
+      await this.#retire(endpoint, new GatewayError('disconnected', reason));
+    } else {
+      await this.#retiring;
     }
   }
 
   /** Terminate an owned Gateway or detach an attached one. Idempotent. */
   async close(): Promise<void> {
-    if (this.#closed) return;
+    if (this.#closed) return await this.#retiring;
     this.#closed = true;
     this.#state = 'closed';
     const endpoint = this.#endpoint;
     this.#endpoint = undefined;
     this.#session = undefined;
     this.#pullSlots.clear();
-    if (endpoint !== undefined) await endpoint.dispose();
+    if (endpoint !== undefined) await this.#retire(endpoint);
+    else await this.#retiring;
   }
 
   // ---------------------------------------------------------------- native
@@ -1036,21 +1030,22 @@ export class GatewayTransport implements ConnectionTransport {
   async #performConnect(options: GatewayCallOptions | undefined): Promise<GatewaySessionInfo> {
     this.#state = 'connecting';
     const timeoutMs = this.#options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-    let endpoint: GatewayEndpoint;
-    try {
-      endpoint = await this.#createEndpoint(timeoutMs, options?.signal);
-    } catch (error) {
-      this.#state = 'disconnected';
-      throw asGatewayError(error);
-    }
+    const attach = this.#options.attach;
+    const onLost = (error: GatewayError): void => this.#onLinkLost(endpoint, error);
+    const endpoint = attach === undefined ? new OwnedExchange(this.#options, onLost) : new AttachedExchange(attach, onLost);
     this.#endpoint = endpoint;
     const offered = this.#options.capabilities ?? GATEWAY_CAPABILITIES;
     try {
+      if (attach?.identity?.length === 0) {
+        throw new GatewayError('ingress_rejected', 'attach.identity must be a non-empty identity');
+      }
+      if (endpoint instanceof OwnedExchange) await endpoint.start(timeoutMs, options?.signal);
       const helloText = await endpoint.exchange(encodeHello(offered), HELLO_FRAME_LIMIT, {
         timeoutMs,
         ...(options?.signal === undefined ? {} : { signal: options.signal }),
       });
       const ack = decodeHelloAck(helloText, offered);
+      if (this.#endpoint !== endpoint) throw new GatewayError('disconnected', 'Gateway link was closed during Hello');
       const session: GatewaySessionInfo = {
         revision: ack.revision,
         capabilities: ack.capabilities,
@@ -1064,38 +1059,37 @@ export class GatewayTransport implements ConnectionTransport {
       );
       return session;
     } catch (error) {
-      this.#endpoint = undefined;
-      this.#state = 'disconnected';
-      await endpoint.dispose();
+      if (this.#endpoint === endpoint) {
+        this.#endpoint = undefined;
+        this.#state = 'disconnected';
+        await this.#retire(endpoint);
+      } else {
+        await this.#retiring;
+      }
       throw asGatewayError(error);
     }
   }
 
-  async #createEndpoint(timeoutMs: number, signal?: AbortSignal): Promise<GatewayEndpoint> {
-    const attach = this.#options.attach;
-    if (attach !== undefined) {
-      if (attach.identity !== undefined && attach.identity.length === 0) {
-        throw new GatewayError('ingress_rejected', 'attach.identity must be a non-empty identity');
-      }
-      return new AttachedExchange(attach, (error) => this.#onLinkLost(error));
-    }
-    const owned = new OwnedExchange(this.#options, (error) => this.#onLinkLost(error));
+  async #retire(endpoint: GatewayEndpoint, failure?: GatewayError): Promise<void> {
+    const disposing = endpoint instanceof OwnedExchange ? endpoint.dispose(failure) : endpoint.dispose();
+    this.#retiring = disposing;
     try {
-      await owned.start(timeoutMs, signal);
-    } catch (error) {
-      await owned.dispose();
-      throw error;
+      await disposing;
+    } finally {
+      if (this.#retiring === disposing) this.#retiring = undefined;
     }
-    return owned;
   }
 
-  #onLinkLost(error: GatewayError): void {
+  #onLinkLost(endpoint: GatewayEndpoint, error: GatewayError): void {
     this.#diagnose('link lost: ' + error.message);
-    if (this.#state === 'closed') return;
+    if (this.#endpoint !== endpoint) return;
     this.#state = 'disconnected';
     this.#session = undefined;
     this.#pullSlots.clear();
-    if (this.#endpoint instanceof OwnedExchange) this.#endpoint = undefined;
+    if (endpoint instanceof OwnedExchange) {
+      this.#endpoint = undefined;
+      void this.#retire(endpoint, error);
+    }
   }
 
   async #invoke(

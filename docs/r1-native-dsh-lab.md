@@ -1,8 +1,9 @@
 # Native DSH three-column lab
 
 The lab targets `@deepseek-ai/dsh@0.2.2-rc.3`. It runs an isolated Web
-composition with the production Rovewire Gateway and Replica clients and an
-in-process simulated Gateway. The middle column is still a DSH-owned native
+composition with the production Rovewire Gateway and Replica clients. It uses
+an in-process simulated Gateway by default and accepts an optional Rust
+`owned` mode. The middle column is a DSH-owned native
 Conversation, but its `SessionBinding` is a browser-only presentation of one
 Rovewire Session backed by the local Replica. No local DSH Session storage is
 written for a remote Session.
@@ -33,10 +34,12 @@ first expansion reads `RemoteConversation.expandDetail()`, which calls
 digest. The Gateway checks stored content integrity, and the Replica verifies
 or computes the digest under the frozen detail contract.
 
-The pinned rc.3 card owns its own output projection, so the verified detail is
-not repainted inside the card in this lab build. The run confirms the detail
-round-trip and digest, not an in-card digest; a supported disclosure callback
-would close that presentation gap (see the host-interface requests).
+The adapter publishes `tool/result` as an append-origin surface event so the
+native card can associate the result with the original invocation. After a
+successful detail fetch it updates that presentation event's content with the
+verified text and SHA-256 digest. The pinned rc.3 card renders the updated
+content. A supported disclosure callback would remove the DOM observation
+dependency (see the host-interface requests).
 
 ## Three-column behavior
 
@@ -113,13 +116,31 @@ Run the lab from Windows PowerShell:
 & .\scripts\local-lab\run.ps1 -Action Stop
 ```
 
+To run the Rust mode, build the [owned Gateway bridge](r1-gateway-transport.md)
+from WSL and start the isolated profile with the mode flag:
+
+```sh
+bash native/owned-gateway/build.sh
+bash scripts/local-lab/run.sh serve owned
+```
+
+From Windows, use `run.ps1 -Action Start -Mode owned`. Stop either mode with
+`run.sh stop` or `run.ps1 -Action Stop` before switching modes. The Rust mode
+uses a separate Replica catalog under `replica-owned` and a separate Gateway
+state directory under `owned`. Its loopback server is the
+`rovewire-gateway-fixture` executable, which adds the upstream
+`HostAdapter<FakeHost>` to the same Gateway and NodeCore that the stock CLI
+uses. Fake Host produces deterministic transcript rows without invoking a
+model or accessing a user workspace.
+
 The lab device exposes a whitelist workspace with two presets: `Read only`
 (default) and a lab-only `Full access (lab)` entry. The latter exists so the
 permission-slot `ConfirmOverlay` can be exercised in the isolated Web profile;
 the production configuration still defaults to `read-only`.
 
-The default bind address is `127.0.0.1:18471`. The same host process runs
-the Gateway simulator. The first browser visit uses the authenticated DSH
+The default bind address is `127.0.0.1:18471`. The host process runs the
+simulator in the default mode. In Rust mode it owns the stdio bridge, which
+owns the native Gateway subprocess. The first browser visit uses the authenticated DSH
 startup URL shown in the isolated DSH log. The startup log, isolated home
 locator, fixture workspace, and Replica directory are under
 `.test-dist/rovewire-lab`. Open the fixture directory as a local DSH
@@ -128,16 +149,16 @@ workspace if the main conversation is blank without a workspace. Then click
 and verify that the middle column shows the native Conversation with one
 compact **Remote** badge.
 
-The rc.3 Web acceptance exercised: footer entry → native right tab, settings
+The simulated rc.3 Web acceptance exercised: footer entry → native right tab, settings
 gear with the restart-scoped `replicaPath` hint, new Session → blank native
 middle Conversation, existing row → cached view plus incremental
 `events_after`, two serial turns, native tool card expansion with a verified
 `detail` round-trip, remote composer permission chip, hidden local model
 selector, Full Access creation and switch confirmations, and local Session
 restore including a fresh local draft. The Replica advanced to cursor 24 for
-the fixture conversation. The native card did not repaint the verified digest
-in this build; that presentation gap is documented above and in the host
-requests. This run used the vendor rc.3 Web
+the fixture conversation. This earlier run verified the detail response.
+The later `owned` run also verified the native card's displayed digest.
+This run used the vendor rc.3 Web
 modules in a disposable WSL-local runtime copy; the npm-installed runtime on
 the Windows-mounted filesystem accepted the Controller overlay but did not
 reach readiness in the bounded startup check. The launcher can use a
@@ -145,13 +166,24 @@ disposable Linux-side copy by reading its absolute directory from the ignored
 `.test-dist/rovewire-lab/runtime-alt.path` file. In a WSL shell,
 `ROVEWIRE_DSH_RUNTIME` takes precedence over that file.
 
+The `owned` rc.3 Web run opened the right tab from the footer, created a
+read-only remote Session in the native middle column, and submitted two
+serial prompts. The native tool card expanded a terminal-only HostAdapter
+record and displayed its completed status, verified content, and SHA-256
+digest. Refresh showed cursor 16 in the catalog, and switching to a new local
+draft restored the native model selector. The isolated host, bridge, and
+Gateway all exited after stopping the lab, and the Web port was released.
+
 ## Verification split
 
 - **Mocked:** `npm test` covers the bridge, Replica, catalog and settings
   persistence, `events_after` catch-up, permission confirmation, and the
   three-column state model (`tests/three-column.test.ts`,
   `tests/three-column-model.test.ts`).
-- **Isolated Web lab:** the rc.3 run above.
+- **Rust-real-owned:** four process tests in `tests/owned-gateway-e2e.test.ts`.
+  The stock CLI case checks the executor boundary, and the fixture cases
+  exercise the execution APIs and process lifecycle.
+- **Isolated Web lab:** the rc.3 simulated and Rust `owned` runs above.
 - **Not tested:** the real Electron Desktop application, the user's real
   `desktop` profile, and a real cross-device Gateway.
 
