@@ -115,6 +115,7 @@ Configuration: `command` (defaults to the packaged Android x86_64 probe), `args`
 - [docs/r0-probe-bridge.md](docs/r0-probe-bridge.md) — Native relay probe, packaging conventions, and the Android E2E harness
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development workflow, branching, Conventional Commits, and DCO sign-off
 - [RELEASING.md](RELEASING.md) — npm Organization bootstrap, OIDC Trusted Publishing, and Staged Publishing + 2FA workflow
+- [NPM_RELEASE_NOTES.md](NPM_RELEASE_NOTES.md) — Current setup status, pending bootstrap steps, and release pitfalls checklist
 
 ## License
 
