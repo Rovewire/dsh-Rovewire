@@ -301,18 +301,22 @@ window.__ModuleLoader__.load({
               else if (stepOpen) { append('step/end', boundary()); stepOpen = false; }
               break;
             case 'tool':
-              if (row.status === 'running') {
+              // The host adapter may emit a tool's terminal state as its
+              // first row. The native renderer needs a matching invocation.
+              if (row.status === 'running' || !toolId) {
                 toolId = sessionId + '/tool/' + row.cursor;
                 var args = JSON.stringify({ operation: row.operation });
                 assistant.apply(null, (reasoning ? [{ type: 'reasoning', text: reasoning }] : []).concat([{ type: 'tool-call', id: toolId, name: row.name, arguments: args }]));
                 reasoning = '';
                 append('tool/call', Object.assign({}, boundary(), { callId: toolId, name: row.name, arguments: args }));
-              } else if (toolId) {
+              }
+              if (row.status !== 'running') {
                 if (row.hasDetail) detailRefs.set(toolId, { cursor: row.cursor, summary: row.summary });
                 append('tool/result', Object.assign({}, boundary(), {
                   message: { id: sessionId + '/result/' + row.cursor, role: 'tool', source: { kind: 'tool', callId: toolId }, toolCallId: toolId,
                     content: [text(row.summary)], isError: row.status === 'failed' },
                 }, true));
+                toolId = undefined;
               }
               break;
             case 'agent':

@@ -21,8 +21,17 @@ pid() {
 
 case "${1:-status}" in
   serve)
+    mode=${2:-simulated}
+    case "$mode" in
+      simulated|owned) ;;
+      *) printf 'Unknown lab mode: %s\n' "$mode" >&2; exit 2 ;;
+    esac
     existing=$(pid || true)
     if is_lab "$existing"; then
+      grep -zFxq "ROVEWIRE_LAB_MODE=$mode" "/proc/$existing/environ" || {
+        echo 'Stop the current lab before changing mode.' >&2
+        exit 1
+      }
       printf 'Already running (WSL PID %s), %s\n' "$existing" "$health"
       exit 0
     fi
@@ -35,7 +44,16 @@ case "${1:-status}" in
     }
     node "$script_dir/prepare-native-host.mjs" "$runtime"
     test -f "$repo/dist/index.js"
-    test -f "$repo/.test-dist/tests/fixtures/fake-gateway.js"
+    if [[ "$mode" == owned ]]; then
+      for binary in rovewire-gateway-bridge rovewire-gateway-fixture; do
+        test -x "$repo/.test-dist/rust-gateway-target/debug/$binary" || {
+          echo 'Build the owned Gateway first with bash native/owned-gateway/build.sh.' >&2
+          exit 1
+        }
+      done
+    else
+      test -f "$repo/.test-dist/tests/fixtures/fake-gateway.js"
+    fi
     if curl --noproxy '*' --silent --max-time 1 -o /dev/null "$health"; then
       printf 'Port %s is already in use\n' "$port" >&2
       exit 1
@@ -68,7 +86,7 @@ JSON
     cd -- "$repo"
     : > "$log"
     printf '%s\n' "$$" > "$pidfile"
-    export DSH_HOME="$lab_home" ROVEWIRE_LAB_STATE="$state" DSH_TELEMETRY_DISABLED=1
+    export DSH_HOME="$lab_home" ROVEWIRE_LAB_STATE="$state" ROVEWIRE_LAB_MODE="$mode" DSH_TELEMETRY_DISABLED=1
     exec node --expose-internals "$runtime/node_modules/@deepseek-ai/dsh/lib/bin.js" --profile rovewire-lab --host 127.0.0.1 --port "$port" --no-open >>"$log" 2>&1
     ;;
   status)
@@ -84,7 +102,7 @@ JSON
     existing=$(pid || true)
     if is_lab "$existing"; then
       kill -TERM "$existing"
-      for _ in {1..25}; do
+      for _ in {1..45}; do
         if ! is_lab "$existing" && ! curl --noproxy '*' --silent --max-time 1 -o /dev/null "$health"; then break; fi
         sleep 0.2
       done
@@ -104,6 +122,6 @@ JSON
     printf 'Rovewire lab is stopped.\n'
     ;;
   *)
-    printf 'Usage: %s {serve|status|stop}\n' "$0" >&2; exit 2
+    printf 'Usage: %s {serve [simulated|owned]|status|stop}\n' "$0" >&2; exit 2
     ;;
 esac
