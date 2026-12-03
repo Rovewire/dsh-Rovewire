@@ -154,7 +154,8 @@ class Conversation implements RemoteConversation {
     const state = await this.#replica.read(this.sessionId);
     const id = detailId(state?.entries.find((entry) => entry.session_cursor === cursor));
     if (id === undefined) throw new ReplicaError('invalid_input', 'This row has no detail');
-    return await this.#replica.detail(this.sessionId, { id });
+    const pin = id.startsWith('sha256/') ? { sha256: id.slice('sha256/'.length) } : {};
+    return await this.#replica.detail(this.sessionId, { id, ...pin });
   }
 
   #complete(outcome: TurnOutcome): TurnOutcome {
