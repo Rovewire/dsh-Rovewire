@@ -25,6 +25,7 @@ import { SessionCatalog, FileSessionCatalogStore, MemorySessionCatalogStore } fr
 import { RemoteUiBridge, RemoteUiSettingsController } from './remote-ui.js';
 import { FileRemoteUiSettingsStore, MemoryRemoteUiSettingsStore } from './remote-ui-settings.js';
 import { registerRemoteUiRoutes, type RemoteUiWebServer } from './web-host.js';
+import { DshRequesterUi } from './dsh-requester.js';
 import { RemoteLifecycleGate } from './remote-lifecycle.js';
 import {
   authorizeWorkspace, type AgentPermissionPreset, type RemoteDevice, type WorkspaceExposure, type WorkspacePolicyHost,
@@ -80,6 +81,7 @@ export interface Config {
   readonly requestTimeoutMs?: number;
   readonly capabilities?: readonly string[];
   readonly gatewayMode?: 'owned' | 'attached';
+  readonly remoteDshSessions?: boolean;
   readonly device?: RemoteDevice;
   readonly workspaceExposure?: WorkspaceExposure;
   readonly permissionPresets?: readonly AgentPermissionPreset[];
@@ -106,6 +108,7 @@ export interface ResolvedConfig {
   readonly capabilities: readonly string[];
   readonly transport: 'stdio' | 'gateway';
   readonly gatewayMode: 'owned' | 'attached';
+  readonly remoteDshSessions: boolean;
   readonly device: RemoteDevice | undefined;
   readonly workspaceExposure: WorkspaceExposure;
   readonly permissionPresets: readonly AgentPermissionPreset[];
@@ -176,6 +179,10 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
     throw new ConfigError("config.transport must be 'stdio' or 'gateway'");
   }
   const gatewayMode = config.gatewayMode === undefined ? 'owned' : config.gatewayMode;
+  const remoteDshSessions = config.remoteDshSessions ?? false;
+  if (typeof remoteDshSessions !== 'boolean' || (remoteDshSessions && transport !== 'gateway')) {
+    throw new ConfigError('remoteDshSessions requires the Gateway transport');
+  }
   if (gatewayMode !== 'owned' && gatewayMode !== 'attached') {
     throw new ConfigError("config.gatewayMode must be 'owned' or 'attached'");
   }
@@ -218,6 +225,7 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
     capabilities,
     transport,
     gatewayMode,
+    remoteDshSessions,
     device: parseDevice(config.device),
     workspaceExposure: parseExposure(config.workspaceExposure),
     permissionPresets: parsePresets(config.permissionPresets),
@@ -274,6 +282,7 @@ export class RovewireConnectionService extends Service {
         ...endpoint,
         ...(config.identity === undefined ? {} : { identity: config.identity }),
         capabilities: config.capabilities,
+        remoteDshSessions: config.remoteDshSessions,
         requestTimeoutMs: config.requestTimeoutMs,
       });
       this.gateway = transport;
@@ -434,7 +443,9 @@ function install(ctx: Context, config: Config | undefined, host?: RovewireHostAd
     const bridge = service.ui;
     const settings = service.uiSettings;
     if (server === undefined || bridge === null || settings === null) return;
-    scope.fiber.effect(() => registerRemoteUiRoutes(server, bridge, settings), 'rovewire:web-host');
+    const dsh = service.config.remoteDshSessions && service.gateway !== null
+      ? new DshRequesterUi(service.gateway, service.config.device, settings) : undefined;
+    scope.fiber.effect(() => registerRemoteUiRoutes(server, bridge, settings, dsh), 'rovewire:web-host');
   });
 }
 

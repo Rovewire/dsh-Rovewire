@@ -123,6 +123,7 @@ export interface GatewayAttach {
 
 /** How to reach a Gateway: an owned process or an attached endpoint. */
 export interface GatewayTransportOptions {
+  readonly remoteDshSessions?: boolean;
   /** Executable that bridges to a Gateway over length-prefixed stdio frames. */
   readonly gatewayCommand?: string;
   readonly gatewayArgs?: readonly string[];
@@ -789,6 +790,10 @@ export class GatewayTransport implements ConnectionTransport {
 
   // ---------------------------------------------------------------- native
 
+  async dshSession(request: Record<string, JsonValue>): Promise<JsonValue> {
+    return this.#invoke('dsh_session', { request }, undefined);
+  }
+
   /** create_session: idempotent on request_id. */
   async createSession(input: CreateSessionInput, options?: GatewayCallOptions): Promise<CoreSession> {
     assertRequestKey(input.requestId, 'requestId');
@@ -1034,7 +1039,8 @@ export class GatewayTransport implements ConnectionTransport {
     const onLost = (error: GatewayError): void => this.#onLinkLost(endpoint, error);
     const endpoint = attach === undefined ? new OwnedExchange(this.#options, onLost) : new AttachedExchange(attach, onLost);
     this.#endpoint = endpoint;
-    const offered = this.#options.capabilities ?? GATEWAY_CAPABILITIES;
+    const base = this.#options.capabilities ?? GATEWAY_CAPABILITIES;
+    const offered = this.#options.remoteDshSessions ? [...new Set([...base, 'dsh_session_v1'])] : base;
     try {
       if (attach?.identity?.length === 0) {
         throw new GatewayError('ingress_rejected', 'attach.identity must be a non-empty identity');
@@ -1112,6 +1118,9 @@ export class GatewayTransport implements ConnectionTransport {
         throw new GatewayError('unsupported_capability', 'The negotiated link does not offer native_api', {
           method,
         });
+      }
+      if (method === 'dsh_session' && !session.capabilities.includes('dsh_session_v1')) {
+        throw new GatewayError('unsupported_capability', 'Peer DSH session integration unavailable', { method });
       }
       if (
         (method === 'events_after' || method === 'ack_cursor') &&

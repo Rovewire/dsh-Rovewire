@@ -8,6 +8,7 @@
  */
 import type { RemoteUiBridge } from './remote-ui.js';
 import type { RemoteUiSettingsController } from './remote-ui.js';
+import type { DshRequesterUi } from './dsh-requester.js';
 
 /** Minimal structural view of DSH's web server service. */
 export interface RemoteUiWebServer {
@@ -64,6 +65,7 @@ export function registerRemoteUiRoutes(
   server: RemoteUiWebServer,
   bridge: RemoteUiBridge,
   settings: RemoteUiSettingsController,
+  dsh?: DshRequesterUi,
 ): () => void {
   return server.register({
     kind: 'prefix',
@@ -81,7 +83,12 @@ export function registerRemoteUiRoutes(
         return;
       }
       if (request.method === 'GET' && pathname === REMOTE_UI_ROUTE + '/state') {
-        json(response, 200, { status: 'ok', ...(await bridge.state()) });
+        try {
+          json(response, 200, { status: 'ok', ...(await (dsh ? dsh.state() : bridge.state())) });
+        } catch (error) {
+          const failure = dsh?.failure(error) ?? { message: 'Rovewire state is unavailable' };
+          json(response, 502, failure);
+        }
         return;
       }
       if (request.method !== 'POST' || pathname !== REMOTE_UI_ROUTE + '/action') {
@@ -101,10 +108,10 @@ export function registerRemoteUiRoutes(
         return;
       }
       try {
-        const result = await handle(bridge, settings, body);
+        const result = await (dsh ? dsh.action(body) : handle(bridge, settings, body));
         json(response, 200, result);
       } catch (error) {
-        json(response, 500, { status: 'error', code: 'error', message: error instanceof Error ? error.message : String(error) });
+        json(response, 500, dsh?.failure(error) ?? { status: 'error', code: 'error', message: error instanceof Error ? error.message : String(error) });
       }
     },
   });

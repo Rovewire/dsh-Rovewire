@@ -29,7 +29,7 @@ window.__ModuleLoader__.load({
         body: JSON.stringify(Object.assign({ type: type }, fields || {})),
       }).then(function (reply) {
         return reply.json().then(function (data) {
-          if (!reply.ok) throw new Error(data.message || 'Rovewire request failed');
+          if (!reply.ok) throw Object.assign(new Error(data.message || 'Rovewire request failed'), { code: data.code });
           return data;
         });
       });
@@ -57,7 +57,7 @@ window.__ModuleLoader__.load({
       var state = {
         sessions: [], settings: null, device: null, presets: [], activeSessionId: undefined,
         view: undefined, permission: null, binding: null, panel: 'devices',
-        settingsOpen: false, loading: false, error: '', creating: false, saveState: '', notice: '',
+        settingsOpen: false, loading: false, error: '', creating: false, saveState: '', notice: '', dshSessions: false,
       };
       var listeners = new Set();
       var shadowDisposers = [];
@@ -97,26 +97,32 @@ window.__ModuleLoader__.load({
 
       function refresh() {
         update({ loading: true, error: '' });
-        return fetch(ROUTE + '/state').then(function (reply) {
-          if (!reply.ok) throw new Error('Rovewire state is unavailable');
-          return reply.json();
-        }).then(function (data) {
+        function fetchState() {
+          return fetch(ROUTE + '/state').then(function (reply) {
+            return reply.json().then(function (data) {
+              if (!reply.ok) throw Object.assign(new Error(data.message || 'Rovewire state is unavailable'), { code: data.code });
+              return data;
+            });
+          });
+        }
+        function accept(data) {
           device = data.device || null;
           update({ sessions: data.sessions || [], settings: data.settings || state.settings,
-            device: data.device || null, presets: (data.presets || []).map(clone), loading: false });
-        }).catch(function (error) {
+            device: data.device || null, presets: (data.presets || []).map(clone), dshSessions: data.dshSessions === true, loading: false, error: '' });
+        }
+        return fetchState().then(accept).catch(function (error) {
+          if (isAccessFailure(error)) { loseAccess(error); return; }
           // The first panel mount can race the host route registration; retry once.
           setTimeout(function () {
-            fetch(ROUTE + '/state').then(function (reply) {
-              if (!reply.ok) throw new Error('Rovewire state is unavailable');
-              return reply.json();
-            }).then(function (data) {
-              device = data.device || device;
-              update({ sessions: data.sessions || [], settings: data.settings || state.settings,
-                device: data.device || device, presets: (data.presets || []).map(clone), loading: false, error: '' });
-            }).catch(function (retry) { update({ loading: false, error: retry.message || error.message }); });
+            fetchState().then(accept).catch(function (retry) { loseAccess(retry); });
           }, 400);
         });
+      }
+
+      function loseAccess(error) {
+        if (activeBinding) localSessionSelected();
+        device = null;
+        update({ sessions: [], device: null, loading: false, error: error.message });
       }
 
       function clone(value) { return JSON.parse(JSON.stringify(value)); }
@@ -146,11 +152,12 @@ window.__ModuleLoader__.load({
         return action('open', { sessionId: sessionId }).then(function (result) {
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot open this session');
           releaseBinding();
-          activeBinding = createBinding(ctx, result.summary, result.view, result.permission);
+          activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess);
           update({ binding: activeBinding, sessions: mergeSummary(state.sessions, result.summary) });
           project(activeBinding, result, false);
           installShadows();
           ctx.layout.selectPanel(REMOTE_PANEL);
+          if (state.dshSessions) return result;
           return action('sync', { sessionId: sessionId }).then(function (synced) {
             if (synced.status === 'ok') project(activeBinding, synced, true);
             return synced;
@@ -164,7 +171,7 @@ window.__ModuleLoader__.load({
           if (result.status === 'confirmation_required') { update({ creating: false }); return result; }
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot create the remote session');
           releaseBinding();
-          activeBinding = createBinding(ctx, result.summary, result.view, result.permission);
+          activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess);
           update({ binding: activeBinding, activeSessionId: result.summary.sessionId,
             sessions: mergeSummary(state.sessions, result.summary), creating: false });
           project(activeBinding, result, false);
@@ -242,7 +249,9 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function createBinding(ctx, summary, view, permission) {
+    function isAccessFailure(error) { return error.code === 'authentication' || error.code === 'revoked'; }
+
+    function createBinding(ctx, summary, view, permission, loseAccess) {
       var serverId = summary.sessionId;
       var sessionId = 'rovewire-remote-' + serverId;
       var scoped = createScope(ctx, sessionId);
@@ -267,6 +276,8 @@ window.__ModuleLoader__.load({
       var confirmed = 0;
       var busy = false;
       var syncRequest;
+      var dshWatch;
+      var dshCursor = -1;
 
       function update(delta) { sessionState.set(Object.assign({}, sessionState.getSnapshot(), delta)); }
 
@@ -343,7 +354,29 @@ window.__ModuleLoader__.load({
         });
       }
 
-      function project(snapshot) { projectedEvents(snapshot); }
+      function project(snapshot) {
+        if (snapshot.kind !== 'dsh') { projectedEvents(snapshot); return; }
+        snapshot.events.forEach(function (event) {
+          if (event.seq > dshCursor) eventSource.append({ type: 'event', event: Object.assign({}, event, { surfaceOp: 'append' }) });
+        });
+        if (typeof snapshot.cursor === 'number') dshCursor = Math.max(dshCursor, snapshot.cursor);
+        update({ running: snapshot.running, lastAgentError: null });
+      }
+
+      function followDsh() {
+        if (disposed) return;
+        action('sync', { sessionId: serverId, after: dshCursor }).then(function (result) {
+          if (disposed) return;
+          if (result.status !== 'ok') throw Object.assign(new Error(result.message), { code: result.code });
+          project(result.view);
+          dshWatch = setTimeout(followDsh, result.view.more ? 0 : 150);
+        }).catch(function (error) {
+          if (disposed) return;
+          if (isAccessFailure(error)) { loseAccess(error); return; }
+          update({ lastAgentError: error.message });
+          dshWatch = setTimeout(followDsh, 1000);
+        });
+      }
 
       function expandTool(callId) {
         var reference = detailRefs.get(callId);
@@ -423,10 +456,12 @@ window.__ModuleLoader__.load({
       function release() {
         if (disposed) return;
         disposed = true;
+        clearTimeout(dshWatch);
         try { remove(); } catch (error) { console.error('[rovewire] binding release failed:', error); }
         detailRefs.clear();
         if (scoped.fiber) void scoped.fiber.dispose();
       }
+      if (view && view.kind === 'dsh') dshWatch = setTimeout(followDsh, 0);
       return {
         sessionId: sessionId, serverId: serverId, binding: binding, session: session,
         ready: Promise.resolve(binding), release: release, expandTool: expandTool, project: project,
@@ -506,9 +541,10 @@ window.__ModuleLoader__.load({
             cursor: 'pointer', fontWeight: 500 }),
         }, '设备'),
         h('button', {
-          type: 'button', disabled: true, title: '工作空间视图尚未实现', 'aria-disabled': 'true',
+          type: 'button', disabled: !snapshot.dshSessions, onClick: function () { store.setPanel('workspaces'); },
           style: tokenStyle({ padding: '4px 10px', border: 'none', borderRadius: 'var(--dsw-radius-md, 8px)',
-            background: 'transparent', color: 'var(--dsw-alias-label-dimmed, var(--dsw-alias-label-tertiary))', cursor: 'default' }),
+            background: snapshot.panel === 'workspaces' ? 'var(--dsw-alias-interactive-bg-active)' : 'transparent',
+            color: 'var(--dsw-alias-label-tertiary)', cursor: snapshot.dshSessions ? 'pointer' : 'default' }),
         }, '工作空间'),
       );
     }
@@ -609,7 +645,8 @@ window.__ModuleLoader__.load({
     function SessionRow(props) {
       var snapshot = useStoreValue();
       var active = snapshot.activeSessionId === props.session.sessionId;
-      return h('button', { type: 'button', onClick: function () { store.open(props.session.sessionId).catch(function () {}); },
+      return h('button', { type: 'button', title: props.session.sessionId, 'data-rovewire-session-id': props.session.sessionId,
+        onClick: function () { store.open(props.session.sessionId).catch(function () {}); },
         style: tokenStyle({
           display: 'flex', alignItems: 'center', gap: 8, width: '100%', padding: '5px 10px', border: 'none',
           borderRadius: 'var(--dsw-radius-md, 8px)', background: active ? 'var(--dsw-alias-interactive-bg-active)' : 'transparent',
@@ -623,7 +660,8 @@ window.__ModuleLoader__.load({
 
     function NewSessionForm(props) {
       var snapshot = useStoreValue();
-      var [workspace, setWorkspace] = useState(snapshot.device && snapshot.device.workspaces[0] ? snapshot.device.workspaces[0].id : '');
+      var workspaces = (snapshot.device ? snapshot.device.workspaces : []).filter(function (item) { return item.canCreate !== false; });
+      var [workspace, setWorkspace] = useState(workspaces[0] ? workspaces[0].id : '');
       var [preset, setPreset] = useState(snapshot.presets[0] ? snapshot.presets[0].id : '');
       var [confirm, setConfirm] = useState(false);
       var [ack, setAck] = useState(false);
@@ -639,15 +677,15 @@ window.__ModuleLoader__.load({
         h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, '工作区',
           h('select', { value: workspace, onChange: function (event) { setWorkspace(event.target.value); },
             style: tokenStyle({ display: 'block', width: '100%', marginTop: 2, padding: 4 }) },
-            (snapshot.device ? snapshot.device.workspaces : []).map(function (item) {
+            workspaces.map(function (item) {
               return h('option', { value: item.id, key: item.id }, item.label || item.id);
             }))),
-        h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, '权限预设',
+        snapshot.dshSessions ? null : h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, '权限预设',
           h('select', { value: preset, onChange: function (event) { setPreset(event.target.value); },
             style: tokenStyle({ display: 'block', width: '100%', marginTop: 2, padding: 4 }) },
             snapshot.presets.map(function (item) { return h('option', { value: item.id, key: item.id }, item.label || item.id); }))),
         h('div', { style: { display: 'flex', gap: 8, marginTop: 10 } },
-          h('button', { type: 'button', disabled: snapshot.creating, onClick: function () { create(false); },
+          h('button', { type: 'button', disabled: snapshot.creating || !workspace, onClick: function () { create(false); },
             style: tokenStyle({ padding: '5px 12px', border: 'none', borderRadius: 'var(--dsw-radius-md, 8px)',
               background: 'var(--dsw-alias-state-business-primary)', color: '#fff', cursor: 'pointer' }) }, snapshot.creating ? '创建中…' : '新建会话'),
           h('button', { type: 'button', onClick: props.onCancel,
@@ -663,6 +701,7 @@ window.__ModuleLoader__.load({
     function RemotePanel(props) {
       var snapshot = useStoreValue();
       var [creating, setCreating] = useState(false);
+      var [workspacePath, setWorkspacePath] = useState('');
       useEffect(function () { store.refresh(); }, []);
       var settings = snapshot.settings;
       var settingsOpen = snapshot.settingsOpen;
@@ -671,7 +710,7 @@ window.__ModuleLoader__.load({
           borderBottom: '0.5px solid var(--dsw-alias-border-l3)', flex: 'none' } },
           h(SectionTabs, { snapshot: snapshot }),
           h('div', { style: { flex: 1 } }),
-          h('button', { type: 'button', title: '设置', 'aria-label': '设置', onClick: function () { store.toggleSettings(); },
+          snapshot.dshSessions ? null : h('button', { type: 'button', title: '设置', 'aria-label': '设置', onClick: function () { store.toggleSettings(); },
             style: iconButtonStyle(false) }, '⚙')),
         settingsOpen ? h(SettingsCard, { snapshot: snapshot }) : null,
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, padding: '8px 12px', flex: 'none' } },
@@ -682,6 +721,9 @@ window.__ModuleLoader__.load({
           h('div', { style: { flex: 1 } }),
           snapshot.loading ? h('span', { style: tokenStyle({ fontSize: 12, color: 'var(--dsw-alias-label-caption)' }) }, '同步中…') : null),
         snapshot.error ? h('div', { role: 'alert', style: tokenStyle({ color: 'var(--dsw-alias-state-error-primary)', padding: '0 12px 8px' }) }, snapshot.error) : null,
+        snapshot.panel === 'workspaces' ? h('input', { type: 'search', value: workspacePath, placeholder: '按工作区路径查找',
+          'aria-label': '按工作区路径查找', onChange: function (event) { setWorkspacePath(event.target.value); },
+          style: tokenStyle({ margin: '0 12px 8px', padding: 5 }) }) : null,
         creating ? h(NewSessionForm, { onCancel: function () { setCreating(false); }, onDone: function () { setCreating(false); } }) : null,
         h('div', { style: { flex: 1, minHeight: 0, overflow: 'auto', padding: '4px 8px 12px' } },
           snapshot.device ? h('div', { style: { marginTop: 4 } },
@@ -689,7 +731,9 @@ window.__ModuleLoader__.load({
               color: 'var(--dsw-alias-label-secondary)', fontWeight: 600 }) },
               h('span', { style: { width: 6, height: 6, borderRadius: 3, background: 'var(--dsw-alias-state-business-primary)' } }),
               snapshot.device.label || snapshot.device.id),
-            (snapshot.device.workspaces || []).map(function (workspace) {
+            (snapshot.device.workspaces || []).filter(function (workspace) {
+              return snapshot.panel !== 'workspaces' || (workspace.label || workspace.id).toLowerCase().includes(workspacePath.trim().toLowerCase());
+            }).map(function (workspace) {
               var rows = snapshot.sessions.filter(function (session) { return session.workspaceId === workspace.id; });
               return h('div', { key: workspace.id, style: { marginTop: 4 } },
                 h('div', { style: tokenStyle({ padding: '4px 10px', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }) },
