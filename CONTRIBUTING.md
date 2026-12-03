@@ -10,12 +10,13 @@
 
 ## Local Verification
 
-Requirements: Node.js `>=22.14.0` and npm `>=11.5.1` (for OIDC release compatibility).
+Requirements: Node.js `>=22.14.0` and npm `>=11.15.0` for staged releases.
 
 ```bash
 npm ci
 npm run typecheck
 npm test
 npm run build
-npm pack --dry-run
 ```
+
+Package inspection also needs Linux or WSL and a built Android probe. Follow the preparation steps in [RELEASING.md](RELEASING.md#2-bootstrap-the-package-under-rovewire-labs) before running `npm pack --dry-run`.

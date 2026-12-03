@@ -2,9 +2,16 @@
 
 First-party DSH Mobile plugin (`@rovewire-labs/dsh-rovewire`) for [Rovewire](https://github.com/Rovewire/Rovewire).
 
-> Status: R0 connection layer. The layer is transport-agnostic; the shipped adapter drives the native `x86_64` probe over stdio. R1 replaces the adapter, not the callers.
+## Which path to use
 
-## What the package provides
+| Path | Setup and current coverage |
+| --- | --- |
+| R0 project tests | The default transport is `stdio`. The Android development path uses the native `x86_64` relay probe and `adb reverse`. See [the R0 probe guide](docs/r0-probe-bridge.md). |
+| R1-A remote New Session | Select `transport: gateway`. Owned mode needs a separately supplied Gateway bridge; attached mode needs an authenticated host attachment. [GatewayTransport](docs/r1-gateway-transport.md), the persistent Session Replica, and the three-column UI are on main. See [configuration](docs/r1-minimal-ui.md#configuration) and the [isolated DSH rc.3 Web lab](docs/r1-native-dsh-lab.md). |
+
+The Web lab uses a simulated Gateway. It does not qualify the real Electron Desktop application, the user's real `desktop` profile, or a real cross-device Gateway. See the [verification split](docs/r1-native-dsh-lab.md#verification-split). For actual npm availability, see the [release status](NPM_RELEASE_NOTES.md).
+
+## R0 connection and receipt APIs
 
 | Module | Responsibility |
 | --- | --- |
@@ -77,7 +84,7 @@ A `submit` persists the binding as `pending` before the peer is asked, so a host
 
 The Cordis KV adapter targets the real DSH Mobile host: `storage.backend.get('json')` throws `StorageError('backend-not-found')` for an unknown backend and `kv.open(descriptor)` allows exactly one live handle per unit name. Both conditions surface as `StorageError` codes (`store_unavailable`) rather than host errors, and disposing the plugin closes the handle so a reload can open it again.
 
-## Usage
+## R0 usage
 
 ```ts
 import { RovewirePlugin } from '@rovewire-labs/dsh-rovewire';
@@ -103,7 +110,7 @@ Configuration: `command` (defaults to the packaged Android x86_64 probe), `args`
 - `npm test` — Compile and execute tests with `node --test`
 - `npm run build` — Emit ES modules and declarations into `dist/`
 - `npm run clean` — Remove `dist/` and `.test-dist/`
-- `npm pack --dry-run` — Inspect files included in the published npm tarball
+- `npm pack --dry-run` — Inspect the candidate tarball from Linux or WSL after building the JavaScript and Android probe
 
 ## Related Repositories
 
@@ -112,7 +119,9 @@ Configuration: `command` (defaults to the packaged Android x86_64 probe), `args`
 
 ## Documentation
 
-- [docs/r0-probe-bridge.md](docs/r0-probe-bridge.md) — Native relay probe, packaging conventions, and the Android E2E harness
+- [R0 probe bridge](docs/r0-probe-bridge.md) — Native relay probe, packaging conventions, and the Android E2E harness
+- [R1 transport and Replica](docs/r1-gateway-transport.md) — Native API, persistent replay, and recovery
+- [R1 New Session configuration](docs/r1-minimal-ui.md) and [three-column Web lab](docs/r1-native-dsh-lab.md) — Host wiring and verification limits
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development workflow, branching, Conventional Commits, and DCO sign-off
 - [RELEASING.md](RELEASING.md) — npm Organization bootstrap, OIDC Trusted Publishing, and Staged Publishing + 2FA workflow
 - [NPM_RELEASE_NOTES.md](NPM_RELEASE_NOTES.md) — Current setup status, pending bootstrap steps, and release pitfalls checklist
