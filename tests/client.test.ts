@@ -383,6 +383,22 @@ test('a terminal cancel state settles the binding as cancelled', async () => {
   assert.equal(settled?.cancellation?.acknowledged, true);
 });
 
+test('recovery preserves a terminal acknowledgement across retries and a numeric lookup', async () => {
+  const store = new MemoryRequestStore();
+  await store.write(binding());
+  const transport = new ScriptedTransport();
+  transport.on('negotiate', () => negotiationAck());
+  transport.on('cancel', () => ({ requestId: REQUEST_ID, accepted: true, state: 'cancelled' }));
+  transport.on('lookup_receipt', () => ({
+    receipt: formatLookupOutput(REQUESTER, { state: 'exited', taskId: TASK_ID, exitCode: 125 }),
+  }));
+  const client = clientWith(transport, store);
+  await client.cancel(REQUEST_ID);
+  transport.on('cancel', () => ({ requestId: REQUEST_ID, accepted: false, state: 'rejected' }));
+  await client.cancel(REQUEST_ID);
+  assert.equal((await clientWith(transport, store).recover(REQUEST_ID))?.binding.state, 'cancelled');
+});
+
 test('a non-terminal cancel ack leaves the request running and a non-canonical state is rejected', async () => {
   const store = new MemoryRequestStore();
   await store.write(binding());
@@ -406,8 +422,8 @@ test('a non-terminal cancel ack leaves the request running and a non-canonical s
 
 test('recover persists the canonical state and never resubmits', async () => {
   for (const [receipt, expectedState] of [
-    [{ state: 'exited' as const, taskId: TASK_ID, exitCode: 125 }, 'cancelled'],
-    [{ state: 'exited' as const, taskId: TASK_ID, exitCode: -9 }, 'cancelled'],
+    [{ state: 'exited' as const, taskId: TASK_ID, exitCode: 125 }, 'exited'],
+    [{ state: 'exited' as const, taskId: TASK_ID, exitCode: -9 }, 'exited'],
     [{ state: 'exited' as const, taskId: TASK_ID, exitCode: 0 }, 'exited'],
     [{ state: 'not_found' as const }, 'unknown'],
     [{ state: 'outcome_unknown' as const, taskId: TASK_ID }, 'unknown'],

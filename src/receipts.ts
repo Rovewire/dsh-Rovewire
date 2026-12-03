@@ -21,10 +21,7 @@
  * <8-4-4-4-12 lowercase hex task id> running|outcome_unknown|dispatch_denied|<signed 32-bit integer>
  * ```
  *
- * The canonical vectors also fix how a cancellation looks: a stopped task
- * reports `125` (cooperative stop) or `-9` (SIGKILL), never the shell's
- * `130`. {@link cancelOutcomeForReceipt} is the only place that turns a
- * receipt into a cancel verdict.
+ * Numeric exit statuses do not identify the cause of termination.
  *
  * Deliberately rejected forms (all present in the vector file):
  * leading zeros, `-0`, explicit `+`, values outside the signed 32-bit range,
@@ -248,7 +245,7 @@ export function formatLookupOutput(requesterId: string, receipt: Receipt): strin
   return `id=${requesterId}\nreceipt=${formatReceiptValue(receipt)}\n`;
 }
 
-/** True when an exit status is the canonical fingerprint of a cancelled task. */
+/** True when an exit status is the consistent with a cancelled task. */
 export function isCancelledExitCode(exitCode: number): boolean {
   return CANCELLED_EXIT_CODES.includes(exitCode);
 }
@@ -256,17 +253,14 @@ export function isCancelledExitCode(exitCode: number): boolean {
 /**
  * Classify what a receipt says about a cancellation.
  *
- * A concrete `125` (cooperative stop) or `-9` (SIGKILL) proves the task was
- * stopped; any other exit status proves it ended on its own and therefore
- * cannot be the result of the cancel; `outcome_unknown` and `not_found`
- * stay unknown rather than being guessed into success.
+ * A stop-compatible status alone leaves the cause unknown.
  *
  * @param receipt — the decoded lookup receipt.
  */
 export function cancelOutcomeForReceipt(receipt: Receipt): CancelOutcome {
   switch (receipt.state) {
     case 'exited':
-      return isCancelledExitCode(receipt.exitCode) ? 'cancelled' : 'failed';
+      return isCancelledExitCode(receipt.exitCode) ? 'unknown' : 'failed';
     case 'dispatch_denied':
       return 'failed';
     case 'running':

@@ -89,6 +89,7 @@ export interface CancellationBinding {
   readonly requested: true;
   readonly requestedAt: number;
   readonly acknowledged: boolean;
+  readonly terminalConfirmed?: true;
 }
 
 /** Persisted resumable artifact checkpoint. */
@@ -189,6 +190,12 @@ function parseCancellation(raw: unknown): CancellationBinding {
   }
   if (typeof raw.acknowledged !== 'boolean') {
     throw new StorageError('binding_invalid', 'cancellation.acknowledged must be a boolean', 'cancellation.acknowledged');
+  }
+  if (raw.terminalConfirmed !== undefined) {
+    if (raw.terminalConfirmed !== true || !raw.acknowledged) {
+      throw new StorageError('binding_invalid', 'Terminal cancellation requires an acknowledged request', 'cancellation.terminalConfirmed');
+    }
+    return { requested: true, requestedAt, acknowledged: true, terminalConfirmed: true };
   }
   return { requested: true, requestedAt, acknowledged: raw.acknowledged };
 }
