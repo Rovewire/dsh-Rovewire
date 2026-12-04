@@ -36,6 +36,7 @@ export const Config = Schema.object({
   requestTimeoutMs: Schema.natural().min(1).max(600_000).default(15_000),
   capabilities: Schema.union([Schema.array(Schema.string())]),
   gatewayMode: Schema.union(['owned', 'attached']).default('owned'),
+  remoteDshSessions: Schema.boolean().default(false).description('Use the authenticated DSH session catalog and executor on the peer.'),
   gatewayCommand: text().description('Required in owned Gateway mode.'),
   gatewayArgs: Schema.array(Schema.string()),
   identity: Schema.string().pattern(/^[0-9a-f]{64}$/),

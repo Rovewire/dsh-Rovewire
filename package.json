@@ -29,6 +29,7 @@
       "default": "./dist/index.js"
     },
     "./client": "./client.js",
+    "./dsh-host": "./dist/dsh-host.js",
     "./package.json": "./package.json"
   },
   "dsh": {
