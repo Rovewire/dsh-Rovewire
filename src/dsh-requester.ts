@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { GatewayError } from './gateway-wire.js';
-import type { GatewayTransport } from './gateway-transport.js';
+import { dshSubmissionScope, type GatewayTransport } from './gateway-transport.js';
 import { isRecord, type JsonValue } from './json.js';
 import type { RemoteUiSettingsController } from './remote-ui.js';
 import type { RemoteDevice } from './workspace-policy.js';
@@ -51,12 +51,17 @@ export class DshRequesterUi {
       }
       case 'submit': {
         const sessionId = text(body.sessionId);
-        const result = record(await this.transport.dshSession({ op: 'submit', session_id: sessionId, request_id: mutationId(body.requestId), prompt: text(body.prompt) }));
-        // This is an authoritative denial, unlike a transport failure or
-        // a malformed admission acknowledgement.
-        if (result.accepted === false) throw new GatewayError('ingress_rejected', 'DSH did not accept the instruction');
+        const requestId = mutationId(body.requestId);
+        const result = record(await this.transport.dshSession(
+          { op: 'submit', session_id: sessionId, request_id: requestId, prompt: text(body.prompt) },
+          text(body.submissionScope),
+        ));
+        // Only a native admission verdict resolves a browser submission record.
+        if (result.accepted === false) {
+          return { status: 'error', admission: 'rejected', message: 'DSH did not accept the instruction' };
+        }
         if (result.accepted !== true) throw new GatewayError('execution_failed', 'DSH admission result is unavailable');
-        return { status: 'ok', view: { kind: 'dsh', events: [], running: true } };
+        return { status: 'ok', admission: 'accepted', view: { kind: 'dsh', events: [], running: true } };
       }
       default: throw invalid('Operation is unavailable for the remote DSH');
     }
@@ -70,16 +75,18 @@ export class DshRequesterUi {
   }
 
   private async open(sessionId: string, workspace?: string) {
+    const submissionScope = dshSubmissionScope(await this.transport.connect());
     const { sessions, device } = await this.state();
     const session = sessions.find((item) => item.sessionId === sessionId)
       ?? (workspace === undefined ? undefined : summary(sessionId, device.id, workspace, 'New remote session', false));
     if (!session) throw new GatewayError('not_found', 'Remote DSH session no longer exists');
-    const view = await this.view(sessionId, -1);
-    return { status: 'ok', summary: session, view, permission: null };
+    const view = await this.view(sessionId, -1, submissionScope);
+    return { status: 'ok', summary: session, view, permission: null,
+      ...(submissionScope === undefined ? {} : { submissionScope }) };
   }
 
-  private async view(sessionId: string, after: number) {
-    const value = record(await this.transport.dshSession({ op: 'read', session_id: sessionId, ...(after < 0 ? {} : { after }) }));
+  private async view(sessionId: string, after: number, submissionScope?: string) {
+    const value = record(await this.transport.dshSession({ op: 'read', session_id: sessionId, ...(after < 0 ? {} : { after }) }, submissionScope));
     const events = array(value.events);
     let expected = after;
     for (const event of events) {

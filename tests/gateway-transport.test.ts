@@ -17,6 +17,7 @@ import { GATEWAY_PROTOCOL, type SessionLogEntry } from '../src/gateway-wire.js';
 import {
   GatewayTransport,
   createGatewayTransport,
+  dshSubmissionScope,
   isGatewayError,
   receiptForLookup,
   type GatewayTransportOptions,
@@ -89,6 +90,20 @@ test('negotiates the Hello and reports the accepted capabilities', async () => {
     assert.equal(core.calls[0]?.method, 'hello');
     assert.equal(transport.running, true);
     assert.equal(transport.owned, false);
+  } finally {
+    await transport.close();
+  }
+});
+
+test('uses owned Gateway readiness identities to scope DSH submissions', async () => {
+  const peer = 'cd'.repeat(32);
+  const transport = createGatewayTransport({
+    gatewayCommand: process.execPath,
+    gatewayArgs: [FIXTURE],
+    env: { FAKE_GATEWAY_REQUESTER: FAKE_IDENTITY, FAKE_GATEWAY_ENDPOINT: peer },
+  });
+  try {
+    assert.equal(dshSubmissionScope(await transport.connect()), FAKE_IDENTITY + '/' + peer);
   } finally {
     await transport.close();
   }

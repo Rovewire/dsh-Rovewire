@@ -9,8 +9,18 @@ import type { GatewayTransport } from '../src/gateway-transport.js';
 import type { RemoteUiSettingsController } from '../src/remote-ui.js';
 import type { JsonValue } from '../src/json.js';
 
+const identity = 'a'.repeat(64);
+const address = 'b'.repeat(64);
+const scope = identity + '/' + address;
+
 function requester(call: (request: Record<string, JsonValue>) => Promise<JsonValue>) {
-  const transport = { dshSession: call } as GatewayTransport;
+  const transport = {
+    connect: async () => ({ identity, address }),
+    dshSession: async (request: Record<string, JsonValue>, expected?: string) => {
+      if (expected !== undefined) assert.equal(expected, scope);
+      return call(request);
+    },
+  } as GatewayTransport;
   const settings = { read: async () => ({}) } as RemoteUiSettingsController;
   return new DshRequesterUi(transport, undefined, settings);
 }
@@ -29,7 +39,7 @@ test('a disclosed DSH session is opened through the Gateway without a creation g
   assert.equal(state.device.workspaces[0]?.canCreate, false);
   assert.equal(state.sessions[0]?.title, 'PC history');
   assert.deepEqual(await ui.action({ type: 'open', sessionId: 'session-pc' }), {
-    status: 'ok', summary: state.sessions[0], permission: null,
+    status: 'ok', summary: state.sessions[0], permission: null, submissionScope: scope,
     view: { kind: 'dsh', events: [{ seq: 0, type: 'user/message', data: 'P2 retained history' }], cursor: 0, running: false, more: false },
   });
   assert.deepEqual(calls.at(-1), { op: 'read', session_id: 'session-pc' });
@@ -45,54 +55,77 @@ test('the requester rejects gaps and cannot recover a catalog from local records
 
 
 type BrowserAction = (type: string, fields: Record<string, unknown>) => Promise<object>;
-type BrowserMutation = (type: string, target: string[], fields: Record<string, unknown>, preferredId?: string) => Promise<object>;
+type Sender = {
+  pending(): { requestId: string; prompt: string }[];
+  submit(prompt: string): Promise<object>;
+  retry(id: string): Promise<object>;
+};
+type Bind = (scope: string | undefined, session: string) => Sender;
 
-async function browserMutation(path: string, send: BrowserAction): Promise<BrowserMutation> {
+function storage() {
+  const entries = new Map<string, string>();
+  return {
+    get length() { return entries.size; },
+    key: (i: number) => [...entries.keys()][i] ?? null,
+    getItem: (key: string) => entries.get(key) ?? null,
+    setItem: (key: string, value: string) => { entries.set(key, value); },
+    removeItem: (key: string) => { entries.delete(key); },
+  };
+}
+
+async function browserMutation(path: string, send: BrowserAction, saved: ReturnType<typeof storage>): Promise<Bind> {
   const source = await readFile(path, 'utf8');
-  // Expose the shipped bundle's closure for the test, without modifying it.
   const anchor = '    function createRemoteStore(ctx) {';
   assert.equal(source.split(anchor).length, 2);
-  let mutation: BrowserMutation | undefined;
+  let bind: Bind | undefined;
+  type Factory = (send: BrowserAction, getStorage: () => ReturnType<typeof storage>) => Bind;
   runInNewContext(source.replace(anchor, '    return createDshMutationSender;\n' + anchor), {
     crypto: { randomUUID },
-    window: { __ModuleLoader__: { load(module: { factory(require: () => object): (send: BrowserAction) => BrowserMutation }) {
-      mutation = module.factory(() => ({}))(send);
+    window: { __ModuleLoader__: { load(module: { factory(require: () => object): Factory }) {
+      bind = module.factory(() => ({}))(send, () => saved);
     } } },
   });
-  assert.ok(mutation);
-  return mutation;
+  assert.ok(bind);
+  return bind;
 }
 
 for (const path of ['client.js', 'scripts/local-lab/client.js']) {
-  test(`${path} reuses an unresolved submission ID but not a completed submission ID`, async () => {
+  test(`${path} restores an explicit submission across sender reconstruction`, async () => {
+    const saved = storage();
     const calls: Record<string, JsonValue>[] = [];
     const accepted = new Set<JsonValue | undefined>();
-    const ui = requester(async (request) => {
-      calls.push(request);
+    const ui = requester(async request => {
       assert.equal(request.op, 'submit');
-      // Stand-in for a peer with request-ID deduplication; simulate the HTTP
-      // reply disappearing after the request was accepted at the peer.
+      assert.equal(saved.length, 1, 'persist the intent before any wire request');
+      calls.push(request);
       accepted.add(request.request_id);
       return { accepted: true };
     });
     let drop = true;
-    const send = await browserMutation(path, async (type, fields) => {
+    const send: BrowserAction = async (type, fields) => {
       const reply = await ui.action({ type, ...fields });
       if (drop) { drop = false; throw new Error('reply lost'); }
       return reply;
-    });
-    const target = ['pc', 'session-pc'];
-    const original = { sessionId: 'session-pc', prompt: 'Send this again intentionally later' };
-    const initialId = '01234567-89ab-4cde-8fab-0123456789ab';
-    await assert.rejects(send('submit', target, original, initialId), /outcome is unknown/);
-    assert.equal(calls.length, 1, 'the client never sends a blind retry');
-    await assert.rejects(send('submit', target, { ...original, prompt: 'different' }, randomUUID()), /previous remote request/i);
-    await send('submit', target, original, randomUUID());
+    };
+    const original = (await browserMutation(path, send, saved))(scope, 'session-pc');
+    const prompt = 'Send this again intentionally later';
+    await assert.rejects(original.submit(prompt), /outcome is unknown/);
+    const rebuilt = await browserMutation(path, send, saved);
+    const session = rebuilt(scope, 'session-pc');
+    assert.equal(calls.length, 1, 'recovery never dispatches a request');
+    const recovered = session.pending()[0]!;
+    assert.equal(recovered.prompt, prompt);
+    assert.equal(rebuilt(scope, 'another-session').pending().length, 0);
+    assert.equal(rebuilt(identity + '/' + 'c'.repeat(64), 'session-pc').pending().length, 0);
+    assert.equal(rebuilt('c'.repeat(64) + '/' + address, 'session-pc').pending().length, 0);
+    await session.retry(recovered.requestId);
     assert.deepEqual(calls[0], calls[1]);
-    assert.equal(calls[0]?.request_id, '0123456789ab4cde8fab0123456789ab');
+    assert.equal(calls[0]?.request_id, recovered.requestId.replaceAll('-', ''));
     assert.equal(accepted.size, 1);
-    await send('submit', target, original, randomUUID());
-    assert.equal(accepted.size, 2, 'a distinct submission may intentionally have identical text');
+    assert.equal(session.pending().length, 0);
+    await session.submit(prompt);
+    await session.submit(prompt);
+    assert.equal(accepted.size, 3, 'two fresh sends get distinct IDs with identical text');
   });
 }
 
@@ -104,22 +137,37 @@ test('mutation IDs are rejected before contacting DSH when missing or malformed'
   assert.equal(dispatched, false);
 });
 
-test('a later access denial cannot clear an unresolved submission ID, but an admission denial can', async () => {
+test('only a native admission verdict resolves a saved submission', async () => {
   const ids: JsonValue[] = [];
-  const ui = requester(async (request) => {
+  const ui = requester(async request => {
     ids.push(request.request_id ?? null);
     if (ids.length === 1) throw new GatewayError('timeout', 'reply lost');
     if (ids.length === 2) throw new GatewayError('revoked', 'access denied');
-    if (ids.length === 3) return { accepted: false };
+    if (ids.length === 3) throw new GatewayError('ingress_rejected', 'link refused');
+    if (ids.length === 4) return { accepted: false };
     return { accepted: true };
   });
-  const send = await browserMutation('client.js', (type, fields) => ui.action({ type, ...fields }));
-  const target = ['pc', 'session-pc'];
-  const fields = { sessionId: 'session-pc', prompt: 'retry this' };
-  await assert.rejects(send('submit', target, fields, randomUUID()), /outcome is unknown.*reply lost/);
-  await assert.rejects(send('submit', target, fields, randomUUID()), /outcome is unknown.*access denied/);
-  await assert.rejects(send('submit', target, fields, randomUUID()), /DSH did not accept the instruction/);
+  const saved = storage();
+  const bind = await browserMutation('client.js', (type, fields) => ui.action({ type, ...fields }), saved);
+  const sender = bind(scope, 'session-pc');
+  await assert.rejects(sender.submit('retry this'), /outcome is unknown.*reply lost/);
+  const id = sender.pending()[0]!.requestId;
+  await assert.rejects(sender.retry(id), /outcome is unknown.*access denied/);
+  await assert.rejects(sender.retry(id), /outcome is unknown.*link refused/);
+  await assert.rejects(sender.retry(id), /DSH did not accept the instruction/);
+  assert.equal(sender.pending().length, 0);
   assert.equal(new Set(ids).size, 1);
-  await send('submit', target, fields, randomUUID());
+  await assert.rejects(sender.retry(id), /no longer pending/);
+  await sender.submit('retry this');
   assert.equal(new Set(ids).size, 2);
+});
+
+test('the requester refuses to send when the pending record cannot be persisted', async () => {
+  const saved = storage();
+  saved.setItem = () => { throw new Error('storage unavailable'); };
+  let dispatched = false;
+  const bind = await browserMutation('client.js', async () => { dispatched = true; return {}; }, saved);
+  await assert.rejects(bind(undefined, 'session-pc').submit('hello'), /identify both devices/);
+  await assert.rejects(bind(scope, 'session-pc').submit('hello'), /storage unavailable/);
+  assert.equal(dispatched, false);
 });

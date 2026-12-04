@@ -53,39 +53,61 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function createDshMutationSender(send) {
-      // An unanswered mutation may already have reached DSH. Retain the ID
-      // until an authoritative reply, even when the user reopens the Session.
-      var unresolved = new Map();
-      return function (type, target, fields, preferredId) {
-        var key = JSON.stringify([type, target]);
-        var payload = JSON.stringify(fields);
-        var pending = unresolved.get(key);
-        if (pending && pending.payload !== payload) {
-          return Promise.reject(new Error('Previous remote request is unresolved; retry it with the original input first.'));
+    function createDshMutationSender(send, getStorage) {
+      return function (scope, sessionId) {
+        var prefix = 'rovewire.dsh.pending.v1/' + JSON.stringify([scope, sessionId]) + '/';
+
+        function storage() {
+          if (!scope) throw new Error('The Gateway must identify both devices before sending a DSH instruction.');
+          return getStorage();
         }
-        if (pending && pending.inFlight) return pending.inFlight;
-        if (!pending) {
-          pending = { payload: payload, requestId: preferredId || crypto.randomUUID() };
-          unresolved.set(key, pending);
-        }
-        pending.inFlight = send(type, Object.assign({}, fields, { requestId: pending.requestId })).then(function (result) {
-          if (result.status !== 'ok') throw Object.assign(new Error(result.message || 'Remote request failed'), { code: result.code });
-          unresolved.delete(key);
-          return result;
-        }).catch(function (error) {
-          pending.inFlight = undefined;
-          if (error.code === 'ingress_rejected' || (!pending.uncertain
-            && ['authentication', 'revoked', 'grant_denied', 'invalid_request', 'unsupported_capability', 'not_found'].includes(error.code))) {
-            unresolved.delete(key);
-            throw error;
+
+        async function dispatch(saved, key, requestId, prompt) {
+          var result;
+          try {
+            result = await send('submit', { sessionId: sessionId, submissionScope: scope, requestId: requestId, prompt: prompt });
+          } catch (error) {
+            throw new Error('Remote outcome is unknown. Retry the saved submission. ' + error.message);
           }
-          // A later access or validation error does not resolve an earlier
-          // lost reply. Only an authoritative admission verdict can do that.
-          pending.uncertain = true;
-          throw new Error('Remote outcome is unknown; retry with the original input to reuse the request ID. ' + error.message);
-        });
-        return pending.inFlight;
+          if (result.status === 'error' && result.admission === 'rejected') {
+            saved.removeItem(key);
+            throw new Error(result.message || 'DSH rejected the instruction');
+          }
+          if (result.status !== 'ok' || result.admission !== 'accepted') {
+            throw new Error('Remote outcome is unknown. Retry the saved submission.');
+          }
+          saved.removeItem(key);
+          return result;
+        }
+
+        return {
+          pending: function () {
+            var saved = storage();
+            var records = [];
+            for (var i = 0; i < saved.length; i++) {
+              var key = saved.key(i);
+              if (!key || !key.startsWith(prefix)) continue;
+              var prompt = saved.getItem(key);
+              if (prompt !== null) records.push({ requestId: key.slice(prefix.length), prompt: prompt });
+            }
+            return records;
+          },
+          submit: async function (prompt) {
+            var saved = storage();
+            var id = crypto.randomUUID();
+            var key = prefix + id;
+            // Store each intent under its own ID before issuing any request.
+            saved.setItem(key, prompt);
+            return dispatch(saved, key, id, prompt);
+          },
+          retry: async function (id) {
+            var saved = storage();
+            var key = prefix + id;
+            var prompt = saved.getItem(key);
+            if (prompt === null) throw new Error('This submission is no longer pending.');
+            return dispatch(saved, key, id, prompt);
+          },
+        };
       };
     }
 
@@ -98,7 +120,7 @@ window.__ModuleLoader__.load({
       var listeners = new Set();
       var shadowDisposers = [];
       var activeBinding = null;
-      var dshMutation = createDshMutationSender(action);
+      var dshMutation = createDshMutationSender(action, function () { return window.localStorage; });
       function emit() { listeners.forEach(function (listener) { listener(); }); }
       function update(patch) { state = Object.assign({}, state, patch); emit(); }
       function subscribe(listener) { listeners.add(listener); return function () { listeners.delete(listener); }; }
@@ -189,7 +211,8 @@ window.__ModuleLoader__.load({
         return action('open', { sessionId: sessionId }).then(function (result) {
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot open this session');
           releaseBinding();
-          activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess, dshMutation);
+          activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess,
+            result.view && result.view.kind === 'dsh' ? dshMutation(result.submissionScope, result.summary.sessionId) : null);
           update({ binding: activeBinding, sessions: mergeSummary(state.sessions, result.summary) });
           project(activeBinding, result, false);
           installShadows();
@@ -208,7 +231,8 @@ window.__ModuleLoader__.load({
           if (result.status === 'confirmation_required') { update({ creating: false }); return result; }
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot create the remote session');
           releaseBinding();
-          activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess, dshMutation);
+          activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess,
+            result.view && result.view.kind === 'dsh' ? dshMutation(result.submissionScope, result.summary.sessionId) : null);
           update({ binding: activeBinding, activeSessionId: result.summary.sessionId,
             sessions: mergeSummary(state.sessions, result.summary), creating: false });
           project(activeBinding, result, false);
@@ -288,7 +312,7 @@ window.__ModuleLoader__.load({
 
     function isAccessFailure(error) { return error.code === 'authentication' || error.code === 'revoked'; }
 
-    function createBinding(ctx, summary, view, permission, loseAccess, dshMutation) {
+    function createBinding(ctx, summary, view, permission, loseAccess, sender) {
       var serverId = summary.sessionId;
       var sessionId = 'rovewire-remote-' + serverId;
       var scoped = createScope(ctx, sessionId);
@@ -316,14 +340,35 @@ window.__ModuleLoader__.load({
       var dshWatch;
       var dshCursor = -1;
 
-      function sendPrompt(prompt, requestId) {
-        var fields = { sessionId: serverId, prompt: prompt };
-        return view && view.kind === 'dsh'
-          ? dshMutation('submit', [summary.deviceId, serverId], fields, requestId)
-          : action('submit', fields);
+      function sendPrompt(prompt) {
+        return sender ? sender.submit(prompt) : action('submit', { sessionId: serverId, prompt: prompt });
       }
 
       function update(delta) { sessionState.set(Object.assign({}, sessionState.getSnapshot(), delta)); }
+
+      function refreshSubmissions() {
+        if (!sender) return;
+        try {
+          update({ savedDshSubmissions: sender.pending(), dshSubmissionError: null });
+        } catch (error) {
+          update({ dshSubmissionError: error.message });
+        }
+      }
+
+      async function retrySubmission(id) {
+        if (busy) return;
+        busy = true;
+        update({ retryingDshSubmission: true, dshRetryError: null });
+        try {
+          project((await sender.retry(id)).view);
+        } catch (error) {
+          update({ dshRetryError: error.message });
+        } finally {
+          busy = false;
+          update({ retryingDshSubmission: false });
+          refreshSubmissions();
+        }
+      }
 
       function projectedEvents(snapshot) {
         var entries = [];
@@ -465,7 +510,7 @@ window.__ModuleLoader__.load({
           submission = undefined;
           busy = true;
           update({ running: true, promptAttempted: true, lastAgentError: null });
-          return sendPrompt(content.map(function (part) { return part.text; }).join('\n'), requestId)
+          return sendPrompt(content.map(function (part) { return part.text; }).join('\n'))
             .then(function (result) {
               if (result.status !== 'ok') throw new Error(result.message || 'Remote submission failed');
               project(result.view);
@@ -477,7 +522,7 @@ window.__ModuleLoader__.load({
               if (pending && pending.input.onRetire) pending.input.onRetire({ reason: 'failed' });
               busy = false;
               return { ok: false, error: { code: 'rovewire/failed', message: error.message, details: {} } };
-            });
+            }).finally(refreshSubmissions);
         },
         cancel: unsupported, updateQueue: unsupported, rename: unsupported, command: unsupported,
         readAttachment: unsupported, loadOlder: function () { return Promise.resolve(); },
@@ -492,9 +537,10 @@ window.__ModuleLoader__.load({
             project(result.view);
             busy = false;
             return result;
-          }).catch(function (error) { busy = false; update({ running: false }); throw error; });
+          }).catch(function (error) { busy = false; update({ running: false }); throw error; }).finally(refreshSubmissions);
         },
       };
+      refreshSubmissions();
       var binding = { sessionId: sessionId, session: session, eventSource: eventSource, ctx: scoped.ctx };
       var remove = ctx.sessions.registerRovewireLabBinding(binding);
       function release() {
@@ -509,7 +555,8 @@ window.__ModuleLoader__.load({
       return {
         sessionId: sessionId, serverId: serverId, binding: binding, session: session,
         ready: Promise.resolve(binding), release: release, expandTool: expandTool, project: project,
-        submit: session.submit, get canSubmit() { return !sessionState.getSnapshot().running; },
+        submit: session.submit, retrySubmission: sender ? retrySubmission : undefined,
+        get canSubmit() { return !sessionState.getSnapshot().running; },
       };
     }
 
@@ -875,11 +922,29 @@ window.__ModuleLoader__.load({
                 letterSpacing: 0.2, borderRadius: 9, border: '0.5px solid var(--dsw-alias-border-l3)',
                 color: 'var(--dsw-alias-label-secondary)', background: 'var(--dsw-alias-bg-layer-1)' }) }, 'Remote')),
           ),
+          binding.retrySubmission ? h(DshPendingSubmissions, { binding: binding }) : null,
           h('div', { ref: frameRef, style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' } },
             h(props.SessionProvider, { session: binding }, props.renderSlot(REMOTE_SLOT, {}))),
         ),
         management,
       );
+    }
+
+    function DshPendingSubmissions(props) {
+      var binding = props.binding;
+      var state = useSyncExternalStore(binding.session.subscribe, binding.session.getSnapshot, binding.session.getSnapshot);
+      var error = state.dshSubmissionError || state.dshRetryError;
+      var pending = state.savedDshSubmissions || [];
+      if (!error && pending.length === 0) return null;
+      return h('div', { 'data-rovewire-pending-submissions': '', style: tokenStyle({
+        padding: '8px 20px', maxHeight: 160, overflowY: 'auto',
+      }) }, error ? h('div', { role: 'status' }, error) : null,
+      pending.map(function (entry) {
+        return h('div', { key: entry.requestId, style: { display: 'flex', alignItems: 'center', gap: 8 } },
+          h('span', { title: entry.prompt, style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, entry.prompt),
+          h('button', { type: 'button', disabled: state.retryingDshSubmission === true,
+            onClick: function () { void binding.retrySubmission(entry.requestId); } }, '重试待确认提交'));
+      }));
     }
 
     function RemoteConversation(props) {

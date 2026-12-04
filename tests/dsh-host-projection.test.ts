@@ -36,6 +36,13 @@ function hidden(seq: number, type = 'context.injected'): FixtureEvent {
   return { seq, type, data: { context: 'private-context' } };
 }
 
+function internalUser(seq: number, kind: string): FixtureEvent {
+  return { seq, type: 'user/message', data: {
+    id: 'internal-' + seq, role: 'user', source: { kind },
+    content: [{ type: 'text', text: 'private-' + kind }],
+  } };
+}
+
 async function startHost(events: FixtureEvent[]) {
   const dir = await mkdtemp(join(tmpdir(), 'rovewire-host-test-'));
   const tokenFile = join(dir, 'token');
@@ -84,7 +91,9 @@ test('the authenticated DSH host sends only explicitly projected presentation fi
     seq: 5, type: 'tool/result', data: { turn: 1, step: 1, message: {
       id: 'result-1', toolCallId: 'call-1', isError: false, content: [{ type: 'text', text: 'private-tool-output' }],
     } },
-  }, hidden(6)];
+  }, hidden(6, 'approval/request'), internalUser(7, 'runtime-context'),
+  internalUser(8, 'skill-catalog'), internalUser(9, 'time-context'), internalUser(10, 'future-source'),
+  { seq: 11, type: 'user/message', data: { ...user(11).data as object, source: undefined } }];
   const original = structuredClone(events);
   const host = await startHost(events);
   t.after(host.close);
@@ -120,4 +129,11 @@ test('the projected DSH cursor stays contiguous across multiple pages and an all
   equal(two.body.cursor, 128);
   equal(two.body.more, false);
   deepStrictEqual(await host.read(128), { status: 'ok', body: { events: [], cursor: 128, more: false, running: false } });
+  events.push(internalUser(260, 'time-context'), hidden(261, 'approval/request'), user(262), assistant(263));
+  const live = await host.read(128);
+  if (live.status !== 'ok') throw new Error(live.body.code);
+  deepStrictEqual(live.body.events.map(x => [x.seq, x.type]), [[129, 'user/message'], [130, 'assistant/message']]);
+  equal(live.body.cursor, 130);
+  equal(live.body.more, false);
+  doesNotMatch(JSON.stringify(live), /private-time-context|approval\/request/);
 });

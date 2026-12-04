@@ -489,7 +489,10 @@ function runBridge(): void {
   const lookupDelay = Number(process.env.FAKE_GATEWAY_LOOKUP_DELAY_MS ?? '0');
   const core = new FakeCore(lookupDelay > 0 ? { delayMs: { lookup: lookupDelay } } : {});
   const decoder = new FrameDecoder(REQUEST_FRAME_LIMIT);
-  const readiness = JSON.stringify({ address: 'fake://gateway/' + String(process.pid) });
+  const readiness = JSON.stringify({
+    address: process.env.FAKE_GATEWAY_ENDPOINT ?? 'fake://gateway/' + String(process.pid),
+    identity: process.env.FAKE_GATEWAY_REQUESTER,
+  });
   process.stdout.write(Buffer.from(encodeGatewayFrame(readiness, REPLY_FRAME_LIMIT)));
   process.stdin.on('data', (chunk: Buffer) => {
     for (const text of decoder.push(chunk)) {

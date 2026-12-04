@@ -204,7 +204,7 @@ async function read(host: Host, sessionId: string, after: number, signal: AbortS
  * Only these presentation events are safe to send to a paired node. Retain
  * their native display shapes, but assign a separate contiguous wire sequence.
  */
-function projectEvent(event: Event, seq: number): Event | undefined {
+function projectEvent(event: Event): Omit<Event, 'seq'> | undefined {
   if (!isRecord(event.data)) return undefined;
   const data = event.data;
   const turn = displayIndex(data.turn);
@@ -213,12 +213,15 @@ function projectEvent(event: Event, seq: number): Event | undefined {
   let projected: unknown;
   switch (event.type) {
     case 'user/message': {
+      // DSH also persists context injections as user/message with role=user.
+      if (!hasSource(data, 'user')) return undefined;
       const message = displayMessage(data, 'user');
       if (!message) return undefined;
       projected = message;
       break;
     }
     case 'assistant/message': {
+      if (!hasSource(data.message, 'model')) return undefined;
       const message = displayMessage(data.message, 'assistant');
       if (!message) return undefined;
       projected = { ...boundary, message, stream: [] };
@@ -260,9 +263,13 @@ function projectEvent(event: Event, seq: number): Event | undefined {
       return undefined;
   }
   return {
-    seq, type: event.type, data: projected,
+    type: event.type, data: projected,
     ...(typeof event.time === 'number' && Number.isFinite(event.time) ? { time: event.time } : {}),
   };
+}
+
+function hasSource(value: unknown, kind: 'user' | 'model'): boolean {
+  return isRecord(value) && isRecord(value.source) && value.source.kind === kind;
 }
 
 function displayIndex(value: unknown): number | undefined {
@@ -303,18 +310,19 @@ function pagePresentation(events: Event[], after: number): { events: Event[]; cu
   let bytes = 0;
   let more = false;
   for (const event of events) {
-    const projected = projectEvent(event, sequence + 1);
+    const projected = projectEvent(event);
     if (!projected) continue;
     sequence++;
     if (sequence <= after) continue;
-    const size = Buffer.byteLength(JSON.stringify(projected));
+    const presentation = { seq: sequence, ...projected };
+    const size = Buffer.byteLength(JSON.stringify(presentation));
     if (page.length >= PAGE_EVENTS || bytes + size > PAGE_BYTES) {
       if (page.length === 0) throw new RequestError('payload_too_large', 'DSH session event exceeds the page limit');
       more = true;
       break;
     }
     bytes += size;
-    page.push(projected);
+    page.push(presentation);
   }
   if (after > sequence) throw new RequestError('stale_cursor', 'DSH session event cursor is stale');
   return { events: page, cursor: page.at(-1)?.seq ?? after, more };
