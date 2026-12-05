@@ -26,14 +26,37 @@ Ensure 2FA (`auth-and-writes`) is enabled on your npm account and that maintaine
 
 ### 2. Bootstrap the package under `rovewire-labs`
 
-Because npm Trusted Publisher and Staged Publishing settings live on an existing package's settings page, publish an initial version once using interactive maintainer authentication (2FA):
+From a clean checkout of the reviewed release commit on Linux or WSL, prepare
+and inspect the candidate before touching the registry. The chosen version
+must already be in `package.json` and the lockfile; do not re-run `npm version`
+with that same version. The native build requires the Android NDK and the Rust
+target documented in the [probe build guide](docs/r0-probe-bridge.md#build).
 
 ```bash
+set -e
+npm ci
+npm run prepublishOnly
+rustup target add x86_64-linux-android
 mkdir -p bin
 sh native/relay-probe/build.sh bin/relay-probe
-npm version 0.0.1 --no-git-tag-version
-npm publish --access public
+archive=$(npm pack --silent)
+tar -tvf "$archive" package/bin/relay-probe
+tar -tf "$archive" package/dist/index.js package/cordis.patch.yml
 ```
+
+Check that the probe has mode `0755` in the archive. A maintainer with
+organization publishing access can then stage the first candidate for review:
+
+```bash
+npm stage publish --access public --tag next
+```
+
+Per [npm's staged publishing guide](https://docs.npmjs.com/staged-publishing/),
+staging a new package can create a public `0.0.0-stage` placeholder. The staged
+candidate is not live until a maintainer reviews it and approves with 2FA.
+Verify the package's ownership and latest public versions before moving on.
+If the package already exists, skip first-package bootstrap and review the
+existing publisher binding rather than creating a placeholder again.
 
 ### 3. Configure Trusted Publisher and Staged Publishing on npmjs.com
 
