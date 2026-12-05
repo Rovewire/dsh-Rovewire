@@ -7,6 +7,7 @@
  * down without leaving anything running.
  */
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { Context } from '@deepseek-ai/cordis';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -286,6 +287,36 @@ test('the Cordis plugin registers ctx.rovewire and releases everything on dispos
       service.client.store.read('f'.repeat(32)),
       (error: unknown) => error instanceof StorageError && error.code === 'store_closed',
     );
+  });
+});
+
+test('disposing the plugin rejects an in-flight negotiation and reaps a stubborn peer', {
+  timeout: 10_000,
+  skip: process.platform === 'win32' && 'requires POSIX signal handling',
+}, async () => {
+  await withTempDir(async dir => {
+    const ready = join(dir, 'request-received');
+    const ctx = new Context();
+    const fiber = ctx.plugin(RovewirePlugin, {
+      command: 'sh',
+      args: ['-c', 'trap "" TERM; IFS= read -r request || exit 2; touch "$1" || exit 3; exec sleep 15', 'peer', ready],
+      storage: 'memory',
+    });
+    try {
+      await fiber;
+      const service = ctx.get('rovewire') as RovewireConnectionService;
+      const pending = assert.rejects(service.client.negotiate(), (error: unknown) =>
+        error instanceof TransportError && error.code === 'transport_closed');
+      await until(() => existsSync(ready));
+      const pid = service.pid;
+      assert.ok(pid !== undefined);
+      await fiber.dispose();
+      await pending;
+      assert.equal(service.connected, false);
+      assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    } finally {
+      await fiber.dispose();
+    }
   });
 });
 
