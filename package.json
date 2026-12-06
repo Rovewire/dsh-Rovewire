@@ -64,10 +64,11 @@
   "scripts": {
     "clean": "node -e \"import('node:fs').then(fs => { for (const dir of ['dist', '.test-dist']) fs.rmSync(dir, { recursive: true, force: true }); })\"",
     "typecheck": "tsc --noEmit",
+    "license:check": "node scripts/check-licenses.mjs",
     "build": "tsc -p tsconfig.build.json",
     "test": "tsc -p tsconfig.test.json && node --test .test-dist/tests/**/*.test.js",
     "prepack": "node scripts/verify-package-inputs.mjs",
-    "prepublishOnly": "npm run clean && npm run typecheck && npm test && npm run build"
+    "prepublishOnly": "npm run clean && npm run typecheck && npm run license:check && npm test && npm run build"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.1.0"
