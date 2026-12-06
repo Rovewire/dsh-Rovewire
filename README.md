@@ -107,6 +107,7 @@ Configuration: `command` (defaults to the packaged Android x86_64 probe), `args`
 ## Scripts
 
 - `npm run typecheck` — Run TypeScript type checking across `src/` and `tests/`
+- `npm run license:check` — Check `package-lock.json` licenses against the repository allowlist
 - `npm test` — Compile and execute tests with `node --test`
 - `npm run build` — Emit ES modules and declarations into `dist/`
 - `npm run clean` — Remove `dist/` and `.test-dist/`
