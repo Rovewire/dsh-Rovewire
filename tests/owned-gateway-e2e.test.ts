@@ -200,6 +200,7 @@ test('disconnect drops the reply while admitted Core work drains and is recovera
   assert.equal(recovered.record?.state, 'completed');
   const snapshot = await transport.getSessionSnapshot({ sessionId });
   assert.equal(snapshot.tasks.length, 1);
+  assert.equal(snapshot.tasks[0]?.attempts.length, 1);
   assert.equal(snapshot.tasks[0]?.attempts[0]?.attempt_id, attemptId);
   assert.equal(snapshot.tasks[0]?.attempts[0]?.outcome, 'completed');
   await transport.close();
