@@ -181,7 +181,79 @@ before any production code is added. The local fixture is intentionally
 test-only and uses local operation names; it is not a conformance suite for the
 proposed wire.
 
-## 5. Evidence and sanitization
+## 5. Composer seat pinned to the bottom of the remote pane
+
+### Symptom
+
+After expanding a tool card (`workspace_inventory · inspect`), the composer/input
+box jumps up into the middle of the transcript — later turns render below it —
+instead of staying at the bottom of the conversation pane. Reproduced in the
+isolated `0.2.2-rc.3` Web UI at `http://127.0.0.1:18472/`.
+
+### Root cause
+
+The native Conversation only applies its active-phase layout under a
+`.root[data-phase='active']` (or an embedded body). The two rules that grow the
+transcript View Area (`flex: 1 0 auto; min-height: auto`) and pin the composer
+(`.composerSeat { position: sticky; bottom: 0; margin-top: auto; z-index: 9 }`)
+are descendant selectors of that root. The Rovewire remote pane renders the
+`conversation.content` factory directly inside `RemoteConversation`
+(`[data-rovewire-native-chat]`) with `variant: 'main'`, so no
+`.root`/`.embeddedBody` ancestor exists and **neither rule matches**. The View
+Area stays `flex: 1 1 0%; min-height: 0`, its transcript overflows visually past
+that box, and the static composer seat is laid out after the constrained View
+Area box — mid-pane — while the overflowing transcript continues below it. This
+is a real DSH composition bug, not lab-only: `RemoteConversation` bypasses
+`ConversationRoot` in both embeddings.
+
+### Fix (lab overlay, version-pinned, scoped)
+
+`scripts/local-lab/client.js` `RemoteConversation` injects a scoped `<style>`
+that re-applies exactly those two active-phase rules, keyed to the remote pane,
+so the pinned upstream package is untouched:
+
+```css
+[data-rovewire-native-chat] [data-conversation-content][data-content-phase="active"] [class*="_viewArea"]{flex:1 0 auto;min-height:auto;}
+[data-rovewire-native-chat] [data-conversation-content][data-content-phase="active"] [data-composer-seat]{position:sticky;bottom:0;margin-top:auto;z-index:9;overflow-anchor:none;background:linear-gradient(180deg,color-mix(in srgb,var(--dsw-alias-bg-base) 0%,transparent) 0px,var(--dsw-alias-bg-base) 36px);}
+```
+
+The same change is mirrored in the packaged bundle `client.js` (the lab copy must
+differ from it only on the module-id line). A `useEffect` guard logs loudly to the
+console if the composer seat ever computes to a non-`sticky` position, so a future
+pinned build that renames the hashed `_viewArea` class fails visibly instead of
+silently regressing.
+
+### Reproduce and verify
+
+Automated headless run against the live lab (no login, disposable profile):
+
+```powershell
+PLAYWRIGHT_MODULE="<...>/@playwright/mcp/node_modules/playwright" `
+  node scripts/windows-acceptance/composer-seat.test.mjs
+# SIMULATE_OLD=1 strips the scoped fix first and asserts the old layout fails.
+```
+
+The test opens the `first Windows acceptance prompt` session, expands every
+disclosure, rests the transcript at the floor, and asserts the composer bottom
+tracks the pane bottom within 2px, stays visible, and does not overlap the last
+message. Bounding boxes at 1440×540:
+
+| State | composer top/bottom | pane bottom | Δ (bottom−pane) | scrollHeight/clientHeight |
+| --- | --- | --- | --- | --- |
+| Old (bug, expanded) | 230 / 358 | 540 | **182** | 646 / 464 |
+| Fixed (expanded) | 412 / 540 | 540 | **0** | 774 / 464 |
+
+Evidence (ignored `.test-dist`): `composer-seat-fixed-*.png` / `.json` and
+`composer-seat-old-*.png` / `.json` under
+`.test-dist/rovewire-lab/windows/evidence/`.
+
+Manual steps: open `http://127.0.0.1:18472/?token=…`, dismiss the **预览版**
+preview notice (继续) and the **开始使用** dialog (关闭) — do not log in — click
+the `first Windows acceptance prompt` row, then expand `已完成` → `已调用工具` →
+`工具调用 · workspace_inventory · inspect`. The composer must stay at the pane
+bottom through expansion and after a reload.
+
+## 6. Evidence and sanitization
 
 Store evidence under the ignored state root, never in Git:
 
@@ -212,7 +284,7 @@ Record and redact before sharing:
 Do not copy `%USERPROFILE%\.dsh`, Pi agent/session directories, tokens, or any
 real conversation text into the evidence.
 
-## 6. Coordinator decision requested
+## 7. Coordinator decision requested
 
 1. Approve or reject the optional host-session capability name, operations, and
    capability metadata (`docs/design/dsh2pi-wire-change-request.md` in the
