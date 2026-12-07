@@ -1,0 +1,227 @@
+# dsh2pi Windows acceptance checklist
+
+Status: **requester-side regression and local test fixture complete; the isolated
+Windows DSH Web UI run passes for the existing local-only path (see below);
+every host-session step remains wire-gated pending coordinator approval.**
+
+This checklist covers the DSH side of `dsh2pi`. It does **not** implement, imply,
+or claim the proposed host-session wire/Core capability. The only approved work
+here is requester-side regression, an isolated Windows launcher, and a
+test-only fixture under `tests/support/`. The fixture is not exported by
+`src/index.ts` and is not part of the built plugin.
+
+## 1. Fixed inputs and isolation boundary
+
+| Item | Value |
+| --- | --- |
+| Requester repository | `dsh-Rovewire` |
+| Worktree | `.worktrees/dsh2pi-dsh-requester` |
+| Branch | `feat/dsh2pi-pi-host-requester` |
+| Base | `origin/main@08a6037` |
+| DSH target | `@deepseek-ai/dsh@0.2.2-rc.3` |
+| DSH surface | isolated Web composition (`rovewire-lab` profile) |
+| Gateway | scripted in-process `LabGateway` over the frozen Native API |
+| State root | `<worktree>/.test-dist/rovewire-lab/windows` |
+| Web port | `127.0.0.1:18472` (the WSL lab uses 18471) |
+
+The launcher refuses a state directory outside `.test-dist`, refuses the user
+DSH home (`%USERPROFILE%\.dsh`), and sets `DSH_HOME` only for the child process.
+It never launches the Electron `desktop` profile and never reads the user's DSH
+sessions, settings, extensions, or credentials. The fixture uses only synthetic
+data and never reads a real Pi agent/session directory.
+
+## 2. Build and baseline regression
+
+Run from the worktree root:
+
+```powershell
+npm ci
+npm test
+```
+
+Baseline on this branch before the requester changes:
+
+- `tests 184`, `pass 179`, `fail 0`, `skipped 5`.
+- The five skips are the POSIX-signal test and the four Rust-owned Gateway
+  process tests, which require Linux/WSL and `ROVEWIRE_RUN_OWNED_E2E=1`.
+- No dsh2dsh regression failed.
+
+After adding the test-only fixture, a full `npm test` reports `tests 196`
+(184 baseline + 12 fixture), `fail 0`.
+
+Run the existing dsh2dsh UI/requester suites and the new test-only fixture
+explicitly after `npm test`:
+
+```powershell
+node --test .test-dist/tests/minimal-ui.test.js .test-dist/tests/dsh-requester.test.js
+node --test .test-dist/tests/host-session-fixture.test.js
+```
+
+Expected local results:
+
+- `minimal-ui` + `dsh-requester`: pass, including the native Conversation
+  three-column path, lost-reply recovery, same-text independent submissions,
+  and the lifecycle gate.
+- `host-session-fixture`: 12 pass. The fixture proves workspace grouping, a
+  unique history marker, two messages in one session, authorized vs denied
+  create, slow text/tool visible before settle, reconnect with one final text
+  and one tool result, detail authorization, lost receipt by same ID without
+  re-execution, same text twice as two submissions, busy no double-write,
+  explicit unsupported cancel, unpaired/revoked/disabled zero execution, and
+  unavailable/unsupported host failing closed instead of returning an empty
+  catalog.
+
+## 3. Isolated Windows launcher
+
+The launcher is `scripts/windows-acceptance/run.ps1`. It prepares the runtime
+only inside the ignored `.test-dist` tree.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-acceptance\run.ps1 -Action Prepare
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-acceptance\run.ps1 -Action Start
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-acceptance\run.ps1 -Action Status
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-acceptance\run.ps1 -Action Stop
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-acceptance\run.ps1 -Action Regression
+```
+
+`Prepare` installs the pinned DSH package if absent, applies
+`scripts/local-lab/prepare-native-host.mjs` to the disposable runtime copy, builds
+`dist/`, compiles `.test-dist/`, writes a disposable `rovewire-lab` profile, and
+junctions `scripts/local-lab` into that profile. `Start` launches the DSH Web
+composition with `DSH_HOME` pointing at the disposable profile and waits for
+`/rovewire-connect/health`.
+
+The scripted Gateway is the existing `LabGateway` in
+`scripts/local-lab/gateway.mjs`; it answers only the frozen Native API and
+renders through the production `RemoteUiBridge`, `RovewireConnect`,
+`SessionReplica`, and native Conversation projection. No Pi host-session
+operation is added to the Gateway.
+
+### Real Windows run status
+
+**PASS (local-only path).** The pinned runtime install completed
+(`@deepseek-ai/dsh@0.2.2-rc.3`, 668 packages, ~1.3 GB, verified `0.2.2-rc.3`
+inside `lib/bin.js`; package manager reports `added 668 packages`). `-Action
+Prepare` applied the overlay, built `dist/`, compiled `.test-dist/`, and wrote
+the disposable `rovewire-lab` profile. `-Action Start` launched the DSH Web
+composition and `/rovewire-connect/health` returned
+`{"ready":true,"route":"/rovewire-connect"}`.
+
+Verified in the live, authenticated isolated UI (all local-only rows):
+
+- left footer `Rovewire Connect` opens the right `Rovewire` tab with `设备` /
+  `工作空间` tabs, gear, `+ 新建会话`, and refresh;
+- device `本机模拟设备`, workspace `示例工作区 · 白名单`;
+- `+ 新建会话` creates a remote session showing `New remote session [Remote]`
+  in the middle column with the native Conversation and a remote composer;
+- two serial prompts (`first Windows acceptance prompt`, `second Windows
+  acceptance prompt`) both settle (`已完成`, `2 轮 4 步`), with the final texts
+  visible and exactly two user / two agent rows in the replica;
+- expanding the native step shows the tool card `workspace_inventory · inspect`
+  with authorized detail input `{"operation":"inspect"}` and output `3 entries …
+  {"source":"local simulation","entries":["README.md","fixtures/","src/"]}`;
+- the remote composer has no model selector (only `标准模式`), as expected;
+- after a full page reload the catalog persists the session title and `#24`,
+  the right panel remains, and re-opening the session shows both prompts and
+  both final texts exactly once (`confirmedCursor` stays `24`, two completed
+  tasks, two `user_input` at cursors 1/13, two `agent_output` at cursors
+  10/22 — no duplicates).
+
+The replica cursor and event counts above are the reconnect no-duplicate
+evidence. Every host-session row in section 4 remains **PENDING WIRE**: this pass
+covers only the existing scripted `LabGateway` path and proves nothing about the
+unapproved Pi host-session wire.
+
+Fallback contract coverage remains available and is unchanged:
+
+- `tests/minimal-ui.test.ts` — mock host plus scripted Gateway, native
+  Conversation creation, two serial turns, lazy verified detail, lifecycle gate.
+- `tests/three-column.test.ts` / `tests/three-column-model.test.ts` — three-column
+  state and local/remote switching.
+- `tests/host-session-fixture.test.ts` — the Pi-shaped local fixture above.
+
+No Pi integration is claimed or implied by this Windows run.
+
+## 4. Native UI acceptance checklist
+
+Legend:
+
+- **LOCAL PASS** — covered by the test-only fixture or existing `npm test`.
+- **LOCAL PASS (real Windows)** — verified in the isolated Windows DSH Web UI
+  above, on the existing scripted `LabGateway` path only.
+- **PENDING WIRE** — requires the unapproved host-session wire/Core contract and
+  must not be implemented or claimed before coordinator approval.
+
+| # | Check | Expected evidence | Gate | Status |
+| --- | --- | --- | --- | --- |
+| 1 | Rovewire footer opens the native right column; gear and device/workspace tabs render | Screenshot/log, no local DSH session write | Local only | LOCAL PASS (real Windows) |
+| 2 | Existing Pi session appears under its registered workspace, not a flat list | `catalog` grouped by workspace, title from Pi header/first message, no absolute host path | Host-session wire | **PENDING WIRE** |
+| 3 | Unregistered Pi sessions appear only in the opaque `Other conversations` group | Group id `__unregistered`, no path leak | Host-session wire | **PENDING WIRE** |
+| 4 | A seeded, unique history marker appears exactly once in the native Conversation | Marker in DSH log + replica, count = 1 | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
+| 5 | Open an existing Pi session by native session ID and show history without a new turn | Binding receipt, zero new Pi entries | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
+| 6 | Two serial messages are admitted into the same native Pi session | Two request IDs, two tasks, two persisted user/assistant pairs in one JSONL | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
+| 7 | Slow text/tool is visible before the turn settles | Running tool row and draft/live hint visible while `busy` is true | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
+| 8 | Reconnect shows exactly one final text and one completed tool result | Fresh replica from cursor 0; no duplicate rows; cursor unchanged | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
+| 9 | Tool detail is authorized and digest-verified | Detail read only for the readable session; foreign/revoked read denied; SHA-256 matches | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
+| 10 | Authorized create succeeds; denied create mutates no workspace or session inventory | One new binding; `grant_denied`; inventory unchanged | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
+| 11 | Lost receipt retries the original request ID and executes once | One request ID, one admission, one completed Pi turn | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
+| 12 | The same text sent twice creates two independent submissions | Two request IDs, two task IDs, two executions | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
+| 13 | Busy Pi session does not double-write | Second submit rejected as busy; one user entry, one running attempt | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
+| 14 | Cancel reports documented evidence or explicit unsupported | `abort` success + `agent_settled.aborted`; otherwise `unsupported`, never a false cancel | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS unsupported path) |
+| 15 | Unpaired, revoked, and disabled devices execute zero Pi turns and see no catalog/history/live | Auth failure before adapter work; zero Pi children/turns | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
+| 16 | Private content is absent from history, live, and detail | No system message, absolute path, raw tool args/results, extension/custom payload, or private marker on the wire or in DSH | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS for marker/filter) |
+| 17 | Adapter restart replays without re-running a prompt | Unacknowledged outbox replay only; no second Pi prompt; `outcome_unknown` if receipt cannot be proven | Host-session wire | **PENDING WIRE** |
+| 18 | Gateway restart and reconnect preserve the confirmed cursor | `events_after` from the saved cursor; no duplicate or gap | Host-session wire | **PENDING WIRE** |
+| 19 | Pi restart keeps the native session ID and history | Reopen by native ID; same session file; no duplicate history import | Host-session wire | **PENDING WIRE** |
+| 20 | `outcome_unknown` is never auto-resubmitted | Stored `outcome_unknown`, operator-visible row, zero automatic retries | Host-session wire | **PENDING WIRE** |
+
+Every **PENDING WIRE** row needs coordinator approval of the capability name,
+operations, Core binding/import state, busy code, and cancellation evidence
+before any production code is added. The local fixture is intentionally
+test-only and uses local operation names; it is not a conformance suite for the
+proposed wire.
+
+## 5. Evidence and sanitization
+
+Store evidence under the ignored state root, never in Git:
+
+```text
+.test-dist/rovewire-lab/windows/
+  dsh.out.log
+  dsh.err.log
+  dsh.pid
+  runtime/
+  dsh-home/
+```
+
+Record and redact before sharing:
+
+- plugin commit SHA, branch, and PR URL;
+- DSH runtime version/hash and the overlay marker;
+- Gateway mode (`scripted LabGateway`) and port;
+- the exact `/rovewire-connect/health` response and authenticated startup URL
+  (strip query secrets);
+- screenshots of the left footer, right panel, middle native Conversation, tool
+  card, and composer;
+- replica cursor and row counts before/after each reconnect;
+- request IDs, task/attempt IDs, and admission counts (no prompts or private
+  content unless the test itself is synthetic);
+- the pinned runtime install summary (package count/version and `lib/bin.js`
+  presence).
+
+Do not copy `%USERPROFILE%\.dsh`, Pi agent/session directories, tokens, or any
+real conversation text into the evidence.
+
+## 6. Coordinator decision requested
+
+1. Approve or reject the optional host-session capability name, operations, and
+   capability metadata (`docs/design/dsh2pi-wire-change-request.md` in the
+   Rovewire repository).
+2. Choose the busy error contract and cancellation-evidence rule.
+3. Confirm whether history import is Core-owned or adapter-owned.
+
+The Windows-native DSH `0.2.2-rc.3` runtime now installs and reaches
+`/rovewire-connect/health`, so the previously requested runtime entry point is no
+longer a blocker for the local-only UI pass. The only remaining blocker for the
+host-session rows is the unapproved wire/Core contract above; until it is
+approved, no Pi host-session behavior is implemented or claimed.
