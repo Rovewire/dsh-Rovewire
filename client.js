@@ -948,8 +948,35 @@ window.__ModuleLoader__.load({
     }
 
     function RemoteConversation(props) {
-      return h('div', { 'data-rovewire-native-chat': '', style: { display: 'flex', flexDirection: 'column', minHeight: 0, height: '100%', overflow: 'hidden' } },
+      // The pinned native Conversation only pins the composer and lets the
+      // transcript grow when the body sits under a `.root[data-phase=active]`
+      // (or an embedded body). This lab renders the `conversation.content`
+      // factory directly, so those descendant rules never match and a tall,
+      // expanded tool card leaves the static composer floating mid-transcript.
+      // Re-apply exactly the two active-phase rules, scoped to the remote pane.
+      var nativeSeatCss = [
+        '[data-rovewire-native-chat] [data-conversation-content][data-content-phase="active"] [class*="_viewArea"]'
+          + '{flex:1 0 auto;min-height:auto;}',
+        '[data-rovewire-native-chat] [data-conversation-content][data-content-phase="active"] [data-composer-seat]'
+          + '{position:sticky;bottom:0;margin-top:auto;z-index:9;overflow-anchor:none;'
+          + 'background:linear-gradient(180deg,color-mix(in srgb,var(--dsw-alias-bg-base) 0%,transparent) 0px,var(--dsw-alias-bg-base) 36px);}',
+      ].join('\n');
+      var seatFrame = useRef(null);
+      // Fail loudly if a future pinned build renames the hashed View Area class
+      // or otherwise stops applying the active-phase seat rules: the composer
+      // would silently drift mid-transcript again.
+      useEffect(function () {
+        var frame = seatFrame.current;
+        if (!frame) return;
+        var seat = frame.querySelector('[data-composer-seat]');
+        if (seat && window.getComputedStyle(seat).position !== 'sticky') {
+          console.error('[rovewire] remote composer seat is not sticky; the native active-phase layout fix did not apply. '
+            + 'viewArea present=' + Boolean(frame.querySelector('[class*="_viewArea"]')));
+        }
+      });
+      return h('div', { ref: seatFrame, 'data-rovewire-native-chat': '', style: { display: 'flex', flexDirection: 'column', minHeight: 0, height: '100%', overflow: 'hidden' } },
         h('style', {}, '[data-rovewire-native-chat] [data-composer-card] button[aria-haspopup="menu"][aria-busy] { display: none !important; }'),
+        h('style', { 'data-rovewire-native-seat': '' }, nativeSeatCss),
         props.renderFactorySlot('conversation.content', { variant: 'main', phase: 'active', hero: false }, {
           slots: { views: function (localProps) { return localProps.renderSlot('conversation.session', { view: 'chat' }); } },
         }),
