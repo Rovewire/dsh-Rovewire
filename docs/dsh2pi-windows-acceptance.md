@@ -1,14 +1,39 @@
 # dsh2pi Windows acceptance checklist
 
-Status: **requester-side regression and local test fixture complete; the isolated
-Windows DSH Web UI run passes for the existing local-only path (see below);
-every host-session step remains wire-gated pending coordinator approval.**
+Status: **requester-side host-session implementation complete and covered by
+scripted-Gateway integration tests; the isolated Windows DSH Web UI run below
+proves the existing local-only path and the composer-seat fix still hold. The
+real-Pi end-to-end rows still need a Gateway that implements `host_session_v1`
+(see section 8).**
 
-This checklist covers the DSH side of `dsh2pi`. It does **not** implement, imply,
-or claim the proposed host-session wire/Core capability. The only approved work
-here is requester-side regression, an isolated Windows launcher, and a
-test-only fixture under `tests/support/`. The fixture is not exported by
-`src/index.ts` and is not part of the built plugin.
+This checklist covers the DSH side of `dsh2pi`. The requester now implements the
+approved optional `host_session_v1` capability on the requester side; it still
+does not implement, imply, or claim the Gateway/Core/adaptor side. See
+`docs/design/dsh2pi-host-session-wiring.md` (frozen contract) for the wire shape
+and `src/host-session.ts` for the requester state machine.
+
+## 0. Requester implementation (this round)
+
+- `src/gateway-wire.ts` adds a `host_session_v1` optional capability constant,
+  the `session_busy`/`outcome_unknown` error codes, and strict parsers for the
+  six gated replies.
+- `src/gateway-transport.ts` offers `host_session_v1` as an **optional** Hello
+  name only when configured (`hostSessions`), gates every `host_*` call on the
+  negotiated selection, and adds `hostDescribe`, `hostCatalog`, `hostBind`,
+  `hostCreateSession`, `hostLive`, `hostCancel`. `create_session` is never used
+  to reach a native host.
+- `src/host-session.ts` adds `HostSessionRequester` (discovery, catalog, bind
+  with bounded import, create) and `HostConversation` (durable replica plus an
+  attempt-scoped live overlay). Distinct `HostUiStatus` kinds cover capability
+  absent, zero hosts, disabled host, unsupported operation, grant denied,
+  session busy, and `outcome_unknown`.
+- `tests/host-session.test.ts` (19 tests) drives the **real** `GatewayTransport`
+  and `SessionReplica` against `tests/support/scripted-host-gateway.ts`, a
+  scripted Gateway that speaks the same wire contract.
+
+`npm test` reports `tests 215`, `pass 210`, `fail 0`, `skipped 5` (the five
+skips are the POSIX-signal and Rust-owned Gateway process tests that need
+Linux/WSL and `ROVEWIRE_RUN_OWNED_E2E=1`).
 
 ## 1. Fixed inputs and isolation boundary
 
@@ -131,6 +156,31 @@ The replica cursor and event counts above are the reconnect no-duplicate
 evidence. Every host-session row in section 4 remains **PENDING WIRE**: this pass
 covers only the existing scripted `LabGateway` path and proves nothing about the
 unapproved Pi host-session wire.
+
+### Regression re-run after the host-session requester (2026-12-08)
+
+`dist/` was rebuilt from the branch that adds the host-session requester, then
+the isolated lab was restarted (`-Action Prepare`, `-Action Start`) and the
+composer-seat regression was run against the live authenticated UI with
+`PLAYWRIGHT_MODULE` pointing at the local Playwright install:
+
+```powershell
+$env:PLAYWRIGHT_MODULE="C:\Users\<user>\AppData\Roaming\npm\node_modules\@playwright\mcp\node_modules\playwright"
+node scripts/windows-acceptance/composer-seat.test.mjs
+```
+
+Result: **PASS in fixed mode**, all 8 assertions green. Composer bottom tracks
+the pane bottom at `delta=0` both collapsed and expanded; `position=sticky`;
+transcript `scrollHeight` grows 574→774 while `clientHeight` stays 464 and the
+composer does not move or overlap the last message. Evidence:
+`.test-dist/rovewire-lab/windows/evidence/composer-seat-fixed-2026-12-08T10-22-34-051Z.{png,json}`.
+
+This confirms the composer-seat fix does not regress and the existing
+local-only UI still loads, opens a session, and expands tool cards. It does
+**not** exercise host sessions in the browser: the lab `LabGateway` speaks only
+the frozen Native API, so the host-session states are proven by
+`tests/host-session.test.ts` against the scripted host Gateway (section 0), not
+in the live Web UI.
 
 Fallback contract coverage remains available and is unchanged:
 
@@ -294,6 +344,30 @@ real conversation text into the evidence.
 
 The Windows-native DSH `0.2.2-rc.3` runtime now installs and reaches
 `/rovewire-connect/health`, so the previously requested runtime entry point is no
-longer a blocker for the local-only UI pass. The only remaining blocker for the
-host-session rows is the unapproved wire/Core contract above; until it is
-approved, no Pi host-session behavior is implemented or claimed.
+longer a blocker for the local-only UI pass. The coordinator decisions above were
+resolved in `docs/design/dsh2pi-host-session-wiring.md`; the requester now
+implements them (section 0).
+
+## 8. What the Gateway/Core side must implement for the real end-to-end
+
+The requester is ready, but the real DSH → Gateway → isolated Pi run cannot pass
+until the Gateway/Core implements the approved `host_session_v1` contract:
+
+- advertise `host_session_v1` in the Hello `optional` list only when a validated
+  `pi_host` config is present and enabled at start-up (never in `required`);
+- implement `host_describe`, `host_catalog`, `host_bind`, `host_create_session`,
+  `host_live`, `host_cancel` with the section 3 shapes, mapping the adapter's
+  local `open`/`create`/`read`/`live`/`cancel` RPCs;
+- add the additive Core binding/import state (store `user_version` 4) and the
+  `host_import_entries` dedup index, with a fixed import cut and `stale_cursor`
+  after the 15-minute partial-import window;
+- return the new typed error `session_busy` on a busy Session (no queueing);
+- keep `create_session`, `submit_turn`, `events_after`, `ack_cursor`,
+  `get_session_snapshot`, `get_detail`, `lookup` shapes unchanged;
+- prove the section 9 acceptance matrix (slow fixture, reconnect, replay,
+  `outcome_unknown`) against a real isolated Pi — a scripted fake does not
+  substitute for it.
+
+Until that exists, the requester's scripted-Gateway tests are the evidence, and
+the Windows Web UI run above is a regression of the existing local-only path
+only.
