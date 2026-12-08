@@ -1007,6 +1007,21 @@ function readOptionalString(value: unknown, field: string, method?: string): str
   return value;
 }
 
+/**
+ * Accept the two host_catalog timestamp spellings seen on the wire: an integer
+ * Unix-epoch second (the scripted/legacy shape) or an ISO-8601 string (what the
+ * real pi-rovewire adapter emits). Both normalize to epoch seconds so callers
+ * keep one numeric field.
+ */
+function readEpoch(value: unknown, field: string, method?: string): number {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 0) return value;
+  if (typeof value === 'string') {
+    const ms = Date.parse(value);
+    if (!Number.isNaN(ms) && ms >= 0) return Math.floor(ms / 1000);
+  }
+  invalid("'" + field + "' must be a non-negative integer or an ISO-8601 timestamp", method);
+}
+
 function parseHostConstraints(value: unknown, method?: string): HostConstraints {
   const constraints = isRecord(value) ? value : {};
   const importBlock = isRecord(constraints.import) ? constraints.import : {};
@@ -1058,8 +1073,8 @@ function parseHostCatalogSession(value: unknown, method?: string): HostCatalogSe
   if (!isNonEmptyString(value.native_session_id)) invalid("session 'native_session_id' must be a non-empty string", method);
   if (!isNonEmptyString(value.workspace_id)) invalid("session 'workspace_id' must be a non-empty string", method);
   if (typeof value.busy !== 'boolean') invalid("session 'busy' must be a boolean", method);
-  if (!isInteger(value.created_at, 0)) invalid("session 'created_at' must be a non-negative integer", method);
-  if (!isInteger(value.modified_at, 0)) invalid("session 'modified_at' must be a non-negative integer", method);
+  const createdAt = readEpoch(value.created_at, 'session.created_at', method);
+  const modifiedAt = readEpoch(value.modified_at, 'session.modified_at', method);
   if (!isInteger(value.message_count, 0)) invalid("session 'message_count' must be a non-negative integer", method);
   const bindingValue = value.binding;
   let binding: HostCatalogBinding | undefined;
@@ -1075,8 +1090,8 @@ function parseHostCatalogSession(value: unknown, method?: string): HostCatalogSe
     workspaceId: value.workspace_id,
     title: typeof value.title === 'string' ? value.title : '',
     busy: value.busy,
-    createdAt: value.created_at,
-    modifiedAt: value.modified_at,
+    createdAt,
+    modifiedAt,
     messageCount: value.message_count,
     ...(binding === undefined ? {} : { binding }),
   };
