@@ -4,7 +4,8 @@ param(
   [ValidateRange(1024, 65535)]
   [int]$Port = 18472,
   [ValidateRange(5, 900)]
-  [int]$StartupTimeoutSeconds = 180
+  [int]$StartupTimeoutSeconds = 180,
+  [string]$Scenario = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -111,6 +112,23 @@ function Invoke-Start {
   if ($null -ne (Get-Health $health)) { throw "Port $Port already serves $health." }
   $existingPid = if (Test-Path $pidfile) { [int](Get-Content $pidfile -Raw) } else { 0 }
   if ($null -ne (Get-DshProcess $existingPid)) { throw "The harness is already running (PID $existingPid)." }
+
+  # Select the host-session scenario: a bare name resolves to scenarios/host-<name>.json,
+  # 'none' clears host mode, and any other value is treated as a file path.
+  if ($Scenario -ne '') {
+    $scenarioTarget = Join-Path $state 'scenario.json'
+    if ($Scenario -eq 'none') {
+      Remove-Item $scenarioTarget -Force -ErrorAction SilentlyContinue
+    } else {
+      $scenarioPath = if ($Scenario -notmatch '[\\/]') { Join-Path $PSScriptRoot ("scenarios/host-" + $Scenario + ".json") } else { $Scenario }
+      if (-not (Test-Path $scenarioPath)) { throw "Scenario file not found: $scenarioPath" }
+      Copy-Item -Force $scenarioPath $scenarioTarget
+      # Host mode keeps its own replica; start each run from a clean one so the
+      # simulator's re-seeded native log is not compared against a stale cursor.
+      $hostReplica = Join-Path $state 'replica-host'
+      if (Test-Path $hostReplica) { Remove-Item -Recurse -Force $hostReplica }
+    }
+  }
 
   $bin = Join-Path $runtime 'node_modules/@deepseek-ai/dsh/lib/bin.js'
   $saved = @{}
