@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRovewirePlugin } from '../../dist/index.js';
@@ -12,6 +13,14 @@ const device = {
 
 export const inject = ['webServer'];
 
+/** Read the optional host-session scenario that switches the lab into host mode. */
+function readScenario(directory) {
+  const explicit = process.env.ROVEWIRE_LAB_SCENARIO;
+  const path = explicit !== undefined && explicit !== '' ? explicit : join(directory, 'scenario.json');
+  if (!existsSync(path)) return undefined;
+  return JSON.parse(readFileSync(path, 'utf8'));
+}
+
 export async function apply(ctx) {
   const directory = process.env.ROVEWIRE_LAB_STATE;
   const server = ctx.webServer;
@@ -19,7 +28,9 @@ export async function apply(ctx) {
     throw new Error('The Rovewire lab requires its own state directory and a loopback DSH Web profile');
   }
   const owned = process.env.ROVEWIRE_LAB_MODE === 'owned';
-  const gateway = owned ? undefined : new LabGateway(join(directory, 'fixture'));
+  const scenario = readScenario(directory);
+  const hostMode = scenario !== undefined && scenario.hostSessions !== false;
+  const gateway = owned ? undefined : new LabGateway(join(directory, 'fixture'), scenario);
   const endpoint = owned ? ownedEndpoint(directory) : { gatewayMode: 'attached' };
   const adapters = {};
   if (gateway !== undefined) {
@@ -31,11 +42,17 @@ export async function apply(ctx) {
     transport: 'gateway',
     ...endpoint,
     storage: 'memory',
-    replicaPath: join(directory, owned ? 'replica-owned' : 'replica'),
+    // Host sessions use a dedicated replica so the disposable host lab can start
+    // from a clean transcript without disturbing the DSH replica that the
+    // composer-seat regression reopens.
+    replicaPath: join(directory, owned ? 'replica-owned' : (hostMode ? 'replica-host' : 'replica')),
     device: owned ? { ...device, id: 'local-rust-gateway', label: '本机 Rust Gateway' } : device,
     // The lab adds a Full Access preset so the second confirmation can be
     // clicked through in the isolated Web profile; production stays read-only.
     permissionPresets: LAB_PERMISSION_PRESETS,
+    // Host sessions are offered as an optional capability in host mode; the
+    // Gateway advertises it only in enabled/continue-only scenario modes.
+    ...(hostMode ? { hostSessions: true } : {}),
   });
   await fiber;
 }
