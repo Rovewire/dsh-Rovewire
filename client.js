@@ -116,6 +116,7 @@ window.__ModuleLoader__.load({
         sessions: [], settings: null, device: null, presets: [], activeSessionId: undefined,
         view: undefined, permission: null, binding: null, panel: 'devices',
         settingsOpen: false, loading: false, error: '', creating: false, saveState: '', notice: '', dshSessions: false,
+        hostSessions: false, hostStatus: null, hostDraft: [], hostRunningTools: [],
       };
       var listeners = new Set();
       var shadowDisposers = [];
@@ -167,7 +168,8 @@ window.__ModuleLoader__.load({
         function accept(data) {
           device = data.device || null;
           update({ sessions: data.sessions || [], settings: data.settings || state.settings,
-            device: data.device || null, presets: (data.presets || []).map(clone), dshSessions: data.dshSessions === true, loading: false, error: '' });
+            device: data.device || null, presets: (data.presets || []).map(clone), dshSessions: data.dshSessions === true,
+            hostSessions: data.hostSessions === true, hostStatus: data.hostStatus || null, loading: false, error: '' });
         }
         return fetchState().then(accept).catch(function (error) {
           if (isAccessFailure(error)) { loseAccess(error); return; }
@@ -207,17 +209,17 @@ window.__ModuleLoader__.load({
       }
 
       function open(sessionId) {
-        update({ activeSessionId: sessionId, view: undefined, error: '', permission: state.permission });
+        update({ activeSessionId: sessionId, view: undefined, error: '', permission: state.permission, hostDraft: [], hostRunningTools: [] });
         return action('open', { sessionId: sessionId }).then(function (result) {
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot open this session');
           releaseBinding();
           activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess,
-            result.view && result.view.kind === 'dsh' ? dshMutation(result.submissionScope, result.summary.sessionId) : null);
+            result.view && result.view.kind === 'dsh' ? dshMutation(result.submissionScope, result.summary.sessionId) : null, update);
           update({ binding: activeBinding, sessions: mergeSummary(state.sessions, result.summary) });
           project(activeBinding, result, false);
           installShadows();
           ctx.layout.selectPanel(REMOTE_PANEL);
-          if (state.dshSessions) return result;
+          if (state.dshSessions || state.hostSessions) return result;
           return action('sync', { sessionId: sessionId }).then(function (synced) {
             if (synced.status === 'ok') project(activeBinding, synced, true);
             return synced;
@@ -232,7 +234,7 @@ window.__ModuleLoader__.load({
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot create the remote session');
           releaseBinding();
           activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess,
-            result.view && result.view.kind === 'dsh' ? dshMutation(result.submissionScope, result.summary.sessionId) : null);
+            result.view && result.view.kind === 'dsh' ? dshMutation(result.submissionScope, result.summary.sessionId) : null, update);
           update({ binding: activeBinding, activeSessionId: result.summary.sessionId,
             sessions: mergeSummary(state.sessions, result.summary), creating: false });
           project(activeBinding, result, false);
@@ -291,7 +293,7 @@ window.__ModuleLoader__.load({
         releaseBinding();
         removeShadows();
         try { ctx.layout.selectPanel(null); } catch (ignored) {}
-        update({ activeSessionId: undefined, binding: null, view: undefined, permission: null });
+        update({ activeSessionId: undefined, binding: null, view: undefined, permission: null, hostDraft: [], hostRunningTools: [] });
       }
 
       function dispose() {
@@ -312,8 +314,9 @@ window.__ModuleLoader__.load({
 
     function isAccessFailure(error) { return error.code === 'authentication' || error.code === 'revoked'; }
 
-    function createBinding(ctx, summary, view, permission, loseAccess, sender) {
+    function createBinding(ctx, summary, view, permission, loseAccess, sender, storeUpdate) {
       var serverId = summary.sessionId;
+      var isHostBinding = !!(view && view.kind === 'host');
       var sessionId = 'rovewire-remote-' + serverId;
       var scoped = createScope(ctx, sessionId);
       var empty = createSnapshotStore(undefined);
@@ -339,6 +342,8 @@ window.__ModuleLoader__.load({
       var syncRequest;
       var dshWatch;
       var dshCursor = -1;
+      var hostWatch;
+      var hostSyncing = false;
 
       function sendPrompt(prompt) {
         return sender ? sender.submit(prompt) : action('submit', { sessionId: serverId, prompt: prompt });
@@ -444,12 +449,120 @@ window.__ModuleLoader__.load({
       }
 
       function project(snapshot) {
+        if (snapshot.kind === 'host') { projectHost(snapshot); return; }
         if (snapshot.kind !== 'dsh') { projectedEvents(snapshot); return; }
         snapshot.events.forEach(function (event) {
           if (event.seq > dshCursor) eventSource.append({ type: 'event', event: Object.assign({}, event, { surfaceOp: 'append' }) });
         });
         if (typeof snapshot.cursor === 'number') dshCursor = Math.max(dshCursor, snapshot.cursor);
         update({ running: snapshot.running, lastAgentError: null });
+      }
+
+      // Rebuild the whole host transcript from durable rows plus the ephemeral
+      // draft / running-tool overlay. A full rebuild (replace) makes the draft
+      // vanish the moment the durable final arrives and keeps a reload free of
+      // duplicates: there is never a second message or a second tool result.
+      function buildHostEntries(snapshot) {
+        var entries = [];
+        var sequence = 0, turn = 0, step = 0, reasoning = '', stepOpen = false, toolId;
+        function appendType(type, data, surface) {
+          var seq = sequence++;
+          entries.push({ type: 'event', event: Object.assign({ seq: seq, time: 1700000000 + seq, type: type, data: data }, surface ? { surfaceOp: 'append' } : {}) });
+        }
+        function boundary() { return { turn: turn, step: step }; }
+        function text(value) { return { type: 'text', text: value }; }
+        function assistant() {
+          var parts = Array.prototype.slice.call(arguments);
+          appendType('assistant/message', Object.assign({}, boundary(), {
+            message: { id: sessionId + '/assistant/' + sequence, role: 'assistant',
+              source: { kind: 'model', provider: 'rovewire', model: 'remote' }, content: parts }, stream: [],
+          }), true);
+        }
+        (snapshot.rows || []).forEach(function (row) {
+          switch (row.kind) {
+            case 'user':
+              turn += 1; step = 0; toolId = undefined; reasoning = '';
+              appendType('turn/start', { turn: turn });
+              appendType('user/message', { id: sessionId + '/user/' + turn, role: 'user', source: { kind: 'user' }, content: [text(row.text)] }, true);
+              break;
+            case 'reasoning':
+              reasoning += row.text;
+              break;
+            case 'step':
+              if (row.status === 'running') { step += 1; stepOpen = true; appendType('step/start', boundary()); }
+              else if (stepOpen) { appendType('step/end', boundary()); stepOpen = false; }
+              break;
+            case 'tool':
+              if (row.status === 'running' || !toolId) {
+                toolId = sessionId + '/tool/' + row.cursor;
+                var args = JSON.stringify({ operation: row.operation });
+                assistant.apply(null, (reasoning ? [{ type: 'reasoning', text: reasoning }] : []).concat([{ type: 'tool-call', id: toolId, name: row.name, arguments: args }]));
+                reasoning = '';
+                appendType('tool/call', Object.assign({}, boundary(), { callId: toolId, name: row.name, arguments: args }));
+              }
+              if (row.status !== 'running') {
+                if (row.hasDetail) detailRefs.set(toolId, { cursor: row.cursor, summary: row.summary });
+                appendType('tool/result', Object.assign({}, boundary(), {
+                  message: { id: sessionId + '/result/' + row.cursor, role: 'tool', source: { kind: 'tool', callId: toolId }, toolCallId: toolId,
+                    content: [text(row.summary)], isError: row.status === 'failed' },
+                }), true);
+                toolId = undefined;
+              }
+              break;
+            case 'agent':
+              if (!stepOpen) { step += 1; appendType('step/start', boundary()); }
+              assistant.apply(null, (reasoning ? [{ type: 'reasoning', text: reasoning }] : []).concat([text(row.text)]));
+              reasoning = '';
+              if (!stepOpen) appendType('step/end', boundary());
+              break;
+            case 'task':
+              if (['completed', 'failed', 'cancelled', 'outcome_unknown'].indexOf(row.status) >= 0) {
+                appendType('turn/end', { turn: turn, reason: { kind: row.status === 'completed' ? 'completed' : 'interrupted' } });
+              }
+              break;
+          }
+        });
+        // The durable transcript renders durable rows only. Transient drafts and
+        // running tool rows are shown by the live strip in RemoteMain, so a
+        // reload never duplicates a draft, a tool result, or a final.
+        return entries;
+      }
+
+      function projectHost(snapshot) {
+        eventSource.replace(buildHostEntries(snapshot), false);
+        update({ running: snapshot.running === true, lastAgentError: null });
+        // Surface the ephemeral overlay (draft text + running tool rows) to the
+        // main pane through the store, since the durable transcript stays
+        // durable-only and must not repeat these transient rows.
+        if (storeUpdate) storeUpdate({
+          hostDraft: snapshot.drafts || [],
+          hostRunningTools: snapshot.runningTools || [],
+        });
+      }
+
+      function kickHost() {
+        if (!isHostBinding) return;
+        if (hostWatch) clearTimeout(hostWatch);
+        hostWatch = setTimeout(followHost, 150);
+      }
+
+      function followHost() {
+        if (disposed) return;
+        if (hostSyncing) { hostWatch = setTimeout(followHost, 200); return; }
+        hostSyncing = true;
+        action('sync', { sessionId: serverId }).then(function (result) {
+          hostSyncing = false;
+          if (disposed) return;
+          if (result.status !== 'ok') throw Object.assign(new Error(result.message), { code: result.code });
+          project(result.view);
+          hostWatch = setTimeout(followHost, result.view && result.view.running ? 250 : 1200);
+        }).catch(function (error) {
+          hostSyncing = false;
+          if (disposed) return;
+          if (isAccessFailure(error)) { loseAccess(error); return; }
+          update({ lastAgentError: error.message });
+          hostWatch = setTimeout(followHost, 1500);
+        });
       }
 
       function followDsh() {
@@ -514,6 +627,7 @@ window.__ModuleLoader__.load({
             .then(function (result) {
               if (result.status !== 'ok') throw new Error(result.message || 'Remote submission failed');
               project(result.view);
+              kickHost();
               if (pending) { pending.input.onAccept && pending.input.onAccept(); pending.input.onRetire && pending.input.onRetire({ reason: 'observed', attachments: [] }); }
               busy = false;
               return { ok: true, value: { accepted: true } };
@@ -535,6 +649,7 @@ window.__ModuleLoader__.load({
           return sendPrompt(prompt).then(function (result) {
             if (result.status !== 'ok') throw new Error(result.message || 'Remote submission failed');
             project(result.view);
+            kickHost();
             busy = false;
             return result;
           }).catch(function (error) { busy = false; update({ running: false }); throw error; }).finally(refreshSubmissions);
@@ -547,11 +662,13 @@ window.__ModuleLoader__.load({
         if (disposed) return;
         disposed = true;
         clearTimeout(dshWatch);
+        clearTimeout(hostWatch);
         try { remove(); } catch (error) { console.error('[rovewire] binding release failed:', error); }
         detailRefs.clear();
         if (scoped.fiber) void scoped.fiber.dispose();
       }
       if (view && view.kind === 'dsh') dshWatch = setTimeout(followDsh, 0);
+      else if (view && view.kind === 'host') hostWatch = setTimeout(followHost, 0);
       return {
         sessionId: sessionId, serverId: serverId, binding: binding, session: session,
         ready: Promise.resolve(binding), release: release, expandTool: expandTool, project: project,
@@ -632,10 +749,10 @@ window.__ModuleLoader__.load({
             cursor: 'pointer', fontWeight: 500 }),
         }, '设备'),
         h('button', {
-          type: 'button', disabled: !snapshot.dshSessions, onClick: function () { store.setPanel('workspaces'); },
+          type: 'button', disabled: !(snapshot.dshSessions || snapshot.hostSessions), onClick: function () { store.setPanel('workspaces'); },
           style: tokenStyle({ padding: '4px 10px', border: 'none', borderRadius: 'var(--dsw-radius-md, 8px)',
             background: snapshot.panel === 'workspaces' ? 'var(--dsw-alias-interactive-bg-active)' : 'transparent',
-            color: 'var(--dsw-alias-label-tertiary)', cursor: snapshot.dshSessions ? 'pointer' : 'default' }),
+            color: 'var(--dsw-alias-label-tertiary)', cursor: (snapshot.dshSessions || snapshot.hostSessions) ? 'pointer' : 'default' }),
         }, '工作空间'),
       );
     }
@@ -771,7 +888,7 @@ window.__ModuleLoader__.load({
             workspaces.map(function (item) {
               return h('option', { value: item.id, key: item.id }, item.label || item.id);
             }))),
-        snapshot.dshSessions ? null : h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, '权限预设',
+        snapshot.dshSessions || snapshot.hostSessions ? null : h('label', { style: tokenStyle({ display: 'block', marginBottom: 6 }) }, '权限预设',
           h('select', { value: preset, onChange: function (event) { setPreset(event.target.value); },
             style: tokenStyle({ display: 'block', width: '100%', marginTop: 2, padding: 4 }) },
             snapshot.presets.map(function (item) { return h('option', { value: item.id, key: item.id }, item.label || item.id); }))),
@@ -789,6 +906,19 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function hostStatusText(status) {
+      switch (status.kind) {
+        case 'unavailable': return '主机会话不可用（host_session_v1 未协商）';
+        case 'no_hosts': return '主机会话可用，但未配置主机';
+        case 'disabled': return 'Pi 主机已禁用，会话暂不可用';
+        case 'unsupported_operation': return 'Pi 主机不支持该操作';
+        case 'grant_denied': return '当前工作区未授予该权限';
+        case 'session_busy': return 'Pi 会话正忙';
+        case 'outcome_unknown': return '执行结果未知，未自动重试';
+        default: return '主机会话遇到错误：' + (status.message || status.kind);
+      }
+    }
+
     function RemotePanel(props) {
       var snapshot = useStoreValue();
       var [creating, setCreating] = useState(false);
@@ -801,7 +931,7 @@ window.__ModuleLoader__.load({
           borderBottom: '0.5px solid var(--dsw-alias-border-l3)', flex: 'none' } },
           h(SectionTabs, { snapshot: snapshot }),
           h('div', { style: { flex: 1 } }),
-          snapshot.dshSessions ? null : h('button', { type: 'button', title: '设置', 'aria-label': '设置', onClick: function () { store.toggleSettings(); },
+          snapshot.dshSessions || snapshot.hostSessions ? null : h('button', { type: 'button', title: '设置', 'aria-label': '设置', onClick: function () { store.toggleSettings(); },
             style: iconButtonStyle(false) }, '⚙')),
         settingsOpen ? h(SettingsCard, { snapshot: snapshot }) : null,
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, padding: '8px 12px', flex: 'none' } },
@@ -812,6 +942,12 @@ window.__ModuleLoader__.load({
           h('div', { style: { flex: 1 } }),
           snapshot.loading ? h('span', { style: tokenStyle({ fontSize: 12, color: 'var(--dsw-alias-label-caption)' }) }, '同步中…') : null),
         snapshot.error ? h('div', { role: 'alert', style: tokenStyle({ color: 'var(--dsw-alias-state-error-primary)', padding: '0 12px 8px' }) }, snapshot.error) : null,
+        snapshot.hostSessions && snapshot.hostStatus && snapshot.hostStatus.kind !== 'ready'
+          ? h('div', { role: 'status', 'data-host-status': snapshot.hostStatus.kind,
+              style: tokenStyle({ margin: '0 12px 8px', padding: '8px 10px', borderRadius: 'var(--dsw-radius-md, 8px)',
+                border: '0.5px solid var(--dsw-alias-border-l3)', color: 'var(--dsw-alias-label-secondary)' }) },
+              hostStatusText(snapshot.hostStatus))
+          : null,
         snapshot.panel === 'workspaces' ? h('input', { type: 'search', value: workspacePath, placeholder: '按工作区路径查找',
           'aria-label': '按工作区路径查找', onChange: function (event) { setWorkspacePath(event.target.value); },
           style: tokenStyle({ margin: '0 12px 8px', padding: 5 }) }) : null,
@@ -829,7 +965,12 @@ window.__ModuleLoader__.load({
               return h('div', { key: workspace.id, style: { marginTop: 4 } },
                 h('div', { style: tokenStyle({ padding: '4px 10px', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }) },
                   workspace.label || workspace.id,
-                  workspace.mode === 'unrestricted' ? h('span', { style: { marginLeft: 6, color: 'var(--dsw-alias-state-error-primary)' } }, 'Full Access') : null),
+                  workspace.mode === 'unrestricted' ? h('span', { style: { marginLeft: 6, color: 'var(--dsw-alias-state-error-primary)' } }, 'Full Access') : null,
+                  snapshot.hostSessions ? h('span', {
+                    'data-host-can-continue': String(workspace.canContinue !== false),
+                    'data-host-can-create': String(workspace.canCreate !== false),
+                    style: { marginLeft: 6, color: 'var(--dsw-alias-label-caption)' },
+                  }, (workspace.canContinue !== false ? '可续接' : '不可续接') + ' · ' + (workspace.canCreate !== false ? '可新建' : '禁止新建')) : null),
                 rows.length === 0
                   ? h('div', { style: tokenStyle({ padding: '3px 10px', fontSize: 12, color: 'var(--dsw-alias-label-dimmed, var(--dsw-alias-label-tertiary))' }) }, '暂无远端会话')
                   : rows.map(function (session) { return h(SessionRow, { key: session.sessionId, session: session }); }));
@@ -923,6 +1064,22 @@ window.__ModuleLoader__.load({
                 color: 'var(--dsw-alias-label-secondary)', background: 'var(--dsw-alias-bg-layer-1)' }) }, 'Remote')),
           ),
           binding.retrySubmission ? h(DshPendingSubmissions, { binding: binding }) : null,
+          snapshot.hostSessions && ((snapshot.hostDraft && snapshot.hostDraft.length) || (snapshot.hostRunningTools && snapshot.hostRunningTools.length))
+            ? h('div', { 'data-host-live': '', style: tokenStyle({ display: 'flex', flexDirection: 'column', gap: 4,
+                padding: '8px 20px', borderBottom: '0.5px solid var(--dsw-alias-border-l3)',
+                background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-secondary)', fontSize: 13 }) },
+                (snapshot.hostDraft || []).map(function (draft, i) {
+                  return h('div', { key: 'draft' + i, 'data-host-draft': '', 'data-attempt': draft.attemptId,
+                    style: tokenStyle({ whiteSpace: 'pre-wrap' }) }, draft.text);
+                }),
+                (snapshot.hostRunningTools || []).map(function (tool, i) {
+                  return h('div', { key: 'tool' + i, 'data-host-running-tool': '', 'data-status': tool.status || 'running',
+                    'data-tool-call-id': tool.toolCallId, style: tokenStyle({ display: 'flex', alignItems: 'center', gap: 6 }) },
+                    h('span', { style: tokenStyle({ display: 'inline-block', width: 8, height: 8, borderRadius: 4,
+                      background: 'var(--dsw-alias-state-business-primary)' }) }),
+                    '运行中工具：' + (tool.summary || ''));
+                }))
+            : null,
           h('div', { ref: frameRef, style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' } },
             h(props.SessionProvider, { session: binding }, props.renderSlot(REMOTE_SLOT, {}))),
         ),
