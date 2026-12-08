@@ -483,6 +483,7 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
       (v) => ({ ok: true as const, v }), (e) => ({ ok: false as const, e }));
     // Concurrent raw host_live + a second submit straight to the real adapter.
     const seen = { text: false, tool: false };
+    const liveTexts: string[] = [];
     let polling = true;
     const liveLoop = (async () => {
       while (polling) {
@@ -491,6 +492,7 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
             { op: 'live', session_id: bindingId, max_frames: 64 });
           if (reply.ok === true && reply.data?.frames) {
             for (const frame of reply.data.frames) {
+              if (typeof frame.text === 'string') liveTexts.push(frame.text);
               if (!settled && frame.kind === 'text_delta') seen.text = true;
               if (!settled && frame.kind === 'tool_started') seen.tool = true;
             }
@@ -558,6 +560,21 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
       'an unknown/unauthorized detail reference must be refused',
     );
     t.diagnostic('6) get_detail verified sha=' + sha.slice(0, 12) + '…; forged ref refused');
+
+    // Private host context, credentials, and the absolute workspace path must
+    // never surface in durable history, live frames, or tool detail.
+    const visibleBlob = JSON.stringify({
+      rows: settledView.durable.rows,
+      detail: detail.state === 'verified' ? detail.content : '',
+      live: liveTexts,
+    });
+    for (const secret of ['a'.repeat(64), 'b'.repeat(64), 'dsh2pi-e2e-key', enabled.workspace]) {
+      assert.equal(visibleBlob.includes(secret), false,
+        'credential/private path leaked into history/live/detail: ' + secret.slice(0, 10) + '…');
+    }
+    assert.equal(settledView.durable.rows.some((r) => r.kind === 'reasoning'), false,
+      'private reasoning must not be published');
+    t.diagnostic('6b) no credential, private path, or reasoning in history/live/detail');
 
     // ---- reconnect after settlement: no duplicate final/tool
     const beforeReconnect = (await conversation.read()).durable;
