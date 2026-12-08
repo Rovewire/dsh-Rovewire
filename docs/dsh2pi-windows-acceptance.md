@@ -1,10 +1,11 @@
 # dsh2pi Windows acceptance checklist
 
-Status: **requester-side host-session implementation complete and covered by
-scripted-Gateway integration tests; the isolated Windows DSH Web UI run below
-proves the existing local-only path and the composer-seat fix still hold. The
-real-Pi end-to-end rows still need a Gateway that implements `host_session_v1`
-(see section 8).**
+Status: **requester-side host-session implementation complete; the real Windows
+DSH Web UI now renders and drives host sessions against a host-serving lab
+gateway in all three modes (enabled / continue-only / disabled), and the
+composer-seat fix still holds. The real-Pi end-to-end rows still need the Rust
+Gateway to implement `host_session_v1` over QUIC from WSL (see section 8) — the
+lab gateway is an in-process scripted host adapter, not the Rust Gateway.**
 
 This checklist covers the DSH side of `dsh2pi`. The requester now implements the
 approved optional `host_session_v1` capability on the requester side; it still
@@ -117,10 +118,11 @@ composition with `DSH_HOME` pointing at the disposable profile and waits for
 `/rovewire-connect/health`.
 
 The scripted Gateway is the existing `LabGateway` in
-`scripts/local-lab/gateway.mjs`; it answers only the frozen Native API and
-renders through the production `RemoteUiBridge`, `RovewireConnect`,
-`SessionReplica`, and native Conversation projection. No Pi host-session
-operation is added to the Gateway.
+`scripts/local-lab/gateway.mjs`; in host mode it also answers the six gated
+`host_*` operations from a JSON scenario and renders through the production
+`RemoteUiBridge`, `RovewireConnect`, `SessionReplica`, and native Conversation
+projection. The default (no scenario) path answers only the frozen Native API.
+The lab's host adapter is scripted in-process; it is **not** the Rust Gateway.
 
 ### Real Windows run status
 
@@ -176,11 +178,10 @@ composer does not move or overlap the last message. Evidence:
 `.test-dist/rovewire-lab/windows/evidence/composer-seat-fixed-2026-12-08T10-22-34-051Z.{png,json}`.
 
 This confirms the composer-seat fix does not regress and the existing
-local-only UI still loads, opens a session, and expands tool cards. It does
-**not** exercise host sessions in the browser: the lab `LabGateway` speaks only
-the frozen Native API, so the host-session states are proven by
-`tests/host-session.test.ts` against the scripted host Gateway (section 0), not
-in the live Web UI.
+local-only UI still loads, opens a session, and expands tool cards. Host
+sessions are exercised in the browser separately (section 3.5, below) against a
+host-serving lab gateway; the default local path still speaks only the frozen
+Native API.
 
 Fallback contract coverage remains available and is unchanged:
 
@@ -192,6 +193,95 @@ Fallback contract coverage remains available and is unchanged:
 
 No Pi integration is claimed or implied by this Windows run.
 
+## 3.5 Host-session UI acceptance (lab host gateway, 2026-12-08)
+
+This proves the **real Windows DSH Web UI** renders and drives host sessions.
+The gateway is the in-process `LabGateway` (`scripts/local-lab/gateway.mjs`),
+extended to negotiate `host_session_v1` and answer `host_describe`,
+`host_catalog`, `host_bind`, `host_create_session`, `host_live`, and `host_cancel`
+from a small JSON scenario. The plugin side is the production
+`HostSessionRequester` via `HostSessionRequesterUi` on the `/rovewire-connect`
+state/action route. Host mode uses its own replica (`replica-host`) so the lab
+can start a clean host transcript without disturbing the DSH replica the
+composer-seat regression reopens.
+
+**Not the real Pi end to end.** The Rust Gateway only runs inside WSL; a Windows
+browser reaches it over the WSL-published Web UI, never as a Windows-native DSH
+daemon talking QUIC. This run is Windows-native DSH Web against a scripted host
+adapter, not the Rust Gateway.
+
+### Scenario files and start command
+
+Scenarios live in `scripts/windows-acceptance/scenarios/host-{enabled,continue-only,disabled}.json`.
+`run.ps1 -Action Start -Scenario <name|none|path>` copies the scenario into the
+lab state, clears `replica-host`, and starts the lab:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-acceptance\run.ps1 -Action Stop
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-acceptance\run.ps1 -Action Start -Scenario enabled
+# continue-only | disabled | none (none clears host mode for composer-seat)
+```
+
+The scenario seeds a workspace `pi-workspace` with a native session
+`pi-session-lab` whose history contains the unique marker
+`lab-host-history-unique-7f3a`, plus a `locked-workspace` (`canRead=false`) with
+`pi-session-locked` to prove read-authority gating.
+
+### Acceptance script
+
+`scripts/windows-acceptance/host-session.test.mjs` reads the lab's
+`scenario.json` mode and asserts the matching contract in headless Chromium:
+
+```powershell
+$env:PLAYWRIGHT_MODULE="C:\Users\<user>\AppData\Roaming\npm\node_modules\@playwright\mcp\node_modules\playwright"
+node scripts/windows-acceptance/host-session.test.mjs
+```
+
+Results: **PASS in enabled**, **PASS in continue-only**, **PASS in disabled**
+(all assertions green). Verified browser facts:
+
+- discovery: host sessions are grouped under their workspace (no flat list) and
+  no unavailable banner appears when the capability is negotiated;
+- the unique history marker renders exactly once in the native Conversation;
+- two messages sent through the native composer land in the **same** native
+  session (two finals, two tool results, both prompts in one transcript);
+- while `busy`, an ephemeral text draft (`正在生成草稿…`) and a `tool_started`
+  running row (`正在检查工作区`) are visible in a live strip above the
+  transcript; that strip clears the moment the durable final arrives, so the
+  draft is replaced by the final and never duplicated;
+- after settle: exactly one final and one tool result; after a full page reload:
+  still exactly one of each (no duplicate);
+- continue-only: the workspace badge shows continue allowed / create denied and
+  a create request is refused (`unsupported_capability`), while an existing
+  session still opens and runs;
+- disabled: `host_session_v1` is not offered and the panel shows
+  `data-host-status="unavailable"` with **zero** session rows (never an empty
+  list pretending success);
+- detail: an authorized opened session returns a digest-verified
+  `get_detail` (SHA-256 matches); an unopened/locked session cannot read detail.
+
+### Design note: transient overlay vs durable transcript
+
+The native Conversation is driven from **durable rows only**, so a reload can
+never reproduce a draft or running tool. The ephemeral draft and running-tool
+rows are rendered by the host UI in a dedicated live strip
+(`[data-host-live]`, `[data-host-draft]`, `[data-host-running-tool]`). Pushing
+synthetic in-flight assistant turns into the native transcript was rejected: the
+pinned native view renders an open step as a generic "thinking" placeholder, so
+the draft text never appeared and the transcript showed a spurious "已停止".
+
+### Still unproven (recorded precisely)
+
+- Real Pi end to end over the Rust Gateway (WSL) has not been run; only the
+  scripted in-process host adapter is exercised.
+- The native tool card's own inline detail expander is deeply nested
+  (`已调用工具` process step → inner card) and was not driven in the browser;
+  detail authorization is asserted through the same `/rovewire-connect/action`
+  route the panel uses (authorized→verified digest; unauthorized→refused), not
+  by clicking the nested native expander.
+- `host_cancel`/busy double-write and lost-receipt replay are covered by
+  `tests/host-session.test.ts`, not in this browser run.
+
 ## 4. Native UI acceptance checklist
 
 Legend:
@@ -199,21 +289,24 @@ Legend:
 - **LOCAL PASS** — covered by the test-only fixture or existing `npm test`.
 - **LOCAL PASS (real Windows)** — verified in the isolated Windows DSH Web UI
   above, on the existing scripted `LabGateway` path only.
+- **LOCAL PASS (real Windows lab host)** — verified in the isolated Windows DSH
+  Web UI against the host-serving lab gateway in section 3.5; still not the real
+  Rust Gateway / real Pi wire.
 - **PENDING WIRE** — requires the unapproved host-session wire/Core contract and
   must not be implemented or claimed before coordinator approval.
 
 | # | Check | Expected evidence | Gate | Status |
 | --- | --- | --- | --- | --- |
 | 1 | Rovewire footer opens the native right column; gear and device/workspace tabs render | Screenshot/log, no local DSH session write | Local only | LOCAL PASS (real Windows) |
-| 2 | Existing Pi session appears under its registered workspace, not a flat list | `catalog` grouped by workspace, title from Pi header/first message, no absolute host path | Host-session wire | **PENDING WIRE** |
+| 2 | Existing Pi session appears under its registered workspace, not a flat list | `catalog` grouped by workspace, title from Pi header/first message, no absolute host path | Host-session wire | LOCAL PASS (real Windows lab host) |
 | 3 | Unregistered Pi sessions appear only in the opaque `Other conversations` group | Group id `__unregistered`, no path leak | Host-session wire | **PENDING WIRE** |
-| 4 | A seeded, unique history marker appears exactly once in the native Conversation | Marker in DSH log + replica, count = 1 | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
-| 5 | Open an existing Pi session by native session ID and show history without a new turn | Binding receipt, zero new Pi entries | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
-| 6 | Two serial messages are admitted into the same native Pi session | Two request IDs, two tasks, two persisted user/assistant pairs in one JSONL | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
-| 7 | Slow text/tool is visible before the turn settles | Running tool row and draft/live hint visible while `busy` is true | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
-| 8 | Reconnect shows exactly one final text and one completed tool result | Fresh replica from cursor 0; no duplicate rows; cursor unchanged | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
-| 9 | Tool detail is authorized and digest-verified | Detail read only for the readable session; foreign/revoked read denied; SHA-256 matches | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
-| 10 | Authorized create succeeds; denied create mutates no workspace or session inventory | One new binding; `grant_denied`; inventory unchanged | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
+| 4 | A seeded, unique history marker appears exactly once in the native Conversation | Marker in DSH log + replica, count = 1 | Host-session wire | LOCAL PASS (real Windows lab host) |
+| 5 | Open an existing Pi session by native session ID and show history without a new turn | Binding receipt, zero new Pi entries | Host-session wire | LOCAL PASS (real Windows lab host) |
+| 6 | Two serial messages are admitted into the same native Pi session | Two request IDs, two tasks, two persisted user/assistant pairs in one JSONL | Host-session wire | LOCAL PASS (real Windows lab host) |
+| 7 | Slow text/tool is visible before the turn settles | Running tool row and draft/live hint visible while `busy` is true | Host-session wire | LOCAL PASS (real Windows lab host) |
+| 8 | Reconnect shows exactly one final text and one completed tool result | Fresh replica from cursor 0; no duplicate rows; cursor unchanged | Host-session wire | LOCAL PASS (real Windows lab host) |
+| 9 | Tool detail is authorized and digest-verified | Detail read only for the readable session; foreign/revoked read denied; SHA-256 matches | Host-session wire | LOCAL PASS (real Windows lab host; native inline expander not driven) |
+| 10 | Authorized create succeeds; denied create mutates no workspace or session inventory | One new binding; `grant_denied`; inventory unchanged | Host-session wire | LOCAL PASS (real Windows lab host: continue-only refuses create) |
 | 11 | Lost receipt retries the original request ID and executes once | One request ID, one admission, one completed Pi turn | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
 | 12 | The same text sent twice creates two independent submissions | Two request IDs, two task IDs, two executions | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
 | 13 | Busy Pi session does not double-write | Second submit rejected as busy; one user entry, one running attempt | Host-session wire | **PENDING WIRE** (fixture: LOCAL PASS) |
