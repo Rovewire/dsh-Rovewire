@@ -24,7 +24,7 @@
  * @module
  */
 
-import { isInteger, isNonEmptyString, isRecord, type JsonValue } from './json.js';
+import { isInteger, isNonEmptyString, isRecord, isStringArray, type JsonValue } from './json.js';
 
 /** ALPN both endpoints negotiate before the Hello. */
 export const GATEWAY_ALPN = 'rovewire/gateway/1';
@@ -36,11 +36,22 @@ export const GATEWAY_PROTOCOL_VERSIONS: readonly number[] = [1];
 export const GATEWAY_CAPABILITY_NATIVE_API = 'native_api';
 /** Capability event pulls and acknowledgements additionally require. */
 export const GATEWAY_CAPABILITY_SESSION_PULL = 'session_pull';
-/** Capability names this build can offer. */
+/**
+ * Optional name that gates the native host-session operations (dsh2pi).
+ *
+ * It rides the existing revision-1 optional list and is never required: a peer
+ * that omits it simply does not expose host sessions, and the requester must
+ * report "host sessions unavailable" rather than an empty catalog. See
+ * docs/design/dsh2pi-host-session-wiring.md sections 2 and 3.
+ */
+export const GATEWAY_CAPABILITY_HOST_SESSION = 'host_session_v1';
+/** Capability names this build requires of a Gateway link. */
 export const GATEWAY_CAPABILITIES: readonly string[] = [
   GATEWAY_CAPABILITY_NATIVE_API,
   GATEWAY_CAPABILITY_SESSION_PULL,
 ];
+/** Optional capabilities this build can offer when the requester enables them. */
+export const GATEWAY_OPTIONAL_CAPABILITIES: readonly string[] = [GATEWAY_CAPABILITY_HOST_SESSION];
 
 /** Hello and negotiation reply frame cap (bytes). */
 export const HELLO_FRAME_LIMIT = 16 * 1024;
@@ -105,6 +116,8 @@ export type GatewayErrorCode =
   | 'not_found'
   | 'conflict'
   | 'execution_failed'
+  | 'session_busy'
+  | 'outcome_unknown'
   | 'integrity_error'
   | 'protocol_error'
   | 'closed'
@@ -142,6 +155,8 @@ const KNOWN_REMOTE_CODES: ReadonlySet<string> = new Set<GatewayErrorCode>([
   'not_found',
   'conflict',
   'execution_failed',
+  'session_busy',
+  'outcome_unknown',
 ]);
 
 /** Raised for every Gateway failure; 'code' is the branch key callers use. */
@@ -410,13 +425,19 @@ export function encodeHello(
  *
  * The acceptor answers with the accepted names in offer order; anything the
  * client did not offer is a protocol violation, and a required name the
- * acceptor dropped is unsupported_capability.
+ * acceptor dropped is unsupported_capability. Optional names may be omitted by
+ * the acceptor without failing the link.
  *
  * @param text - accepted frame text.
- * @param offered - names this client required.
- * @throws {GatewayError} on rejection, missing capabilities, or malformed bodies.
+ * @param required - names this client required.
+ * @param optional - names this client offered but did not require.
+ * @throws {GatewayError} on rejection, missing required capabilities, or malformed bodies.
  */
-export function decodeHelloAck(text: string, offered: readonly string[]): HelloAck {
+export function decodeHelloAck(
+  text: string,
+  required: readonly string[],
+  optional: readonly string[] = [],
+): HelloAck {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -431,15 +452,16 @@ export function decodeHelloAck(text: string, offered: readonly string[]): HelloA
     throw new GatewayError('invalid_request', 'Hello reply body must be an array of names');
   }
   const accepted = body as string[];
+  const offered = new Set<string>([...required, ...optional]);
   for (const name of accepted) {
-    if (!offered.includes(name)) {
+    if (!offered.has(name)) {
       throw new GatewayError(
         'protocol_error',
         "Gateway accepted capability '" + name + "' that this client never offered",
       );
     }
   }
-  for (const name of offered) {
+  for (const name of required) {
     if (!accepted.includes(name)) {
       throw new GatewayError('unsupported_capability', "Gateway rejected required capability '" + name + "'");
     }
@@ -822,4 +844,369 @@ export function parseLookup(value: unknown, method = 'lookup'): LookupResult {
   if (kind === 'not_found') return { kind, record: undefined };
   if (!isRecord(record)) invalid("Lookup kind '" + kind + "' must carry a record", method);
   return { kind, record: record as Record<string, JsonValue> };
+}
+
+// ------------------------------------------------------------- host sessions
+//
+// The optional host_session_v1 operations add gated shapes beside the seven
+// frozen Native API calls. The client validates every reply here before it can
+// reach a user-visible projection, exactly as the frozen operations do. The
+// shapes follow docs/design/dsh2pi-host-session-wiring.md section 3.
+
+/** Adapter import bounds reported by host_describe. */
+export interface HostImportConstraints {
+  readonly maxEntries: number;
+  readonly maxBytes: number;
+}
+
+/** Ephemeral live channel availability reported by host_describe. */
+export interface HostLiveConstraints {
+  readonly supported: boolean;
+  readonly mode: string;
+}
+
+/** Busy behaviour reported by host_describe. */
+export interface HostBusyConstraints {
+  readonly behavior: string;
+}
+
+/** Cancellation availability reported by host_describe. */
+export interface HostCancelConstraints {
+  readonly supported: boolean;
+}
+
+/** New-session routing reported by host_describe. */
+export interface HostCreateConstraints {
+  readonly routing: string;
+}
+
+/** Per-host constraints reported by host_describe. */
+export interface HostConstraints {
+  readonly import: HostImportConstraints;
+  readonly live: HostLiveConstraints;
+  readonly busy: HostBusyConstraints;
+  readonly cancel: HostCancelConstraints;
+  readonly createSession: HostCreateConstraints;
+}
+
+/** One host instance reported by host_describe. */
+export interface HostDescription {
+  readonly hostRef: string;
+  readonly displayName: string;
+  readonly operations: readonly string[];
+  readonly constraints: HostConstraints;
+}
+
+/** Validated host_describe reply. */
+export interface HostDescribeResult {
+  readonly hosts: readonly HostDescription[];
+}
+
+/** One workspace authority triple from host_catalog. */
+export interface HostWorkspaceAccess {
+  readonly workspaceId: string;
+  readonly title: string;
+  readonly canRead: boolean;
+  readonly canContinue: boolean;
+  readonly canCreate: boolean;
+}
+
+/** The calling requester's own binding, when the catalog row is bound. */
+export interface HostCatalogBinding {
+  readonly sessionId: string;
+  readonly mode: string;
+}
+
+/** One host session row from host_catalog. */
+export interface HostCatalogSession {
+  readonly hostRef: string;
+  readonly nativeSessionId: string;
+  readonly workspaceId: string;
+  readonly title: string;
+  readonly busy: boolean;
+  readonly createdAt: number;
+  readonly modifiedAt: number;
+  readonly messageCount: number;
+  readonly binding?: HostCatalogBinding;
+}
+
+/** Validated host_catalog reply. */
+export interface HostCatalogResult {
+  readonly workspaces: readonly HostWorkspaceAccess[];
+  readonly sessions: readonly HostCatalogSession[];
+}
+
+/** Bounded-import progress returned by host_bind. */
+export interface HostImportProgress {
+  readonly cutNativeEntryId: string;
+  readonly importedThrough: string;
+  readonly hasMore: boolean;
+  readonly nextImportAfter?: string;
+}
+
+/** One explicit adaptation gap marker. */
+export interface HostGap {
+  readonly kind: string;
+  readonly nativeEntryId?: string;
+}
+
+/** Validated host_bind reply. */
+export interface HostBindResult {
+  readonly sessionId: string;
+  readonly bindingId: string;
+  readonly mode: string;
+  readonly cursor: number;
+  readonly import?: HostImportProgress;
+  readonly adaptationComplete: boolean;
+  readonly gaps: readonly HostGap[];
+}
+
+/** Validated host_create_session reply. */
+export interface HostCreatedSession {
+  readonly sessionId: string;
+  readonly nativeSessionId: string;
+  readonly bindingId: string;
+  readonly cursor: number;
+  readonly state: string;
+}
+
+/** One ephemeral host_live frame. */
+export interface HostLiveFrame {
+  readonly kind: string;
+  readonly attemptId: string;
+  readonly toolCallId?: string;
+  readonly nativeCheckpoint: string;
+  readonly transient: boolean;
+  readonly text?: string;
+  readonly status?: string;
+  readonly outcome?: string;
+}
+
+/** Validated host_live reply. */
+export interface HostLiveResult {
+  readonly frames: readonly HostLiveFrame[];
+  readonly nextLiveCheckpoint?: string;
+  readonly hasMore: boolean;
+}
+
+/** Validated host_cancel reply. */
+export interface HostCancelResult {
+  readonly cancelled: boolean;
+  readonly evidence: { readonly agentSettledAborted: boolean };
+}
+
+function readBooleanDefault(value: unknown, fallback: boolean, field: string, method?: string): boolean {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'boolean') invalid("'" + field + "' must be a boolean", method);
+  return value;
+}
+
+function readOptionalString(value: unknown, field: string, method?: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (!isNonEmptyString(value)) invalid("'" + field + "' must be a non-empty string", method);
+  return value;
+}
+
+function parseHostConstraints(value: unknown, method?: string): HostConstraints {
+  const constraints = isRecord(value) ? value : {};
+  const importBlock = isRecord(constraints.import) ? constraints.import : {};
+  const liveBlock = isRecord(constraints.live) ? constraints.live : {};
+  const busyBlock = isRecord(constraints.busy) ? constraints.busy : {};
+  const cancelBlock = isRecord(constraints.cancel) ? constraints.cancel : {};
+  const createBlock = isRecord(constraints.create_session) ? constraints.create_session : {};
+  const maxEntries = importBlock.max_entries === undefined ? 64 : importBlock.max_entries;
+  if (!isInteger(maxEntries, 1, Number.MAX_SAFE_INTEGER)) invalid("'constraints.import.max_entries' must be a positive integer", method);
+  const maxBytes = importBlock.max_bytes === undefined ? 1_048_576 : importBlock.max_bytes;
+  if (!isInteger(maxBytes, 1, Number.MAX_SAFE_INTEGER)) invalid("'constraints.import.max_bytes' must be a positive integer", method);
+  return {
+    import: { maxEntries, maxBytes },
+    live: {
+      supported: readBooleanDefault(liveBlock.supported, false, 'constraints.live.supported', method),
+      mode: typeof liveBlock.mode === 'string' ? liveBlock.mode : 'ephemeral',
+    },
+    busy: { behavior: typeof busyBlock.behavior === 'string' ? busyBlock.behavior : 'reject' },
+    cancel: { supported: readBooleanDefault(cancelBlock.supported, false, 'constraints.cancel.supported', method) },
+    createSession: {
+      routing: typeof createBlock.routing === 'string' ? createBlock.routing : 'explicit_required',
+    },
+  };
+}
+
+function parseHostDescription(value: unknown, method?: string): HostDescription {
+  if (!isRecord(value)) invalid('host_describe host must be a JSON object', method);
+  if (!isNonEmptyString(value.host_ref)) invalid("host 'host_ref' must be a non-empty string", method);
+  const displayName = typeof value.display_name === 'string' ? value.display_name : value.host_ref;
+  if (!isStringArray(value.operations)) invalid("host 'operations' must be an array of names", method);
+  return {
+    hostRef: value.host_ref,
+    displayName,
+    operations: [...value.operations],
+    constraints: parseHostConstraints(value.constraints, method),
+  };
+}
+
+/** Validate one host_describe reply. */
+export function parseHostDescribe(value: unknown, method = 'host_describe'): HostDescribeResult {
+  if (!isRecord(value)) invalid("Gateway 'host_describe' data must be a JSON object", method);
+  if (!Array.isArray(value.hosts)) invalid("'hosts' must be an array", method);
+  return { hosts: value.hosts.map((host) => parseHostDescription(host, method)) };
+}
+
+function parseHostCatalogSession(value: unknown, method?: string): HostCatalogSession {
+  if (!isRecord(value)) invalid('host_catalog session must be a JSON object', method);
+  if (!isNonEmptyString(value.host_ref)) invalid("session 'host_ref' must be a non-empty string", method);
+  if (!isNonEmptyString(value.native_session_id)) invalid("session 'native_session_id' must be a non-empty string", method);
+  if (!isNonEmptyString(value.workspace_id)) invalid("session 'workspace_id' must be a non-empty string", method);
+  if (typeof value.busy !== 'boolean') invalid("session 'busy' must be a boolean", method);
+  if (!isInteger(value.created_at, 0)) invalid("session 'created_at' must be a non-negative integer", method);
+  if (!isInteger(value.modified_at, 0)) invalid("session 'modified_at' must be a non-negative integer", method);
+  if (!isInteger(value.message_count, 0)) invalid("session 'message_count' must be a non-negative integer", method);
+  const bindingValue = value.binding;
+  let binding: HostCatalogBinding | undefined;
+  if (bindingValue !== undefined) {
+    if (!isRecord(bindingValue)) invalid("session 'binding' must be a JSON object", method);
+    if (!isSessionId(bindingValue.session_id)) invalid("session 'binding.session_id' must be a Core identity", method);
+    if (!isNonEmptyString(bindingValue.mode)) invalid("session 'binding.mode' must be a non-empty string", method);
+    binding = { sessionId: bindingValue.session_id, mode: bindingValue.mode };
+  }
+  return {
+    hostRef: value.host_ref,
+    nativeSessionId: value.native_session_id,
+    workspaceId: value.workspace_id,
+    title: typeof value.title === 'string' ? value.title : '',
+    busy: value.busy,
+    createdAt: value.created_at,
+    modifiedAt: value.modified_at,
+    messageCount: value.message_count,
+    ...(binding === undefined ? {} : { binding }),
+  };
+}
+
+/** Validate one host_catalog reply. */
+export function parseHostCatalog(value: unknown, method = 'host_catalog'): HostCatalogResult {
+  if (!isRecord(value)) invalid("Gateway 'host_catalog' data must be a JSON object", method);
+  if (!Array.isArray(value.workspaces)) invalid("'workspaces' must be an array", method);
+  if (!Array.isArray(value.sessions)) invalid("'sessions' must be an array", method);
+  const workspaces = value.workspaces.map((entry) => {
+    if (!isRecord(entry)) invalid('host_catalog workspace must be a JSON object', method);
+    if (!isNonEmptyString(entry.workspace_id)) invalid("workspace 'workspace_id' must be a non-empty string", method);
+    for (const flag of ['can_read', 'can_continue', 'can_create'] as const) {
+      if (typeof entry[flag] !== 'boolean') invalid("workspace '" + flag + "' must be a boolean", method);
+    }
+    return {
+      workspaceId: entry.workspace_id,
+      title: typeof entry.title === 'string' ? entry.title : entry.workspace_id,
+      canRead: entry.can_read === true,
+      canContinue: entry.can_continue === true,
+      canCreate: entry.can_create === true,
+    };
+  });
+  return { workspaces, sessions: value.sessions.map((entry) => parseHostCatalogSession(entry, method)) };
+}
+
+function parseHostImport(value: unknown, method?: string): HostImportProgress {
+  if (!isRecord(value)) invalid("host_bind 'import' must be a JSON object", method);
+  if (!isNonEmptyString(value.cut_native_entry_id)) invalid("'import.cut_native_entry_id' must be a non-empty string", method);
+  if (!isNonEmptyString(value.imported_through)) invalid("'import.imported_through' must be a non-empty string", method);
+  if (typeof value.has_more !== 'boolean') invalid("'import.has_more' must be a boolean", method);
+  const next = readOptionalString(value.next_import_after, 'import.next_import_after', method);
+  return {
+    cutNativeEntryId: value.cut_native_entry_id,
+    importedThrough: value.imported_through,
+    hasMore: value.has_more,
+    ...(next === undefined ? {} : { nextImportAfter: next }),
+  };
+}
+
+function parseHostGaps(value: unknown, method?: string): readonly HostGap[] {
+  if (!Array.isArray(value)) invalid("'gaps' must be an array", method);
+  return value.map((entry) => {
+    if (!isRecord(entry)) invalid('host_bind gap must be a JSON object', method);
+    const kind = typeof entry.kind === 'string' ? entry.kind : 'gap';
+    const nativeEntryId = isNonEmptyString(entry.native_entry_id) ? entry.native_entry_id
+      : isNonEmptyString(entry.nativeEntryId) ? entry.nativeEntryId : undefined;
+    return { kind, ...(nativeEntryId === undefined ? {} : { nativeEntryId }) };
+  });
+}
+
+/** Validate one host_bind reply. */
+export function parseHostBind(value: unknown, method = 'host_bind'): HostBindResult {
+  if (!isRecord(value)) invalid("Gateway 'host_bind' data must be a JSON object", method);
+  if (!isSessionId(value.session_id)) invalid("'session_id' must be a Core session identity", method);
+  if (!isNonEmptyString(value.binding_id)) invalid("'binding_id' must be a non-empty string", method);
+  if (!isNonEmptyString(value.mode)) invalid("'mode' must be a non-empty string", method);
+  assertCursor(value.cursor, 'cursor', method);
+  if (typeof value.adaptation_complete !== 'boolean') invalid("'adaptation_complete' must be a boolean", method);
+  const importValue = value.import === undefined ? undefined : parseHostImport(value.import, method);
+  return {
+    sessionId: value.session_id,
+    bindingId: value.binding_id,
+    mode: value.mode,
+    cursor: value.cursor,
+    ...(importValue === undefined ? {} : { import: importValue }),
+    adaptationComplete: value.adaptation_complete,
+    gaps: parseHostGaps(value.gaps ?? [], method),
+  };
+}
+
+/** Validate one host_create_session reply. */
+export function parseHostCreatedSession(value: unknown, method = 'host_create_session'): HostCreatedSession {
+  if (!isRecord(value)) invalid("Gateway 'host_create_session' data must be a JSON object", method);
+  if (!isSessionId(value.session_id)) invalid("'session_id' must be a Core session identity", method);
+  if (!isNonEmptyString(value.native_session_id)) invalid("'native_session_id' must be a non-empty string", method);
+  if (!isNonEmptyString(value.binding_id)) invalid("'binding_id' must be a non-empty string", method);
+  assertCursor(value.cursor, 'cursor', method);
+  if (!isNonEmptyString(value.state)) invalid("'state' must be a non-empty string", method);
+  return {
+    sessionId: value.session_id,
+    nativeSessionId: value.native_session_id,
+    bindingId: value.binding_id,
+    cursor: value.cursor,
+    state: value.state,
+  };
+}
+
+function parseHostLiveFrame(value: unknown, method?: string): HostLiveFrame {
+  if (!isRecord(value)) invalid('host_live frame must be a JSON object', method);
+  if (!isNonEmptyString(value.kind)) invalid("frame 'kind' must be a non-empty string", method);
+  if (!isNonEmptyString(value.attempt_id)) invalid("frame 'attempt_id' must be a non-empty string", method);
+  if (!isNonEmptyString(value.native_checkpoint)) invalid("frame 'native_checkpoint' must be a non-empty string", method);
+  const toolCallId = readOptionalString(value.tool_call_id, 'frame.tool_call_id', method);
+  const text = readOptionalString(value.text, 'frame.text', method);
+  const status = readOptionalString(value.status, 'frame.status', method);
+  const outcome = readOptionalString(value.outcome, 'frame.outcome', method);
+  return {
+    kind: value.kind,
+    attemptId: value.attempt_id,
+    ...(toolCallId === undefined ? {} : { toolCallId }),
+    nativeCheckpoint: value.native_checkpoint,
+    transient: value.transient !== false,
+    ...(text === undefined ? {} : { text }),
+    ...(status === undefined ? {} : { status }),
+    ...(outcome === undefined ? {} : { outcome }),
+  };
+}
+
+/** Validate one host_live reply. */
+export function parseHostLive(value: unknown, method = 'host_live'): HostLiveResult {
+  if (!isRecord(value)) invalid("Gateway 'host_live' data must be a JSON object", method);
+  if (!Array.isArray(value.frames)) invalid("'frames' must be an array", method);
+  if (typeof value.has_more !== 'boolean') invalid("'has_more' must be a boolean", method);
+  const next = readOptionalString(value.next_live_checkpoint, 'next_live_checkpoint', method);
+  return {
+    frames: value.frames.map((frame) => parseHostLiveFrame(frame, method)),
+    ...(next === undefined ? {} : { nextLiveCheckpoint: next }),
+    hasMore: value.has_more,
+  };
+}
+
+/** Validate one host_cancel reply. */
+export function parseHostCancel(value: unknown, method = 'host_cancel'): HostCancelResult {
+  if (!isRecord(value)) invalid("Gateway 'host_cancel' data must be a JSON object", method);
+  if (value.cancelled !== true) invalid("'cancelled' must be true; a bare abort is not evidence", method);
+  const evidence = value.evidence;
+  if (!isRecord(evidence) || evidence.agent_settled_aborted !== true) {
+    invalid("'evidence.agent_settled_aborted' must be true", method);
+  }
+  return { cancelled: true, evidence: { agentSettledAborted: true } };
 }
