@@ -37,6 +37,7 @@ export const Config = Schema.object({
   capabilities: Schema.union([Schema.array(Schema.string())]),
   gatewayMode: Schema.union(['owned', 'attached']).default('owned'),
   remoteDshSessions: Schema.boolean().default(false).description('Use the authenticated DSH session catalog and executor on the peer.'),
+  hostSessions: Schema.boolean().default(false).description('Offer the optional host_session_v1 capability (dsh2pi Pi host sessions). Never required; absent when disabled.'),
   gatewayCommand: text().description('Required in owned Gateway mode.'),
   gatewayArgs: Schema.array(Schema.string()),
   identity: Schema.string().pattern(/^[0-9a-f]{64}$/),

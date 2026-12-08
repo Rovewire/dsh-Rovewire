@@ -26,6 +26,7 @@ import { RemoteUiBridge, RemoteUiSettingsController } from './remote-ui.js';
 import { FileRemoteUiSettingsStore, MemoryRemoteUiSettingsStore } from './remote-ui-settings.js';
 import { registerRemoteUiRoutes, type RemoteUiWebServer } from './web-host.js';
 import { DshRequesterUi } from './dsh-requester.js';
+import { HostSessionRequester } from './host-session.js';
 import { RemoteLifecycleGate } from './remote-lifecycle.js';
 import {
   authorizeWorkspace, type AgentPermissionPreset, type RemoteDevice, type WorkspaceExposure, type WorkspacePolicyHost,
@@ -46,6 +47,7 @@ export * from './gateway-wire.js';
 export * from './gateway-transport.js';
 export * from './session-replica.js';
 export * from './session-catalog.js';
+export * from './host-session.js';
 export * from './remote-ui.js';
 export * from './remote-ui-settings.js';
 export * from './web-host.js';
@@ -82,6 +84,8 @@ export interface Config {
   readonly capabilities?: readonly string[];
   readonly gatewayMode?: 'owned' | 'attached';
   readonly remoteDshSessions?: boolean;
+  /** Offer the optional host_session_v1 capability (dsh2pi Pi host sessions). */
+  readonly hostSessions?: boolean;
   readonly device?: RemoteDevice;
   readonly workspaceExposure?: WorkspaceExposure;
   readonly permissionPresets?: readonly AgentPermissionPreset[];
@@ -109,6 +113,7 @@ export interface ResolvedConfig {
   readonly transport: 'stdio' | 'gateway';
   readonly gatewayMode: 'owned' | 'attached';
   readonly remoteDshSessions: boolean;
+  readonly hostSessions: boolean;
   readonly device: RemoteDevice | undefined;
   readonly workspaceExposure: WorkspaceExposure;
   readonly permissionPresets: readonly AgentPermissionPreset[];
@@ -183,6 +188,10 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
   if (typeof remoteDshSessions !== 'boolean' || (remoteDshSessions && transport !== 'gateway')) {
     throw new ConfigError('remoteDshSessions requires the Gateway transport');
   }
+  const hostSessions = config.hostSessions ?? false;
+  if (typeof hostSessions !== 'boolean' || (hostSessions && transport !== 'gateway')) {
+    throw new ConfigError('hostSessions requires the Gateway transport');
+  }
   if (gatewayMode !== 'owned' && gatewayMode !== 'attached') {
     throw new ConfigError("config.gatewayMode must be 'owned' or 'attached'");
   }
@@ -226,6 +235,7 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
     transport,
     gatewayMode,
     remoteDshSessions,
+    hostSessions,
     device: parseDevice(config.device),
     workspaceExposure: parseExposure(config.workspaceExposure),
     permissionPresets: parsePresets(config.permissionPresets),
@@ -257,6 +267,8 @@ export class RovewireConnectionService extends Service {
   readonly ui: RemoteUiBridge | null;
   readonly uiSettings: RemoteUiSettingsController | null;
   readonly catalog: SessionCatalog | null;
+  /** Optional host-session requester (dsh2pi); null unless hostSessions is on. */
+  readonly hostSessions: HostSessionRequester | null;
   readonly lifecycle = new RemoteLifecycleGate();
 
   constructor(ctx: Context, config: ResolvedConfig, attach?: GatewayAttach) {
@@ -283,6 +295,7 @@ export class RovewireConnectionService extends Service {
         ...(config.identity === undefined ? {} : { identity: config.identity }),
         capabilities: config.capabilities,
         remoteDshSessions: config.remoteDshSessions,
+        hostSessions: config.hostSessions,
         requestTimeoutMs: config.requestTimeoutMs,
       });
       this.gateway = transport;
@@ -297,6 +310,8 @@ export class RovewireConnectionService extends Service {
         config,
         settings: this.uiSettings,
       });
+      this.hostSessions = config.hostSessions
+        ? new HostSessionRequester(transport, this.replica, { enabled: true }) : null;
       this.client = createPeerClient({
         transport,
         store,
@@ -317,6 +332,7 @@ export class RovewireConnectionService extends Service {
       this.catalog = null;
       this.uiSettings = null;
       this.ui = null;
+      this.hostSessions = null;
       this.client = createPeerClient({
         transport,
         store,
