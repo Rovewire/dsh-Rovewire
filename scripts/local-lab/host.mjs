@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRovewirePlugin } from '../../dist/index.js';
+import { isOwnedPiMode, startOwnedPiHost } from './pi-host.mjs';
 import { LAB_CEILING, LAB_PERMISSION_PRESETS, LabGateway, WORKSPACE_ID } from './gateway.mjs';
 
 const device = {
@@ -27,11 +28,21 @@ export async function apply(ctx) {
   if (directory === undefined || server.host !== '127.0.0.1') {
     throw new Error('The Rovewire lab requires its own state directory and a loopback DSH Web profile');
   }
-  const owned = process.env.ROVEWIRE_LAB_MODE === 'owned';
+  const labMode = process.env.ROVEWIRE_LAB_MODE ?? 'simulated';
+  const legacyOwned = labMode === 'owned';
+  const ownedPi = isOwnedPiMode(labMode);
+  const owned = legacyOwned || ownedPi;
   const scenario = readScenario(directory);
-  const hostMode = scenario !== undefined && scenario.hostSessions !== false;
+  const hostMode = ownedPi || (scenario !== undefined && scenario.hostSessions !== false);
   const gateway = owned ? undefined : new LabGateway(join(directory, 'fixture'), scenario);
-  const endpoint = owned ? ownedEndpoint(directory) : { gatewayMode: 'attached' };
+  let endpoint;
+  if (ownedPi) {
+    const piHost = await startOwnedPiHost(labMode, directory);
+    endpoint = piHost.endpoint;
+    ctx.effect(() => () => { void piHost.dispose(); }, 'rovewire-pi-host');
+  } else {
+    endpoint = legacyOwned ? ownedEndpoint(directory) : { gatewayMode: 'attached' };
+  }
   const adapters = {};
   if (gateway !== undefined) {
     const { createAttachedGateway } = await import('../../.test-dist/tests/fixtures/fake-gateway.js');
