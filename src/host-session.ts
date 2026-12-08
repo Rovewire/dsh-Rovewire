@@ -1,0 +1,683 @@
+/**
+ * Requester-side host sessions (optional `host_session_v1`, dsh2pi).
+ *
+ * This module turns the six gated Gateway operations into the three distinct
+ * authority classes the frozen wiring contract requires (read, continue,
+ * create) and reconciles ephemeral `host_live` frames against the durable
+ * Session Log. It owns no Gateway framing: it drives the real
+ * `GatewayTransport` (or any object with the same method surface) and a
+ * `SessionReplica` for the durable suffix.
+ *
+ * Design constraints from docs/design/dsh2pi-host-session-wiring.md:
+ *
+ * - The capability is optional. When the negotiated selection omits it the
+ *   requester reports "host sessions unavailable" and never calls a gated
+ *   operation; `hosts: []` is a different state (available with zero hosts).
+ * - `can_read`, `can_continue`, and `can_create` are independent authorities.
+ *   Continuing an existing session works when creation is denied, and creation
+ *   is refused when only continuation is granted.
+ * - New host sessions never go through `create_session`; they use
+ *   `host_create_session` with an explicit `host_ref`.
+ * - `host_live` frames are attempt-scoped drafts / running tool rows correlated
+ *   by `attempt_id` and `tool_call_id`. The durable final supersedes the draft,
+ *   a late transient is dropped, and reconnect pulls the durable suffix with
+ *   `events_after` from the saved cursor.
+ *
+ * @module
+ */
+
+import { randomUUID } from 'node:crypto';
+import { isGatewayError, GatewayError, type HostBindResult, type HostCancelResult,
+  type HostCatalogResult, type HostCatalogSession, type HostCreatedSession, type HostDescription,
+  type HostDescribeResult, type HostLiveFrame, type HostLiveResult, type TurnOutcome,
+  type LookupResult } from './gateway-wire.js';
+import { GATEWAY_CAPABILITY_HOST_SESSION } from './gateway-wire.js';
+import type { JsonValue } from './json.js';
+import { detailId, presentConversation, type ConversationView } from './conversation-view.js';
+import { ReplicaError, hasMore, type DetailView, type PullReport, type SessionReplica } from './session-replica.js';
+
+/** Hard stop for one bounded import; the adapter pages 64 entries at a time. */
+export const MAX_IMPORT_PAGES = 4096;
+/** Hard stop for one live pull loop. */
+export const MAX_LIVE_PAGES = 64;
+
+/** The transport surface host sessions need; `GatewayTransport` satisfies it. */
+export interface HostSessionTransport {
+  connect(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<{ readonly capabilities: readonly string[] }>;
+  hostDescribe(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<HostDescribeResult>;
+  hostCatalog(
+    input?: { hostRefs?: readonly string[]; workspaceIds?: readonly string[] },
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<HostCatalogResult>;
+  hostBind(
+    input: {
+      requestId: string; hostRef: string; nativeSessionId: string; mode: 'read' | 'continue';
+      importAfter?: string; maxEntries?: number;
+    },
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<HostBindResult>;
+  hostCreateSession(
+    input: { requestId: string; hostRef: string; workspaceId: string; profileJson: string },
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<HostCreatedSession>;
+  hostLive(
+    input: { sessionId: string; afterLiveCheckpoint?: string; maxFrames?: number },
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<HostLiveResult>;
+  hostCancel(
+    input: { sessionId: string; attemptId: string; requestId: string },
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<HostCancelResult>;
+  submitTurn(
+    input: { requestId: string; sessionId: string; prompt: string },
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<TurnOutcome>;
+  lookup(
+    input: { requestId: string },
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<LookupResult>;
+}
+
+/**
+ * Distinct UI states the contract requires. Every failure that must not become
+ * "no sessions" has its own kind, so a disabled or unknown host never renders
+ * as an empty list.
+ */
+export type HostUiStatus =
+  | { readonly kind: 'ready' }
+  | { readonly kind: 'unavailable' }
+  | { readonly kind: 'no_hosts' }
+  | { readonly kind: 'disabled'; readonly hostRef: string }
+  | { readonly kind: 'unsupported_operation'; readonly operation: string }
+  | { readonly kind: 'grant_denied' }
+  | { readonly kind: 'session_busy'; readonly sessionId?: string }
+  | { readonly kind: 'outcome_unknown'; readonly sessionId?: string }
+  | { readonly kind: 'error'; readonly code: string; readonly message: string };
+
+/** Result of a describe call. `hosts: []` means available with zero hosts. */
+export interface HostDescribeState {
+  readonly status: HostUiStatus;
+  readonly hosts: readonly HostDescription[];
+}
+
+/** One workspace group in the catalog projection. */
+export interface HostCatalogGroup {
+  readonly workspaceId: string;
+  readonly title: string;
+  readonly canRead: boolean;
+  readonly canContinue: boolean;
+  readonly canCreate: boolean;
+  readonly sessions: readonly HostCatalogSession[];
+}
+
+/** Result of a catalog call. */
+export interface HostCatalogState {
+  readonly status: HostUiStatus;
+  readonly hosts: readonly HostDescription[];
+  readonly groups: readonly HostCatalogGroup[];
+}
+
+/** One attempt-scoped text draft produced by `host_live`. */
+export interface HostLiveDraft {
+  readonly attemptId: string;
+  readonly kind: 'agent' | 'reasoning';
+  readonly text: string;
+}
+
+/** One running (unproven) tool row produced by `host_live`. */
+export interface HostRunningTool {
+  readonly toolCallId: string;
+  readonly attemptId: string;
+  readonly status: 'running';
+  readonly summary: string;
+}
+
+/** Durable rows plus the ephemeral overlay for one host conversation. */
+export interface HostConversationView {
+  readonly status: HostUiStatus;
+  readonly sessionId: string;
+  readonly durable: ConversationView;
+  readonly drafts: readonly HostLiveDraft[];
+  readonly runningTools: readonly HostRunningTool[];
+}
+
+/** Unregistered sessions stay grouped under a stable, path-free id. */
+export const UNREGISTERED_WORKSPACE = '__unregistered';
+
+/** Underlying peer code for a Gateway or replica failure. */
+export function hostFailureCode(error: unknown): string | undefined {
+  if (isGatewayError(error)) return error.code;
+  if (error instanceof ReplicaError) {
+    const cause = (error as { cause?: unknown }).cause;
+    if (isGatewayError(cause)) return cause.code;
+    return error.code;
+  }
+  if (typeof error === 'object' && error !== null && typeof (error as { code?: unknown }).code === 'string') {
+    return (error as { code: string }).code;
+  }
+  return undefined;
+}
+
+/** Map any failure onto one of the required distinct UI states. */
+export function hostStatusForError(error: unknown, context: { operation?: string; sessionId?: string } = {}): HostUiStatus {
+  const code = hostFailureCode(error);
+  const message = error instanceof Error ? error.message : String(error);
+  switch (code) {
+    case 'unsupported_capability':
+      return { kind: 'unsupported_operation', operation: context.operation ?? 'host_session' };
+    case 'grant_denied':
+    case 'revoked':
+    case 'authentication':
+      return { kind: 'grant_denied' };
+    case 'session_busy':
+    case 'busy':
+      return { kind: 'session_busy', ...(context.sessionId === undefined ? {} : { sessionId: context.sessionId }) };
+    case 'outcome_unknown':
+      return { kind: 'outcome_unknown', ...(context.sessionId === undefined ? {} : { sessionId: context.sessionId }) };
+    default:
+      return { kind: 'error', code: code ?? 'error', message };
+  }
+}
+
+/** Build the empty durable view for a session this replica has not seen. */
+function emptyView(sessionId: string): ConversationView {
+  void sessionId;
+  return presentConversation(null);
+}
+
+/** Options for the requester. `enabled` mirrors the plugin config gate. */
+export interface HostSessionOptions {
+  readonly enabled?: boolean;
+  /** Override for tests; the adapter default is 64 entries / page. */
+  readonly maxImportEntries?: number;
+}
+
+/**
+ * One bound host conversation: durable history plus a live overlay.
+ *
+ * The durable side is the existing Session Replica (events_after from the saved
+ * cursor, dedup, verified detail). The transient side is an attempt-scoped
+ * draft and a set of running tool rows that are always superseded by the
+ * durable record and never become a second message or tool result.
+ */
+export class HostConversation {
+  readonly sessionId: string;
+  readonly mode: 'read' | 'continue';
+  readonly workspaceId: string;
+  /** True only when a read grant let history import (or a new session exists). */
+  readonly canRead: boolean;
+  readonly #transport: HostSessionTransport;
+  readonly #replica: SessionReplica;
+  readonly #drafts = new Map<string, { kind: 'agent' | 'reasoning'; text: string }>();
+  readonly #tools = new Map<string, HostRunningTool>();
+  readonly #settledAttempts = new Set<string>();
+  readonly #durableToolCalls = new Set<string>();
+  readonly #durableToolAttempts = new Set<string>();
+  #afterLiveCheckpoint: string | undefined;
+  #liveSupported: boolean;
+  #pending: { requestId: string; prompt: string } | undefined;
+
+  constructor(init: {
+    sessionId: string;
+    mode: 'read' | 'continue';
+    workspaceId: string;
+    canRead: boolean;
+    liveSupported: boolean;
+    transport: HostSessionTransport;
+    replica: SessionReplica;
+  }) {
+    this.sessionId = init.sessionId;
+    this.mode = init.mode;
+    this.workspaceId = init.workspaceId;
+    this.canRead = init.canRead;
+    this.#liveSupported = init.liveSupported;
+    this.#transport = init.transport;
+    this.#replica = init.replica;
+  }
+
+  /** True once a durable terminal has superseded the transient draft. */
+  get liveSupported(): boolean {
+    return this.#liveSupported;
+  }
+
+  /** Read durable rows plus the current ephemeral overlay. */
+  async read(): Promise<HostConversationView> {
+    const durable = await this.#durable();
+    await this.#reconcile(durable);
+    return {
+      status: { kind: 'ready' },
+      sessionId: this.sessionId,
+      durable,
+      drafts: this.#draftsForView(),
+      runningTools: [...this.#tools.values()].filter((tool) => !this.#superseded(tool)),
+    };
+  }
+
+  /**
+   * Reconnect: discard every transient frame, then pull the durable suffix from
+   * the saved cursor with `events_after`. No duplicate final, no duplicate tool
+   * result, and no request to replay transient frames.
+   */
+  async refresh(): Promise<PullReport> {
+    this.#discardTransient();
+    try {
+      return await this.#replica.pull(this.sessionId);
+    } catch (error) {
+      if (error instanceof ReplicaError && error.code === 'stale_cursor') {
+        return await this.#replica.recoverSnapshot(this.sessionId);
+      }
+      throw error;
+    }
+  }
+
+  /** One ephemeral live poll, reconciled against durable state first. */
+  async pollLive(options: { maxFrames?: number } = {}): Promise<HostConversationView> {
+    const durable = await this.#durable();
+    await this.#reconcile(durable);
+    if (!this.#liveSupported || !this.canRead) {
+      return {
+        status: { kind: 'ready' }, sessionId: this.sessionId, durable,
+        drafts: this.#draftsForView(), runningTools: [...this.#tools.values()].filter((t) => !this.#superseded(t)),
+      };
+    }
+    let after = this.#afterLiveCheckpoint;
+    for (let page = 0; page < MAX_LIVE_PAGES; page += 1) {
+      let result: HostLiveResult;
+      try {
+        result = await this.#transport.hostLive({
+          sessionId: this.sessionId,
+          ...(after === undefined ? {} : { afterLiveCheckpoint: after }),
+          ...(options.maxFrames === undefined ? {} : { maxFrames: options.maxFrames }),
+        });
+      } catch (error) {
+        // A host without a live primitive degrades to final-only; it never fails the turn.
+        if (hostFailureCode(error) === 'unsupported_capability') {
+          this.#liveSupported = false;
+          break;
+        }
+        throw error;
+      }
+      this.#applyFrames(result.frames);
+      if (result.nextLiveCheckpoint !== undefined) after = result.nextLiveCheckpoint;
+      if (!result.hasMore || result.nextLiveCheckpoint === undefined) break;
+    }
+    this.#afterLiveCheckpoint = after;
+    return {
+      status: { kind: 'ready' }, sessionId: this.sessionId, durable,
+      drafts: this.#draftsForView(), runningTools: [...this.#tools.values()].filter((t) => !this.#superseded(t)),
+    };
+  }
+
+  /**
+   * Submit one instruction. A single call only: a busy session is
+   * `session_busy` with no retry loop and no double send. Retrying a lost reply
+   * reuses the same request id (`options.requestId`) so it resolves the original
+   * admission; a deliberate second send omits it and gets a new id.
+   */
+  async submit(prompt: string, options: { requestId?: string } = {}): Promise<TurnOutcome> {
+    if (!prompt.trim()) throw new GatewayError('invalid_request', 'Enter an instruction');
+    const requestId = options.requestId ?? randomUUID();
+    const previous = this.#pending;
+    this.#pending = { requestId, prompt };
+    try {
+      const outcome = await this.#transport.submitTurn({ requestId, sessionId: this.sessionId, prompt });
+      if (isTerminal(outcome.state)) this.#pending = undefined;
+      return outcome;
+    } catch (error) {
+      // A pre-admission rejection never dispatched, so restore the previous
+      // recoverable request rather than letting it shadow a lost-reply pending.
+      if (rejectedBeforeAdmission(error)) this.#pending = previous;
+      throw error;
+    }
+  }
+
+  /** Resolve a lost submit reply by request id; never re-executes. */
+  async recoverTurn(): Promise<TurnOutcome | null> {
+    const pending = this.#pending;
+    if (pending === undefined) return null;
+    const result = await this.#transport.lookup({ requestId: pending.requestId });
+    if (result.kind === 'not_found') return null;
+    if (result.kind !== 'task' || result.record?.session_id !== this.sessionId) {
+      throw new GatewayError('invalid_request', 'Turn lookup did not match the pending request');
+    }
+    const record = result.record;
+    const state = String(record.state ?? record.outcome ?? '');
+    if (isTerminal(state)) this.#pending = undefined;
+    return {
+      task_id: String(record.task_id ?? ''),
+      attempt_id: typeof record.attempt_id === 'string' ? record.attempt_id : null,
+      state,
+    };
+  }
+
+  /** Cancel one matching attempt; requires host abort evidence. */
+  async cancel(attemptId: string, options: { requestId?: string } = {}): Promise<HostCancelResult> {
+    return await this.#transport.hostCancel({
+      sessionId: this.sessionId,
+      attemptId,
+      requestId: options.requestId ?? randomUUID(),
+    });
+  }
+
+  /** Expand one tool/artifact detail through the authorized, digest-verified path. */
+  async expandDetail(cursor: number): Promise<DetailView> {
+    const state = await this.#replica.read(this.sessionId);
+    const id = detailId(state?.entries.find((entry) => entry.session_cursor === cursor));
+    if (id === undefined) throw new ReplicaError('invalid_input', 'This row has no detail');
+    const pin = id.startsWith('sha256/') ? { sha256: id.slice('sha256/'.length) } : {};
+    return await this.#replica.detail(this.sessionId, { id, ...pin });
+  }
+
+  // ------------------------------------------------------------- internals
+
+  async #durable(): Promise<ConversationView> {
+    const state = await this.#replica.read(this.sessionId);
+    return state === null ? emptyView(this.sessionId) : presentConversation(state);
+  }
+
+  #discardTransient(): void {
+    this.#drafts.clear();
+    this.#tools.clear();
+    this.#settledAttempts.clear();
+    this.#durableToolCalls.clear();
+    this.#durableToolAttempts.clear();
+    this.#afterLiveCheckpoint = undefined;
+  }
+
+  /** Fold durable terminal records so late transients are dropped. */
+  async #reconcile(durable: ConversationView): Promise<void> {
+    void durable;
+    const state = await this.#replica.read(this.sessionId);
+    for (const entry of state?.entries ?? []) {
+      if (entry.attempt_id !== undefined && entry.event_kind === 'agent_output') {
+        this.#settledAttempts.add(entry.attempt_id);
+        this.#drafts.delete(entry.attempt_id);
+      }
+      if (entry.event_kind === 'tool_call') {
+        const payload = entry.payload;
+        const toolCallId = isRecordLike(payload) && typeof payload.tool_call_id === 'string'
+          ? payload.tool_call_id : undefined;
+        const status = isRecordLike(payload) && typeof payload.status === 'string' ? payload.status : undefined;
+        if (toolCallId !== undefined) {
+          this.#durableToolCalls.add(toolCallId);
+          this.#tools.delete(toolCallId);
+        }
+        if (entry.attempt_id !== undefined && status === 'completed') {
+          this.#durableToolAttempts.add(entry.attempt_id);
+        }
+      }
+    }
+  }
+
+  #applyFrames(frames: readonly HostLiveFrame[]): void {
+    for (const frame of frames) {
+      if (this.#settledAttempts.has(frame.attemptId)) continue; // durable final already won
+      if (frame.toolCallId !== undefined && this.#durableToolCalls.has(frame.toolCallId)) continue;
+      switch (frame.kind) {
+        case 'text_delta':
+        case 'thinking_delta': {
+          if (typeof frame.text !== 'string' || frame.text.length === 0) break;
+          const kind: 'agent' | 'reasoning' = frame.kind === 'thinking_delta' ? 'reasoning' : 'agent';
+          const current = this.#drafts.get(frame.attemptId);
+          this.#drafts.set(frame.attemptId, { kind, text: (current?.text ?? '') + frame.text });
+          break;
+        }
+        case 'tool_started':
+        case 'tool_updated': {
+          if (frame.toolCallId === undefined) break;
+          const existing = this.#tools.get(frame.toolCallId);
+          this.#tools.set(frame.toolCallId, {
+            toolCallId: frame.toolCallId,
+            attemptId: frame.attemptId,
+            status: 'running',
+            summary: frame.text ?? existing?.summary ?? 'Tool running',
+          });
+          break;
+        }
+        case 'tool_finished':
+          // Still unproven until the durable tool_call arrives; keep it running.
+          break;
+        case 'run_settled':
+          // Settlement is proven by the durable final, not by a transient frame.
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  #draftsForView(): readonly HostLiveDraft[] {
+    const drafts: HostLiveDraft[] = [];
+    for (const [attemptId, draft] of this.#drafts) {
+      if (draft.text.length === 0) continue;
+      drafts.push({ attemptId, kind: draft.kind, text: draft.text });
+    }
+    return drafts;
+  }
+
+  #superseded(tool: HostRunningTool): boolean {
+    return this.#durableToolCalls.has(tool.toolCallId) || this.#durableToolAttempts.has(tool.attemptId);
+  }
+}
+
+function isRecordLike(value: unknown): value is Record<string, JsonValue> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isTerminal(state: string): boolean {
+  return state === 'completed' || state === 'failed' || state === 'cancelled' || state === 'outcome_unknown';
+}
+
+/** Failures that prove the submit never dispatched, so no reply is owed. */
+function rejectedBeforeAdmission(error: unknown): boolean {
+  const code = hostFailureCode(error);
+  return code === 'session_busy' || code === 'busy' || code === 'grant_denied' || code === 'revoked'
+    || code === 'authentication' || code === 'unsupported_capability' || code === 'ingress_rejected'
+    || code === 'invalid_request' || code === 'closed' || code === 'backpressure' || code === 'payload_too_large';
+}
+
+/** Result of an open/create attempt: a distinct status and, on success, the conversation. */
+export interface HostOperationResult<T> {
+  readonly status: HostUiStatus;
+  readonly conversation?: HostConversation;
+  readonly detail?: T;
+}
+
+/**
+ * Discovery, catalog, and bind/create controller for host sessions.
+ *
+ * The controller never calls a gated operation when the capability was not
+ * negotiated, and it never falls back from `host_create_session` to
+ * `create_session`.
+ */
+export class HostSessionRequester {
+  readonly #transport: HostSessionTransport;
+  readonly #replica: SessionReplica;
+  readonly #enabled: boolean;
+  readonly #maxImportEntries: number | undefined;
+
+  constructor(transport: HostSessionTransport, replica: SessionReplica, options: HostSessionOptions = {}) {
+    this.#transport = transport;
+    this.#replica = replica;
+    this.#enabled = options.enabled ?? true;
+    this.#maxImportEntries = options.maxImportEntries;
+  }
+
+  /** True when the negotiated link actually selected host_session_v1. */
+  async capabilityNegotiated(): Promise<boolean> {
+    if (!this.#enabled) return false;
+    const session = await this.#transport.connect();
+    return session.capabilities.includes(GATEWAY_CAPABILITY_HOST_SESSION);
+  }
+
+  /** host_describe, gated on both the config flag and the negotiated selection. */
+  async describe(): Promise<HostDescribeState> {
+    if (!this.#enabled) return { status: { kind: 'unavailable' }, hosts: [] };
+    try {
+      const negotiated = await this.#transport.connect();
+      if (!negotiated.capabilities.includes(GATEWAY_CAPABILITY_HOST_SESSION)) {
+        return { status: { kind: 'unavailable' }, hosts: [] };
+      }
+      const result = await this.#transport.hostDescribe();
+      const status: HostUiStatus = result.hosts.length === 0 ? { kind: 'no_hosts' } : { kind: 'ready' };
+      return { status, hosts: result.hosts };
+    } catch (error) {
+      if (hostFailureCode(error) === 'unsupported_capability') {
+        return { status: { kind: 'unavailable' }, hosts: [] };
+      }
+      return { status: hostStatusForError(error, { operation: 'host_describe' }), hosts: [] };
+    }
+  }
+
+  /** host_catalog, grouped by workspace and never rendered as an empty list when gated off. */
+  async catalog(input: { hostRefs?: readonly string[]; workspaceIds?: readonly string[] } = {}): Promise<HostCatalogState> {
+    const described = await this.describe();
+    if (described.status.kind === 'unavailable') {
+      return { status: described.status, hosts: [], groups: [] };
+    }
+    if (described.status.kind !== 'ready' && described.status.kind !== 'no_hosts') {
+      return { status: described.status, hosts: described.hosts, groups: [] };
+    }
+    try {
+      const result = await this.#transport.hostCatalog(input);
+      return { status: { kind: 'ready' }, hosts: described.hosts, groups: groupCatalog(result) };
+    } catch (error) {
+      return { status: hostStatusForError(error, { operation: 'host_catalog' }), hosts: described.hosts, groups: [] };
+    }
+  }
+
+  /**
+   * Open (bind) an existing native session with a bounded import, honouring
+   * read versus continue authority. Returns a distinct status on denial.
+   */
+  async open(input: {
+    hostRef: string;
+    nativeSessionId: string;
+    mode: 'read' | 'continue';
+    workspaceId: string;
+    requestId?: string;
+    importAfter?: string;
+  }): Promise<HostOperationResult<HostBindResult>> {
+    const gate = await this.#gateHost(input.hostRef);
+    if (gate !== undefined) return { status: gate };
+    const requestId = input.requestId ?? randomUUID();
+    let importAfter = input.importAfter;
+    let last: HostBindResult | undefined;
+    for (let page = 0; page < MAX_IMPORT_PAGES; page += 1) {
+      try {
+        last = await this.#transport.hostBind({
+          requestId,
+          hostRef: input.hostRef,
+          nativeSessionId: input.nativeSessionId,
+          mode: input.mode,
+          ...(importAfter === undefined ? {} : { importAfter }),
+          ...(this.#maxImportEntries === undefined ? {} : { maxEntries: this.#maxImportEntries }),
+        });
+      } catch (error) {
+        return { status: hostStatusForError(error, { operation: 'host_bind' }) };
+      }
+      if (last.import === undefined || !last.import.hasMore) break;
+      const next = last.import.nextImportAfter;
+      if (next === undefined) {
+        return { status: { kind: 'error', code: 'invalid_request', message: 'host_bind reported has_more without a resume token' } };
+      }
+      if (next === importAfter) {
+        return { status: { kind: 'error', code: 'invalid_request', message: 'host_bind resume token did not advance' } };
+      }
+      importAfter = next;
+    }
+    if (last === undefined) {
+      return { status: { kind: 'error', code: 'invalid_request', message: 'host_bind produced no page' } };
+    }
+    const canRead = input.mode === 'read' || last.import !== undefined;
+    const conversation = new HostConversation({
+      sessionId: last.sessionId,
+      mode: input.mode,
+      workspaceId: input.workspaceId,
+      canRead,
+      liveSupported: true,
+      transport: this.#transport,
+      replica: this.#replica,
+    });
+    return { status: { kind: 'ready' }, conversation, detail: last };
+  }
+
+  /** host_create_session; never falls back to create_session for a native host. */
+  async create(input: {
+    hostRef: string;
+    workspaceId: string;
+    profileJson: string;
+    requestId?: string;
+  }): Promise<HostOperationResult<HostCreatedSession>> {
+    const gate = await this.#gateHost(input.hostRef);
+    if (gate !== undefined) return { status: gate };
+    const requestId = input.requestId ?? randomUUID();
+    let created: HostCreatedSession;
+    try {
+      created = await this.#transport.hostCreateSession({
+        requestId,
+        hostRef: input.hostRef,
+        workspaceId: input.workspaceId,
+        profileJson: input.profileJson,
+      });
+    } catch (error) {
+      return { status: hostStatusForError(error, { operation: 'host_create_session' }) };
+    }
+    const conversation = new HostConversation({
+      sessionId: created.sessionId,
+      mode: 'continue',
+      workspaceId: input.workspaceId,
+      canRead: true,
+      liveSupported: true,
+      transport: this.#transport,
+      replica: this.#replica,
+    });
+    return { status: { kind: 'ready' }, conversation, detail: created };
+  }
+
+  /**
+   * Gate a host before a bind/create: no capability means unavailable, a host
+   * that is gone is disabled, and a host that does not advertise the operation
+   * is unsupported. Nothing falls through to a guessed operation.
+   */
+  async #gateHost(hostRef: string): Promise<HostUiStatus | undefined> {
+    const described = await this.describe();
+    if (described.status.kind === 'unavailable') return described.status;
+    if (described.status.kind === 'no_hosts') return { kind: 'disabled', hostRef };
+    if (described.status.kind !== 'ready') return described.status;
+    if (!described.hosts.some((host) => host.hostRef === hostRef)) return { kind: 'disabled', hostRef };
+    return undefined;
+  }
+}
+
+/** Group a raw catalog by authorized workspace, keeping unregistered rows separate. */
+export function groupCatalog(result: HostCatalogResult): readonly HostCatalogGroup[] {
+  const groups: HostCatalogGroup[] = result.workspaces.map((workspace) => ({
+    workspaceId: workspace.workspaceId,
+    title: workspace.title,
+    canRead: workspace.canRead,
+    canContinue: workspace.canContinue,
+    canCreate: workspace.canCreate,
+    sessions: result.sessions.filter((session) => session.workspaceId === workspace.workspaceId),
+  }));
+  const known = new Set(result.workspaces.map((workspace) => workspace.workspaceId));
+  const orphans = result.sessions.filter((session) => !known.has(session.workspaceId));
+  if (orphans.length > 0) {
+    groups.push({
+      workspaceId: UNREGISTERED_WORKSPACE,
+      title: 'Other conversations',
+      canRead: false,
+      canContinue: false,
+      canCreate: false,
+      sessions: orphans,
+    });
+  }
+  return groups;
+}
+
+/** True when a published authority triple allows at least one of read/continue/create. */
+export function anyAuthority(group: { canRead: boolean; canContinue: boolean; canCreate: boolean }): boolean {
+  return group.canRead || group.canContinue || group.canCreate;
+}
+
+export { hasMore };
