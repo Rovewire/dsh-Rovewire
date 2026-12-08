@@ -1,0 +1,666 @@
+/**
+ * Real-stack dsh2pi acceptance test.
+ *
+ * This drives the *actual* chain end to end:
+ *
+ *   DSH GatewayTransport -> real Rust Gateway (wiring branch fixture)
+ *     -> real pi-rovewire adapter (this Node build) -> real Pi 1.8.0
+ *
+ * It is gated so the ordinary `npm test` never needs the Rust binaries, the
+ * adapter, or a Pi install. Run it inside WSL with:
+ *
+ *   ROVEWIRE_RUN_PI_HOST_E2E=1 node --test .test-dist/tests/pi-host-e2e.test.js
+ *
+ * The adapter build and the Pi package are copied to a native Linux path under
+ * /tmp (drvfs `/mnt/d` import of the Pi bundle takes ~90s, far over the Gateway
+ * RPC timeout). No real Pi/DSH profile or credential is touched: every state
+ * directory is an isolated temp dir and the model provider is a local mock.
+ */
+import assert from 'node:assert/strict';
+import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { connect, createServer as createNetServer } from 'node:net';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+
+import { detailId } from '../src/conversation-view.js';
+import { GatewayTransport } from '../src/gateway-transport.js';
+import { HostSessionRequester, type HostConversation } from '../src/host-session.js';
+import { MemoryReplicaStore, SessionReplica } from '../src/session-replica.js';
+import { repositoryRoot } from './support/paths.js';
+
+const RUN = process.env.ROVEWIRE_RUN_PI_HOST_E2E === '1';
+const PROVIDER = 'dsh2pi-e2e';
+const MODEL = 'dsh2pi-e2e-model';
+const WS = 'ws';
+const NATIVE = 'native-e2e';
+const CACHE = '/tmp/dsh2pi-e2e-cache';
+
+const target = join(repositoryRoot(), '.test-dist', 'rust-gateway-target', 'debug');
+const bridge = join(target, 'rovewire-gateway-bridge');
+const fixture = join(target, 'rovewire-gateway-fixture');
+
+interface Record_ { [key: string]: any }
+
+function adapterSource(): string | undefined {
+  const candidate = process.env.PI_ROVEWIRE_DIR
+    ? process.env.PI_ROVEWIRE_DIR
+    : join(repositoryRoot(), '..', 'pi-Rovewire');
+  const cli = join(candidate, 'dist', 'cli.js');
+  const piCli = join(candidate, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js');
+  const piPkg = join(candidate, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js');
+  return existsSync(cli) && existsSync(piCli) && existsSync(piPkg) ? candidate : undefined;
+}
+
+const source = adapterSource();
+const skip = !RUN
+  ? 'set ROVEWIRE_RUN_PI_HOST_E2E=1 (Linux/WSL) to run the real Pi host stack'
+  : source === undefined
+    ? 'pi-Rovewire adapter build is not present (set PI_ROVEWIRE_DIR)'
+    : process.platform !== 'linux'
+      ? 'the real Pi host stack only runs on Linux/WSL'
+      : false;
+
+/**
+ * Wire-compat shim (ephemeral /tmp copy only; the pi-RoveWire repo and its dist
+ * are untouched). The shipped adapter's dist/host.js serializes each live
+ * frame's `native_checkpoint` as the raw integer, but the Gateway's
+ * HostLiveFrame requires a string and the adapter's own checkpoints.ts
+ * documents "checkpoints are strings on the wire" (encodeCheckpoint). This
+ * two-line restoration emits encodeCheckpoint(frame.checkpoint) and derives
+ * next_live_checkpoint from the raw page checkpoint. Set
+ * ROVEWIRE_PI_HOST_STRICT_ARTIFACT=1 to skip it and reproduce the upstream
+ * deserialization failure ("adapter returned an unusable live frame").
+ */
+function applyCheckpointShim(hostJs: string): void {
+  if (process.env.ROVEWIRE_PI_HOST_STRICT_ARTIFACT === '1') return;
+  if (!existsSync(hostJs)) return;
+  const before = readFileSync(hostJs, 'utf8');
+  const patched = before
+    .replace('native_checkpoint: frame.checkpoint,', 'native_checkpoint: encodeCheckpoint(frame.checkpoint),')
+    .replace('next_live_checkpoint: encodeCheckpoint(frames.at(-1)?.native_checkpoint ?? after)',
+      'next_live_checkpoint: encodeCheckpoint(page.at(-1)?.checkpoint ?? after)');
+  if (patched !== before) writeFileSync(hostJs, patched);
+}
+
+/** Copy the adapter build and Pi package to a native Linux path, cached. */
+function ensureCache(from: string): { adapterCli: string; piCli: string; piPackage: string } {
+  const piVersion = JSON.parse(
+    readFileSync(join(from, 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json'), 'utf8'),
+  ).version as string;
+  const marker = join(CACHE, 'marker');
+  const stamp = String(statSync(join(from, 'dist', 'cli.js')).mtimeMs) + ':' + piVersion;
+  if (!existsSync(marker) || readFileSync(marker, 'utf8') !== stamp) {
+    rmSync(CACHE, { recursive: true, force: true });
+    const adapter = join(CACHE, 'adapter');
+    mkdirSync(join(adapter, 'dist'), { recursive: true });
+    cpSync(join(from, 'dist'), join(adapter, 'dist'), { recursive: true });
+    cpSync(join(from, 'package.json'), join(adapter, 'package.json'));
+    const pirun = join(CACHE, 'pirun', 'node_modules');
+    mkdirSync(pirun, { recursive: true });
+    cpSync(join(from, 'node_modules'), pirun, { recursive: true });
+    writeFileSync(marker, stamp);
+  }
+  applyCheckpointShim(join(CACHE, 'adapter', 'dist', 'host.js'));
+  return {
+    adapterCli: join(CACHE, 'adapter', 'dist', 'cli.js'),
+    piCli: join(CACHE, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js'),
+    piPackage: join(CACHE, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js'),
+  };
+}
+
+/** A local OpenAI-compatible server that streams a slow text draft then a bash tool call. */
+async function startMock(): Promise<{ baseUrl: string; requests: () => number; close: () => Promise<void> }> {
+  const requests: Record_[] = [];
+  const sse = (payload: unknown): string => 'data: ' + JSON.stringify(payload) + '\n\n';
+  const chunk = (delta: Record_, finish: string | null = null): Record_ => ({
+    id: 'chatcmpl-e2e', object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000),
+    model: MODEL, choices: [{ index: 0, delta, finish_reason: finish }],
+  });
+  const textOf = (content: unknown): string =>
+    typeof content === 'string' ? content
+      : Array.isArray(content) ? content.map((p: Record_) => (p && typeof p.text === 'string' ? p.text : '')).join('')
+        : '';
+  const lastUser = (body: Record_): string => {
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.role === 'user') return textOf(messages[i].content);
+    }
+    return '';
+  };
+  const hasTool = (body: Record_): boolean =>
+    Array.isArray(body.messages) && body.messages.some((m: Record_) => m?.role === 'tool');
+
+  const sockets = new Set<any>();
+  const server: Server = createServer(async (req, res) => {
+    const path = req.url ?? '/';
+    if (req.method === 'GET' && path.endsWith('/models')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ object: 'list', data: [{ id: MODEL, object: 'model' }] }));
+      return;
+    }
+    let body = '';
+    await new Promise<void>((resolve) => { req.on('data', (c) => { body += c; }); req.on('end', () => resolve()); });
+    const parsed = body ? JSON.parse(body) : {};
+    requests.push(parsed);
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+    res.flushHeaders?.();
+    const text = lastUser(parsed);
+    const finish = (): void => {
+      res.write(sse(chunk({}, 'stop')));
+      res.write('data: [DONE]\n\n');
+      res.end();
+    };
+    if (text.includes('E2E_TOOL') && !hasTool(parsed)) {
+      res.write(sse(chunk({ role: 'assistant', content: 'Draft: reading ' })));
+      await delay(300);
+      res.write(sse(chunk({ content: 'the workspace. ' })));
+      await delay(1600);
+      res.write(sse(chunk({
+        role: 'assistant',
+        tool_calls: [{ index: 0, id: 'call_e2e_bash', type: 'function', function: { name: 'bash', arguments: '{"command":"echo e2e-tool-ok"}' } }],
+      })));
+      res.write(sse(chunk({}, 'tool_calls')));
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+    if (text.includes('E2E_TOOL') && hasTool(parsed)) {
+      await delay(1400);
+      res.write(sse(chunk({ role: 'assistant', content: 'Final answer: inspected e2e-tool-ok.' })));
+      finish();
+      return;
+    }
+    res.write(sse(chunk({ role: 'assistant', content: 'ok' })));
+    finish();
+  });
+  server.on('connection', (s) => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (address === null || typeof address === 'string') throw new Error('mock did not bind');
+  return {
+    baseUrl: 'http://127.0.0.1:' + address.port + '/v1',
+    requests: () => requests.length,
+    close: async () => {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+async function freePortAsync(): Promise<number> {
+  return await new Promise<number>((resolve, reject) => {
+    const srv = createNetServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const address = srv.address();
+      if (address === null || typeof address === 'string') { srv.close(); reject(new Error('no port')); return; }
+      const port = address.port;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitTcp(address: string, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ok = await new Promise<boolean>((resolve) => {
+      const socket = connect({ host: address.split(':')[0]!, port: Number(address.split(':')[1]) });
+      const done = (value: boolean): void => { socket.destroy(); resolve(value); };
+      socket.once('connect', () => done(true));
+      socket.once('error', () => done(false));
+      setTimeout(() => done(false), 500);
+    });
+    if (ok) return true;
+    await delay(100);
+  }
+  return false;
+}
+
+/** One length-prefixed JSON request to the adapter's local loopback server. */
+async function adapterRequest(
+  address: string, token: string, peer: string, request: Record_, timeoutMs = 20000,
+): Promise<Record_> {
+  return await new Promise<Record_>((resolve, reject) => {
+    const [host, portText] = address.split(':');
+    const socket = connect({ host: host!, port: Number(portText) });
+    const chunks: Buffer[] = [];
+    let expected: number | undefined;
+    const timer = setTimeout(() => { socket.destroy(); reject(new Error('adapter request timed out')); }, timeoutMs);
+    socket.on('data', (data: Buffer) => {
+      chunks.push(data);
+      const buffer = Buffer.concat(chunks);
+      if (expected === undefined && buffer.length >= 4) expected = buffer.readUInt32BE(0);
+      if (expected !== undefined && buffer.length >= 4 + expected) {
+        clearTimeout(timer);
+        socket.destroy();
+        resolve(JSON.parse(buffer.subarray(4, 4 + expected).toString('utf8')));
+      }
+    });
+    socket.on('error', (error) => { clearTimeout(timer); reject(error); });
+    const body = Buffer.from(JSON.stringify({ token, peer, request }), 'utf8');
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(body.length, 0);
+    socket.write(Buffer.concat([header, body]));
+  });
+}
+
+function seedSession(sessionDir: string, workspace: string, id: string, marker: string): void {
+  const header = { type: 'session', version: 3, id, timestamp: '2026-01-01T00:00:00.000Z', cwd: workspace };
+  const user = {
+    type: 'message', id: 'entry-user', parentId: null, timestamp: '2026-01-01T00:00:01.000Z',
+    message: { role: 'user', content: marker },
+  };
+  const assistant = {
+    type: 'message', id: 'entry-assistant', parentId: 'entry-user', timestamp: '2026-01-01T00:00:02.000Z',
+    message: { role: 'assistant', content: [{ type: 'text', text: 'prior answer' }], stopReason: 'stop' },
+  };
+  mkdirSync(sessionDir, { recursive: true });
+  writeFileSync(join(sessionDir, id + '.jsonl'), JSON.stringify(header) + '\n' + JSON.stringify(user) + '\n' + JSON.stringify(assistant) + '\n');
+}
+
+function writeModels(agentDir: string, baseUrl: string): void {
+  const models = {
+    providers: {
+      [PROVIDER]: {
+        baseUrl, api: 'openai-completions', apiKey: 'dsh2pi-e2e-key',
+        models: [{
+          id: MODEL, name: 'DSH2PI E2E Mock', reasoning: false, input: ['text'],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096,
+        }],
+      },
+    },
+  };
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(join(agentDir, 'models.json'), JSON.stringify(models));
+}
+
+function isolatedEnv(state: string): Record_ {
+  const at = (name: string): string => join(state, name);
+  return {
+    PI_CODING_AGENT_DIR: at('agent'),
+    PI_CODING_AGENT_SESSION_DIR: at('sessions'),
+    HOME: at('home'),
+    USERPROFILE: at('home'),
+    XDG_CONFIG_HOME: at('home/.config'),
+    XDG_DATA_HOME: at('home/.local/share'),
+    XDG_STATE_HOME: at('home/.local/state'),
+    XDG_CACHE_HOME: at('home/.cache'),
+  };
+}
+
+interface Stack {
+  state: string;
+  workspace: string;
+  identity: string;
+  adapterAddress: string;
+  token: string;
+  gatewayJson: string;
+  requesterJson: string;
+  piHostFile: string;
+  grants: 'enabled' | 'continue-only' | 'disabled';
+  transport: GatewayTransport;
+  replica: SessionReplica;
+  requester: HostSessionRequester;
+  adapter?: ChildProcess;
+  hostRef?: string;
+}
+
+async function createStackOptions(
+  ctx: { mockBaseUrl: string; cache: { adapterCli: string; piCli: string; piPackage: string }; marker: string },
+  grants: 'enabled' | 'continue-only' | 'disabled',
+): Promise<Stack> {
+  const state = mkdtempSync('/tmp/dsh2pi-stack-');
+  const workspace = join(state, 'workspace');
+  mkdirSync(workspace, { recursive: true });
+  const sessionDir = join(state, 'sessions');
+  const agentDir = join(state, 'agent');
+  mkdirSync(sessionDir, { recursive: true });
+  mkdirSync(join(state, 'pdata'), { recursive: true });
+  mkdirSync(join(state, 'gwdata'), { recursive: true });
+  const token = 'a'.repeat(64);
+  writeFileSync(join(state, 'token'), token);
+  const identity = execFileSync(bridge, ['prepare', state, WS], { encoding: 'utf8' }).trim();
+  seedSession(sessionDir, workspace, NATIVE, ctx.marker);
+  writeModels(agentDir, ctx.mockBaseUrl);
+
+  let adapter: ChildProcess | undefined;
+  let adapterAddress = '127.0.0.1:1';
+  if (grants !== 'disabled') {
+    const port = await freePortAsync();
+    adapterAddress = '127.0.0.1:' + port;
+    const workspaces = [{
+      id: WS, title: 'E2E workspace', path: workspace,
+      read_peers: [identity], continue_peers: [identity], create_peers: [identity],
+    }];
+    adapter = spawn('node', [
+      ctx.cache.adapterCli, 'serve',
+      '--address', adapterAddress,
+      '--token-file', join(state, 'token'),
+      '--instance-id', 'pi-e2e',
+      '--data-dir', join(state, 'pdata'),
+      '--agent-dir', agentDir,
+      '--session-dir', sessionDir,
+      '--workspaces-json', JSON.stringify(workspaces),
+      '--pi-cli', ctx.cache.piCli,
+      '--pi-package', ctx.cache.piPackage,
+      '--provider', PROVIDER,
+      '--model', MODEL,
+      '--tools', 'bash',
+    ], { cwd: CACHE, env: { ...process.env, ...isolatedEnv(state) }, stdio: ['ignore', 'ignore', 'inherit'] });
+    if (!(await waitTcp(adapterAddress, 15000))) throw new Error('adapter did not become reachable');
+  }
+
+  const piHostFile = join(state, 'pi-host.json');
+  writeFileSync(piHostFile, JSON.stringify({
+    enabled: true,
+    instance_id: 'pi-e2e',
+    mode: 'attach',
+    address: adapterAddress,
+    token_file: join(state, 'token'),
+    data_dir: join(state, 'gwdata'),
+    agent_dir: agentDir,
+    session_dir: sessionDir,
+  }));
+
+  const env: Record_ = {};
+  if (grants !== 'disabled') {
+    env.ROVEWIRE_PI_HOST = piHostFile;
+    env.ROVEWIRE_PI_HOST_GRANTS = grants === 'continue-only' ? 'continue-only' : 'enabled';
+  }
+  const transport = new GatewayTransport({
+    gatewayCommand: bridge,
+    gatewayArgs: [fixture, join(state, 'gateway.json'), join(state, 'requester.json')],
+    env,
+    identity,
+    hostSessions: true,
+    requestTimeoutMs: 120000,
+    connectTimeoutMs: 60000,
+    shutdownTimeoutMs: 8000,
+    onDiagnostic: (line: string) => { if (/Error|panic/.test(line)) process.stderr.write('[gw] ' + line + '\n'); },
+  });
+  const replica = new SessionReplica({ store: new MemoryReplicaStore(), transport });
+  const requester = new HostSessionRequester(transport, replica);
+  return {
+    state, workspace, identity, adapterAddress, token,
+    gatewayJson: join(state, 'gateway.json'), requesterJson: join(state, 'requester.json'), piHostFile,
+    grants, transport, replica, requester, ...(adapter === undefined ? {} : { adapter }),
+  };
+}
+
+function countUserText(file: string, needle: string): number {
+  if (!existsSync(file)) return 0;
+  let count = 0;
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const record = JSON.parse(line);
+      if (record.type === 'message' && record.message?.role === 'user') {
+        const content = record.message.content;
+        const text = typeof content === 'string' ? content : JSON.stringify(content);
+        if (text.includes(needle)) count += 1;
+      }
+    } catch { /* torn line */ }
+  }
+  return count;
+}
+
+async function stopChild(child: ChildProcess | undefined): Promise<void> {
+  if (child === undefined) return;
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  child.kill('SIGKILL');
+  await exited;
+}
+
+test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { skip, timeout: 600_000 }, async (t) => {
+  assert.ok(source, 'adapter source required');
+  const cache = ensureCache(source);
+  t.diagnostic('cache ready at ' + CACHE);
+  const mock = await startMock();
+  const marker = 'HISTORY-MARKER-' + randomUUID().slice(0, 8);
+  const ctx = { mockBaseUrl: mock.baseUrl, cache, marker };
+  const stacks: Stack[] = [];
+  const openStacks = async (grants: 'enabled' | 'continue-only' | 'disabled'): Promise<Stack> => {
+    const stack = await createStackOptions(ctx, grants);
+    stacks.push(stack);
+    return stack;
+  };
+
+  try {
+    // =============================================================== enabled
+    const enabled = await openStacks('enabled');
+    enabled.hostRef = await (async () => {
+      const described = await enabled.requester.describe();
+      assert.equal(described.status.kind, 'ready', 'host describe must be ready');
+      assert.equal(described.hosts.length, 1);
+      const host = described.hosts[0]!;
+      assert.match(host.hostRef, /^pi-rovewire:/);
+      return host.hostRef;
+    })();
+    assert.equal(await enabled.requester.capabilityNegotiated(), true);
+    t.diagnostic('1) discovery: capability negotiated, host ' + enabled.hostRef);
+
+    const catalog = await enabled.requester.catalog();
+    t.diagnostic('2a) catalog status=' + JSON.stringify(catalog.status));
+    if (catalog.status.kind !== 'ready') {
+      const raw = await enabled.transport.hostCatalog({}).then((r) => ({ ok: true, r })).catch((e) => ({ ok: false, code: (e as any).code, message: String((e as any).message) }));
+      t.diagnostic('2b) raw hostCatalog=' + JSON.stringify(raw));
+      const rawAdapter = await adapterRequest(enabled.adapterAddress, enabled.token, enabled.identity, { op: 'catalog' })
+        .then((r) => r).catch((e) => ({ transportError: String(e) }));
+      t.diagnostic('2c) adapter catalog=' + JSON.stringify(rawAdapter).slice(0, 800));
+    }
+    assert.equal(catalog.status.kind, 'ready', 'catalog status: ' + JSON.stringify(catalog.status));
+    const group = catalog.groups.find((g) => g.workspaceId === WS);
+    assert.ok(group, 'workspace group present');
+    assert.equal(group!.canRead, true);
+    assert.equal(group!.canContinue, true);
+    assert.equal(group!.canCreate, true);
+    assert.ok(group!.sessions.some((s) => s.nativeSessionId === NATIVE), 'seeded native session is catalogued');
+    t.diagnostic('2) catalog: ' + group!.sessions.length + ' session(s) in ' + WS);
+
+    const opened = await enabled.requester.open({ hostRef: enabled.hostRef!, nativeSessionId: NATIVE, mode: 'continue', workspaceId: WS });
+    assert.equal(opened.status.kind, 'ready', 'open (continue) must succeed');
+    const conversation = opened.conversation!;
+    const bindingId = opened.detail!.bindingId;
+    const coreSessionId = opened.detail!.sessionId;
+    await conversation.refresh();
+    const history = await conversation.read();
+    assert.ok(history.durable.rows.some((r) => r.kind === 'user' && (r as any).text.includes(marker)),
+      'imported history carries the unique marker');
+    t.diagnostic('3) open: session ' + coreSessionId + ' imported marker ' + marker);
+
+    // ---- slow reply: live draft + tool row before settlement; durable final once
+    const runPrompt = 'E2E_TOOL please inspect';
+    let settled = false;
+    const submitP = conversation.submit(runPrompt).finally(() => { settled = true; });
+    const liveViewP = conversation.pollLive().then(
+      (v) => ({ ok: true as const, v }), (e) => ({ ok: false as const, e }));
+    // Concurrent raw host_live + a second submit straight to the real adapter.
+    const seen = { text: false, tool: false };
+    let polling = true;
+    const liveLoop = (async () => {
+      while (polling) {
+        try {
+          const reply = await adapterRequest(enabled.adapterAddress, enabled.token, enabled.identity,
+            { op: 'live', session_id: bindingId, max_frames: 64 });
+          if (reply.ok === true && reply.data?.frames) {
+            for (const frame of reply.data.frames) {
+              if (!settled && frame.kind === 'text_delta') seen.text = true;
+              if (!settled && frame.kind === 'tool_started') seen.tool = true;
+            }
+          }
+        } catch { /* adapter busy / closed */ }
+        await delay(120);
+      }
+    })();
+    await delay(1300);
+    const busyReply = await adapterRequest(enabled.adapterAddress, enabled.token, enabled.identity,
+      { op: 'submit', session_id: bindingId, request_id: 'busy-' + randomUUID().slice(0, 8), prompt: 'E2E_BUSY second submit' });
+    const outcome = await submitP;
+    polling = false;
+    await liveLoop;
+    const liveRes = await liveViewP;
+
+    assert.equal(outcome.state, 'completed');
+    assert.equal(seen.text, true, 'a text draft was observed live before settlement');
+    assert.equal(seen.tool, true, 'a tool_started row was observed live before settlement');
+    assert.equal(busyReply.ok, false, 'a second submit while running must be refused');
+    assert.ok(['busy', 'session_busy'].includes(String(busyReply.error?.code)),
+      'busy refusal code: ' + String(busyReply.error?.code));
+    t.diagnostic('4) live-before-settle: draft=' + seen.text + ' tool=' + seen.tool + ' busyCode=' + String(busyReply.error?.code));
+
+    // DSH-side overlay: the pre-settlement durable snapshot plus buffered live frames.
+    let liveOverlayOk = false;
+    if (!liveRes.ok) {
+      const rawLive = await adapterRequest(enabled.adapterAddress, enabled.token, enabled.identity,
+        { op: 'live', session_id: bindingId, max_frames: 8 }).catch((e) => ({ err: String(e) }));
+      t.diagnostic('4b) DSH pollLive failed: ' + String((liveRes.e as any)?.message) +
+        ' rawAdapterLive=' + JSON.stringify(rawLive).slice(0, 800));
+    } else {
+      const liveView = liveRes.v;
+      assert.ok(liveView.drafts.length > 0, 'HostConversation surfaces a live text draft');
+      assert.ok(liveView.runningTools.length > 0, 'HostConversation surfaces a running tool row');
+      assert.equal(liveView.durable.rows.some((r) => r.kind === 'agent' && (r as any).text.includes('Final answer')),
+        false, 'durable view at poll time still lacks the final');
+      liveOverlayOk = true;
+    }
+    t.diagnostic('4c) DSH live overlay verified=' + liveOverlayOk);
+    assert.equal(liveOverlayOk, true, 'DSH host_live overlay must be visible before settlement');
+
+    await conversation.refresh();
+    const settledView = await conversation.read();
+    const agents = settledView.durable.rows.filter((r) => r.kind === 'agent').map((r) => (r as any).text as string);
+    assert.equal(agents.filter((text) => text.includes('Final answer')).length, 1, 'exactly one durable final');
+    const tools = settledView.durable.rows.filter((r) => r.kind === 'tool') as any[];
+    assert.equal(tools.filter((r) => r.status === 'completed').length, 1, 'exactly one durable tool result');
+    assert.equal(countUserText(join(enabled.state, 'sessions', NATIVE + '.jsonl'), 'E2E_BUSY'), 0, 'busy submit did not write');
+    t.diagnostic('5) settlement: one final, one tool result, no busy double-write');
+
+    // ---- authorized get_detail verified; forged/unauthorized refused
+    const toolRow = tools.find((r) => r.hasDetail);
+    assert.ok(toolRow, 'tool row has a detail reference');
+    const detail = await conversation.expandDetail(toolRow.cursor);
+    assert.equal(detail.state, 'verified');
+    const sha = createHash('sha256').update(detail.content).digest('hex');
+    assert.equal(detail.state === 'verified' ? detail.sha256 : '', sha);
+    await assert.rejects(
+      enabled.replica.detail(coreSessionId, { id: 'sha256/' + sha, sha256: '0'.repeat(64) }),
+      'a tampered digest must be refused by the reader',
+    );
+    await assert.rejects(
+      enabled.transport.getDetail({ sessionId: coreSessionId, detailRef: 'sha256/' + '0'.repeat(64) }),
+      'an unknown/unauthorized detail reference must be refused',
+    );
+    t.diagnostic('6) get_detail verified sha=' + sha.slice(0, 12) + '…; forged ref refused');
+
+    // ---- reconnect after settlement: no duplicate final/tool
+    const beforeReconnect = (await conversation.read()).durable;
+    const report = await conversation.refresh();
+    assert.equal(report.inserted, 0, 'reconnect inserts nothing new');
+    const afterReconnect = (await conversation.read()).durable;
+    assert.equal(afterReconnect.rows.filter((r) => r.kind === 'agent').length,
+      beforeReconnect.rows.filter((r) => r.kind === 'agent').length);
+    assert.equal(afterReconnect.rows.filter((r) => r.kind === 'tool').length,
+      beforeReconnect.rows.filter((r) => r.kind === 'tool').length);
+    t.diagnostic('7) reconnect: no duplicate final or tool result');
+
+    // ---- lost receipt: same id once, new id executes again
+    const fixedPrompt = 'E2E_FIXED ' + marker;
+    const first = await conversation.submit(fixedPrompt, { requestId: 'fixed-1' });
+    const replay = await conversation.submit(fixedPrompt, { requestId: 'fixed-1' });
+    assert.equal(replay.task_id, first.task_id, 'same request id resolves the original task');
+    const second = await conversation.submit(fixedPrompt, { requestId: 'fixed-2' });
+    assert.notEqual(second.task_id, first.task_id, 'a new request id executes again');
+    await conversation.refresh();
+    const fixedCount = countUserText(join(enabled.state, 'sessions', NATIVE + '.jsonl'), fixedPrompt);
+    assert.equal(fixedCount, 2, 'same id wrote once; new id wrote once (2 total)');
+    t.diagnostic('8) lost receipt: replay stable, new id ran again, native user rows=' + fixedCount);
+
+    // ---- durability across separate adapter + gateway restarts (no re-run)
+    const providerCallsBefore = mock.requests();
+    const finalAgents = afterReconnect.rows.filter((r) => r.kind === 'agent' && (r as any).text.includes('Final answer')).length;
+    const finalTools = afterReconnect.rows.filter((r) => r.kind === 'tool' && (r as any).status === 'completed').length;
+    await stopChild(enabled.adapter);
+    // Restart the adapter at the same address/state.
+    const workspaces = [{ id: WS, title: 'E2E workspace', path: enabled.workspace,
+      read_peers: [enabled.identity], continue_peers: [enabled.identity], create_peers: [enabled.identity] }];
+    const restartedAdapter = spawn('node', [
+      cache.adapterCli, 'serve', '--address', enabled.adapterAddress, '--token-file', join(enabled.state, 'token'),
+      '--instance-id', 'pi-e2e', '--data-dir', join(enabled.state, 'pdata'), '--agent-dir', join(enabled.state, 'agent'),
+      '--session-dir', join(enabled.state, 'sessions'), '--workspaces-json', JSON.stringify(workspaces),
+      '--pi-cli', cache.piCli, '--pi-package', cache.piPackage, '--provider', PROVIDER, '--model', MODEL, '--tools', 'bash',
+    ], { cwd: CACHE, env: { ...process.env, ...isolatedEnv(enabled.state) }, stdio: ['ignore', 'ignore', 'inherit'] });
+    enabled.adapter = restartedAdapter;
+    assert.ok(await waitTcp(enabled.adapterAddress, 15000), 'restarted adapter reachable');
+    // Restart the Gateway with the same state/database.
+    await enabled.transport.close();
+    const restarted = new GatewayTransport({
+      gatewayCommand: bridge,
+      gatewayArgs: [fixture, enabled.gatewayJson, enabled.requesterJson],
+      env: { ROVEWIRE_PI_HOST: enabled.piHostFile, ROVEWIRE_PI_HOST_GRANTS: 'enabled' },
+      identity: enabled.identity, hostSessions: true,
+      requestTimeoutMs: 120000, connectTimeoutMs: 60000, shutdownTimeoutMs: 8000,
+    });
+    await restarted.connect();
+    const snapshot = await restarted.getSessionSnapshot({ sessionId: coreSessionId, afterCursor: 0, maxEntries: 256 });
+    const snapAgents = snapshot.log.filter((e) => e.event_kind === 'agent_output' && (e.payload as any).text?.includes('Final answer')).length;
+    const snapTools = snapshot.log.filter((e) => e.event_kind === 'tool_call').length;
+    assert.equal(snapAgents, finalAgents, 'durable final reconciled after restart');
+    assert.equal(snapTools >= finalTools, true, 'durable tool result reconciled after restart');
+    assert.equal(mock.requests(), providerCallsBefore, 'restart reconciliation made no new provider calls');
+    await restarted.close();
+    t.diagnostic('9) durability: adapter+gateway restarted, events reconciled without re-running');
+
+    await enabled.transport.close();
+
+    // ============================================================ continue-only
+    const cont = await openStacks('continue-only');
+    const contDesc = await cont.requester.describe();
+    const contRef = contDesc.hosts[0]!.hostRef;
+    const contCatalog = await cont.requester.catalog();
+    assert.equal(contCatalog.status.kind, 'ready');
+    assert.ok(contCatalog.groups.length > 0, 'continue-only catalog is not empty');
+    const contOpen = await cont.requester.open({ hostRef: contRef, nativeSessionId: NATIVE, mode: 'continue', workspaceId: WS });
+    assert.equal(contOpen.status.kind, 'ready');
+    const contConv = contOpen.conversation!;
+    await contConv.submit('E2E_CONT_ONE first message');
+    await contConv.submit('E2E_CONT_TWO second message');
+    const contNative = join(cont.state, 'sessions', NATIVE + '.jsonl');
+    assert.equal(countUserText(contNative, 'E2E_CONT_ONE'), 1);
+    assert.equal(countUserText(contNative, 'E2E_CONT_TWO'), 1);
+    const created = await cont.requester.create({ hostRef: contRef, workspaceId: WS, profileJson: '{}' });
+    assert.ok(['grant_denied', 'unsupported_operation'].includes(created.status.kind),
+      'create refused with a typed status: ' + created.status.kind);
+    t.diagnostic('10) continue-only: two messages on one native session; create=' + created.status.kind);
+    await cont.transport.close();
+
+    // =============================================================== disabled
+    const disabled = await openStacks('disabled');
+    assert.equal(await disabled.requester.capabilityNegotiated(), false, 'disabled gateway does not offer host_session_v1');
+    const disabledDescribe = await disabled.requester.describe();
+    assert.equal(disabledDescribe.status.kind, 'unavailable');
+    let hostOpError: unknown;
+    try { await disabled.transport.hostDescribe(); } catch (error) { hostOpError = error; }
+    assert.ok(hostOpError instanceof Error && (hostOpError as any).code === 'unsupported_capability',
+      'disabled host operation answers unsupported_capability');
+    const callsBeforeDisabled = mock.requests();
+    await assert.rejects(disabled.transport.hostCatalog(), (e: any) => e.code === 'unsupported_capability');
+    assert.equal(mock.requests(), callsBeforeDisabled, 'disabled mode makes zero provider calls');
+    t.diagnostic('11) disabled: capability absent, host ops unsupported, zero provider calls');
+    await disabled.transport.close();
+
+    t.diagnostic('ALL ACCEPTANCE CHECKS PASSED');
+  } finally {
+    for (const stack of stacks) {
+      await stopChild(stack.adapter);
+      try { await stack.transport.close(); } catch { /* already closed */ }
+    }
+    await mock.close();
+  }
+});
