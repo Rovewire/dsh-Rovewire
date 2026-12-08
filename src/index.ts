@@ -27,6 +27,7 @@ import { FileRemoteUiSettingsStore, MemoryRemoteUiSettingsStore } from './remote
 import { registerRemoteUiRoutes, type RemoteUiWebServer } from './web-host.js';
 import { DshRequesterUi } from './dsh-requester.js';
 import { HostSessionRequester } from './host-session.js';
+import { HostSessionRequesterUi } from './host-session-ui.js';
 import { RemoteLifecycleGate } from './remote-lifecycle.js';
 import {
   authorizeWorkspace, type AgentPermissionPreset, type RemoteDevice, type WorkspaceExposure, type WorkspacePolicyHost,
@@ -48,6 +49,7 @@ export * from './gateway-transport.js';
 export * from './session-replica.js';
 export * from './session-catalog.js';
 export * from './host-session.js';
+export * from './host-session-ui.js';
 export * from './remote-ui.js';
 export * from './remote-ui-settings.js';
 export * from './web-host.js';
@@ -461,7 +463,9 @@ function install(ctx: Context, config: Config | undefined, host?: RovewireHostAd
     if (server === undefined || bridge === null || settings === null) return;
     const dsh = service.config.remoteDshSessions && service.gateway !== null
       ? new DshRequesterUi(service.gateway, service.config.device, settings) : undefined;
-    scope.fiber.effect(() => registerRemoteUiRoutes(server, bridge, settings, dsh), 'rovewire:web-host');
+    const hostUi = service.hostSessions !== null
+      ? new HostSessionRequesterUi(service.hostSessions, settings) : undefined;
+    scope.fiber.effect(() => registerRemoteUiRoutes(server, bridge, settings, dsh, hostUi), 'rovewire:web-host');
   });
 }
 

@@ -1,0 +1,265 @@
+/**
+ * Server-side provider behind the lab's host-session panel (dsh2pi).
+ *
+ * This adapts {@link HostSessionRequester} to the same `/rovewire-connect`
+ * state/action protocol the browser bundle already speaks. It returns a `view`
+ * shaped for the client renderer (`kind: 'host'`) carrying durable rows plus the
+ * ephemeral draft / running-tool overlay, so the browser can prove the host
+ * session states without the native gateway stack.
+ *
+ * Every read is gated: a disabled or absent capability yields an explicit
+ * `hostStatus` and never an empty session list.
+ *
+ * @module
+ */
+
+import { GatewayError } from './gateway-wire.js';
+import {
+  HostSessionRequester,
+  type HostConversation,
+  type HostConversationView,
+  type HostUiStatus,
+} from './host-session.js';
+import type { ConversationView } from './conversation-view.js';
+import type { RemoteUiSettingsController } from './remote-ui.js';
+
+interface HostTarget {
+  readonly hostRef: string;
+  readonly nativeSessionId: string;
+  readonly workspaceId: string;
+  readonly canRead: boolean;
+  readonly canContinue: boolean;
+  readonly title: string;
+  mode: 'read' | 'continue';
+}
+
+/** The `view` the client renders for a host conversation. */
+export interface HostUiView {
+  readonly kind: 'host';
+  readonly sessionId: string;
+  readonly workspaceId: string;
+  readonly confirmedCursor: number;
+  readonly running: boolean;
+  readonly rows: ConversationView['rows'];
+  readonly tasks: ConversationView['tasks'];
+  readonly drafts: HostConversationView['drafts'];
+  readonly runningTools: HostConversationView['runningTools'];
+  readonly status: HostUiStatus;
+}
+
+function uiKey(hostRef: string, nativeSessionId: string): string {
+  return hostRef + '::' + nativeSessionId;
+}
+
+function isRunning(tasks: ConversationView['tasks'], drafts: number, tools: number): boolean {
+  if (drafts > 0 || tools > 0) return true;
+  return tasks.some((task) => !['completed', 'failed', 'cancelled', 'outcome_unknown'].includes(task.state));
+}
+
+/**
+ * Action bridge for the host-session panel. One instance per plugin service.
+ */
+export class HostSessionRequesterUi {
+  readonly #requester: HostSessionRequester;
+  readonly #settings: RemoteUiSettingsController;
+  readonly #conversations = new Map<string, { conversation: HostConversation; target: HostTarget }>();
+  readonly #targets = new Map<string, HostTarget>();
+  #hostRef = 'host';
+
+  constructor(requester: HostSessionRequester, settings: RemoteUiSettingsController) {
+    this.#requester = requester;
+    this.#settings = settings;
+  }
+
+  async state(): Promise<Record<string, unknown>> {
+    const settings = await this.#settings.read();
+    const described = await this.#requester.describe();
+    if (described.status.kind === 'unavailable' || described.status.kind === 'no_hosts') {
+      return {
+        device: null, presets: [], settings, hostSessions: true,
+        hostStatus: described.status, sessions: [],
+      };
+    }
+    if (described.status.kind !== 'ready') {
+      return { device: null, presets: [], settings, hostSessions: true, hostStatus: described.status, sessions: [] };
+    }
+    this.#hostRef = described.hosts[0]?.hostRef ?? 'host';
+    const catalog = await this.#requester.catalog();
+    if (catalog.status.kind !== 'ready') {
+      return { device: null, presets: [], settings, hostSessions: true, hostStatus: catalog.status, sessions: [] };
+    }
+    this.#targets.clear();
+    const workspaces: Record<string, unknown>[] = [];
+    const sessions: Record<string, unknown>[] = [];
+    for (const group of catalog.groups) {
+      workspaces.push({
+        id: group.workspaceId, label: group.title,
+        canRead: group.canRead, canContinue: group.canContinue, canCreate: group.canCreate,
+      });
+      for (const session of group.sessions) {
+        const key = uiKey(session.hostRef, session.nativeSessionId);
+        const mode: 'read' | 'continue' = session.binding?.mode === 'read' ? 'read' : 'continue';
+        this.#targets.set(key, {
+          hostRef: session.hostRef, nativeSessionId: session.nativeSessionId, workspaceId: session.workspaceId,
+          canRead: group.canRead, canContinue: group.canContinue, title: session.title, mode,
+        });
+        sessions.push({
+          sessionId: key, deviceId: session.hostRef, workspaceId: session.workspaceId,
+          title: session.title || '未命名 Pi 会话', pending: session.busy, confirmedCursor: 0,
+        });
+      }
+    }
+    return {
+      device: { id: this.#hostRef, label: 'Pi 主机（本地实验）', workspaces },
+      presets: [], settings, hostSessions: true, hostStatus: { kind: 'ready' }, sessions,
+    };
+  }
+
+  async action(body: Record<string, unknown>): Promise<object> {
+    switch (body.type) {
+      case 'open': return this.#open(text(body.sessionId, 'sessionId'));
+      case 'sync': return this.#sync(text(body.sessionId, 'sessionId'));
+      case 'submit': return this.#submit(text(body.sessionId, 'sessionId'), text(body.prompt, 'prompt'));
+      case 'detail': return this.#detail(text(body.sessionId, 'sessionId'), number(body.cursor));
+      case 'create': return this.#create(body.selection);
+      default: throw new GatewayError('invalid_request', 'Operation is unavailable for host sessions');
+    }
+  }
+
+  failure(error: unknown): object {
+    return {
+      status: 'error',
+      code: error instanceof GatewayError ? error.code : 'execution_failed',
+      message: error instanceof Error ? error.message : 'Host session request failed',
+    };
+  }
+
+  async #open(key: string): Promise<object> {
+    const target = this.#targets.get(key);
+    if (target === undefined) return { status: 'error', code: 'not_found', message: 'Unknown host session' };
+    const opened = await this.#requester.open({
+      hostRef: target.hostRef, nativeSessionId: target.nativeSessionId,
+      mode: target.mode, workspaceId: target.workspaceId,
+    });
+    if (opened.status.kind !== 'ready' || opened.conversation === undefined) {
+      return statusResult(opened.status);
+    }
+    const conversation = opened.conversation;
+    this.#conversations.set(key, { conversation, target: { ...target } });
+    const view = await this.#read(conversation, key);
+    return { status: 'ok', summary: this.#summary(key, target, view), view };
+  }
+
+  async #sync(key: string): Promise<object> {
+    const entry = this.#conversations.get(key);
+    if (entry === undefined) return { status: 'error', code: 'not_found', message: 'Open the host session first' };
+    try {
+      const view = await this.#read(entry.conversation, key);
+      return { status: 'ok', view };
+    } catch (error) {
+      return this.#failureFor(error);
+    }
+  }
+
+  async #submit(key: string, prompt: string): Promise<object> {
+    const entry = this.#conversations.get(key);
+    if (entry === undefined) return { status: 'error', code: 'not_found', message: 'Open the host session first' };
+    try {
+      await entry.conversation.submit(prompt);
+      const view = await this.#read(entry.conversation, key);
+      return { status: 'ok', view };
+    } catch (error) {
+      return this.#failureFor(error);
+    }
+  }
+
+  async #detail(key: string, cursor: number): Promise<object> {
+    const entry = this.#conversations.get(key);
+    if (entry === undefined) return { status: 'error', code: 'not_found', message: 'Open the host session first' };
+    try {
+      return { status: 'ok', detail: await entry.conversation.expandDetail(cursor) };
+    } catch (error) {
+      return this.#failureFor(error);
+    }
+  }
+
+  async #create(selection: unknown): Promise<object> {
+    if (typeof selection !== 'object' || selection === null) {
+      return { status: 'error', code: 'invalid_input', message: 'Select a workspace' };
+    }
+    const workspaceId = (selection as { workspaceId?: unknown }).workspaceId;
+    if (typeof workspaceId !== 'string') {
+      return { status: 'error', code: 'invalid_input', message: 'Select a workspace' };
+    }
+    const created = await this.#requester.create({
+      hostRef: this.#hostRef, workspaceId, profileJson: '{}',
+    });
+    if (created.status.kind !== 'ready' || created.conversation === undefined || created.detail === undefined) {
+      return statusResult(created.status);
+    }
+    const nativeSessionId = created.detail.nativeSessionId;
+    const key = uiKey(this.#hostRef, nativeSessionId);
+    const target: HostTarget = {
+      hostRef: this.#hostRef, nativeSessionId, workspaceId, canRead: true, canContinue: true,
+      title: '新的 Pi 会话', mode: 'continue',
+    };
+    this.#targets.set(key, target);
+    this.#conversations.set(key, { conversation: created.conversation, target });
+    const view = await this.#read(created.conversation, key);
+    return { status: 'ok', summary: this.#summary(key, target, view), view };
+  }
+
+  async #read(conversation: HostConversation, key: string): Promise<HostUiView> {
+    // Pull the durable suffix, then rebuild the ephemeral overlay from host_live.
+    await conversation.refresh();
+    const view = await conversation.pollLive();
+    return {
+      kind: 'host',
+      sessionId: key,
+      workspaceId: conversation.workspaceId,
+      confirmedCursor: view.durable.confirmedCursor,
+      running: isRunning(view.durable.tasks, view.drafts.length, view.runningTools.length),
+      rows: view.durable.rows,
+      tasks: view.durable.tasks,
+      drafts: view.drafts,
+      runningTools: view.runningTools,
+      status: view.status,
+    };
+  }
+
+  #summary(key: string, target: HostTarget, view: HostUiView): Record<string, unknown> {
+    return {
+      sessionId: key, deviceId: target.hostRef, workspaceId: target.workspaceId,
+      title: target.title || 'Pi 会话', pending: view.running, confirmedCursor: view.confirmedCursor,
+    };
+  }
+
+  #failureFor(error: unknown): object {
+    const code = error instanceof GatewayError ? error.code
+      : (typeof error === 'object' && error !== null && typeof (error as { code?: unknown }).code === 'string'
+        ? (error as { code: string }).code : 'execution_failed');
+    return { status: 'error', code, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function statusResult(status: HostUiStatus): object {
+  if (status.kind === 'grant_denied') return { status: 'error', code: 'grant_denied', message: 'No authority for this host action' };
+  if (status.kind === 'session_busy') return { status: 'error', code: 'session_busy', message: 'The Pi session is busy' };
+  if (status.kind === 'disabled') return { status: 'error', code: 'unsupported_capability', message: 'The Pi host is disabled' };
+  if (status.kind === 'unsupported_operation') return { status: 'error', code: 'unsupported_capability', message: 'The host does not support this operation' };
+  if (status.kind === 'unavailable') return { status: 'error', code: 'unsupported_capability', message: 'Host sessions are unavailable' };
+  if (status.kind === 'no_hosts') return { status: 'error', code: 'unsupported_capability', message: 'No Pi host is configured' };
+  if (status.kind === 'outcome_unknown') return { status: 'error', code: 'outcome_unknown', message: 'The outcome is unknown' };
+  if (status.kind === 'error') return { status: 'error', code: status.code, message: status.message };
+  return { status: 'error', code: 'execution_failed', message: 'The host action did not complete' };
+}
+
+function text(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !value.trim()) throw new GatewayError('invalid_request', field + ' is required');
+  return value;
+}
+
+function number(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) throw new GatewayError('invalid_request', 'cursor is required');
+  return value;
+}
