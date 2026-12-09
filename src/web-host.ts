@@ -223,14 +223,18 @@ async function stateRoute(
       });
       return;
     }
-    // Reading sessions requires a live link. Without one, report the ready
-    // layer and leave the list empty; no probe opens a connection.
+    // Reading live sessions requires this process's own link. Without one,
+    // report the ready layer plus the local catalog/replica projection, which
+    // is store-only and never opens a connection.
     if (!checked.linked) {
-      const emptySettings = await bounded(settings.read(), STATE_BUDGET_MS - (Date.now() - started));
+      const local = await bounded<Record<string, unknown>>(
+        bridge.state() as unknown as Promise<Record<string, unknown>>, STATE_BUDGET_MS - (Date.now() - started));
       json(response, 200, {
         status: 'ok', ...base,
-        device: null, presets: [], sessions: [],
-        ...(emptySettings === undefined ? {} : { settings: emptySettings }),
+        ...(local === undefined
+          ? { device: null, presets: [], sessions: [] }
+          : { device: local.device ?? null, presets: local.presets ?? [], sessions: local.sessions ?? [],
+              ...(local.settings === undefined ? {} : { settings: local.settings }) }),
         hostSessions: false, dshSessions: false,
       });
       return;
