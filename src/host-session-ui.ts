@@ -22,6 +22,7 @@ import {
 } from './host-session.js';
 import type { ConversationView } from './conversation-view.js';
 import type { RemoteUiSettingsController } from './remote-ui.js';
+import type { PiStatusRegistry } from './gateway-status.js';
 
 interface HostTarget {
   readonly hostRef: string;
@@ -62,18 +63,21 @@ function isRunning(tasks: ConversationView['tasks'], drafts: number, tools: numb
 export class HostSessionRequesterUi {
   readonly #requester: HostSessionRequester;
   readonly #settings: RemoteUiSettingsController;
+  readonly #piStatus: PiStatusRegistry | undefined;
   readonly #conversations = new Map<string, { conversation: HostConversation; target: HostTarget }>();
   readonly #targets = new Map<string, HostTarget>();
   #hostRef = 'host';
 
-  constructor(requester: HostSessionRequester, settings: RemoteUiSettingsController) {
+  constructor(requester: HostSessionRequester, settings: RemoteUiSettingsController, piStatus?: PiStatusRegistry) {
     this.#requester = requester;
     this.#settings = settings;
+    this.#piStatus = piStatus;
   }
 
   async state(): Promise<Record<string, unknown>> {
     const settings = await this.#settings.read();
     const described = await this.#requester.describe();
+    this.#piStatus?.record(described.status);
     if (described.status.kind === 'unavailable' || described.status.kind === 'no_hosts') {
       return {
         device: null, presets: [], settings, hostSessions: true,
@@ -85,6 +89,7 @@ export class HostSessionRequesterUi {
     }
     this.#hostRef = described.hosts[0]?.hostRef ?? 'host';
     const catalog = await this.#requester.catalog();
+    this.#piStatus?.record(catalog.status);
     if (catalog.status.kind !== 'ready') {
       return { device: null, presets: [], settings, hostSessions: true, hostStatus: catalog.status, sessions: [] };
     }

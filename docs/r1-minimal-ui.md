@@ -88,3 +88,23 @@ through this gate.
 The bundled entry point exposes the connection service without mounting an
 unconfirmed DSH UI or executor hook. See [host interface requests](host-interface-requests.md)
 for the remaining host integration surfaces and their reproductions.
+
+## Gateway stopped state
+
+The right column distinguishes two independent layers instead of one "offline"
+flag. `/state` and `/check-status` return
+`{ gateway: 'stopped' | 'ready', pi: 'connected' | 'unavailable' | 'disabled',
+command, canStart }`. A stopped Gateway renders only the explanation text and
+the two actions **启动** and **查看状态**; no device, session, or action list is
+rendered from a previous run. **查看状态** is a read-only registry or control
+endpoint check: it never calls `GatewayTransport.connect()` and never spawns a
+process. **启动** targets the same configured `gatewayCommand` entry point as the
+packaged install. A browser surface has no local execution authority, so it
+receives `{ canStart: false, command }` and shows the full command for copying;
+it never sends a shell string to be executed. When the Gateway is ready but the
+Pi adapter is not attached, the panel shows the layer explicitly, for example
+"Gateway 已就绪 · Pi 适配器未连接" instead of "offline".
+
+Because a stopped Gateway has no live link, `/state` answers from the status
+registry alone. The optional `gatewayStatusPath` config points at the registry
+file; its PID is validated so a stale lock reads as stopped.

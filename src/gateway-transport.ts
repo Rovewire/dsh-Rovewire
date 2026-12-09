@@ -115,6 +115,12 @@ export const DEFAULT_GATEWAY_TIMEOUT_MS = 15_000;
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 /** Default grace period before an owned Gateway is force-killed. */
 export const DEFAULT_GATEWAY_SHUTDOWN_MS = 7_500;
+/**
+ * Grace period used when a connect attempt never reached readiness. Nothing is
+ * owed a graceful shutdown at that point, so the failed child is killed
+ * promptly instead of consuming the full shutdown budget.
+ */
+export const FAILED_CONNECT_SHUTDOWN_MS = 500;
 
 /** One bidirectional stream pair supplied by an attached Gateway. */
 export interface GatewayStreams {
@@ -489,6 +495,22 @@ interface OwnedWaiter {
 }
 
 /**
+ * Release the parent's pipe ends after an owned child is gone.
+ *
+ * A grandchild may still hold the inherited descriptors, so ending the pipes
+ * here is purely local bookkeeping; it never waits for the other side.
+ */
+function destroyStdio(child: ChildProcessWithoutNullStreams): void {
+  for (const stream of [child.stdin, child.stdout, child.stderr]) {
+    try {
+      stream.destroy();
+    } catch {
+      // A stream that already failed has nothing left to release.
+    }
+  }
+}
+
+/**
  * Owned Gateway child process speaking length-prefixed frames on stdio.
  *
  * The single pipe serializes calls: requests are written in order and replies
@@ -633,17 +655,32 @@ class OwnedExchange implements GatewayEndpoint {
     });
   }
 
-  async dispose(failure = new GatewayError('closed', 'Gateway transport closed')): Promise<void> {
+  /**
+   * Stop the owned child within a bounded time.
+   *
+   * Waiting for `close` is wrong: a grandchild that inherited the piped stdio
+   * keeps the pipe descriptors open after the direct child is gone, so `close`
+   * may never fire. The `exit` event is the process-level fact we actually
+   * need; after it, the transport destroys its own pipe ends so they cannot
+   * hold the host event loop. A last-resort timeout keeps the whole method
+   * bounded even when the platform never reports `exit`.
+   */
+  async dispose(failure = new GatewayError('closed', 'Gateway transport closed'), graceOverride?: number): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
     this.#failAll(failure);
     const child = this.#child;
     this.#child = undefined;
     if (child === undefined) return;
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    const grace = this.#options.shutdownTimeoutMs ?? DEFAULT_GATEWAY_SHUTDOWN_MS;
+    if (child.exitCode !== null || child.signalCode !== null) {
+      destroyStdio(child);
+      return;
+    }
+    const grace = graceOverride ?? this.#options.shutdownTimeoutMs ?? DEFAULT_GATEWAY_SHUTDOWN_MS;
     const exited = new Promise<void>((resolve) => {
-      child.once('close', () => resolve());
+      child.once('exit', () => resolve());
+      // Spawn failures (ENOENT and similar) emit `error` without `exit`.
+      child.once('error', () => resolve());
     });
     try {
       child.stdin.end();
@@ -658,8 +695,13 @@ class OwnedExchange implements GatewayEndpoint {
       }
     }, grace);
     timer.unref();
-    await exited;
+    const deadline = new Promise<void>((resolve) => {
+      const guard = setTimeout(resolve, grace + 1_000);
+      guard.unref();
+    });
+    await Promise.race([exited, deadline]);
     clearTimeout(timer);
+    destroyStdio(child);
   }
 
   #awaitReady(timeoutMs: number, signal?: AbortSignal): Promise<void> {
@@ -1276,7 +1318,9 @@ export class GatewayTransport implements ConnectionTransport {
       if (this.#endpoint === endpoint) {
         this.#endpoint = undefined;
         this.#state = 'disconnected';
-        await this.#retire(endpoint);
+        // The attempt never became usable: do not spend the full graceful
+        // shutdown budget on a child that never announced readiness.
+        await this.#retire(endpoint, undefined, FAILED_CONNECT_SHUTDOWN_MS);
       } else {
         await this.#retiring;
       }
@@ -1284,8 +1328,8 @@ export class GatewayTransport implements ConnectionTransport {
     }
   }
 
-  async #retire(endpoint: GatewayEndpoint, failure?: GatewayError): Promise<void> {
-    const disposing = endpoint instanceof OwnedExchange ? endpoint.dispose(failure) : endpoint.dispose();
+  async #retire(endpoint: GatewayEndpoint, failure?: GatewayError, graceMs?: number): Promise<void> {
+    const disposing = endpoint instanceof OwnedExchange ? endpoint.dispose(failure, graceMs) : endpoint.dispose();
     this.#retiring = disposing;
     try {
       await disposing;

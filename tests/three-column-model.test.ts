@@ -29,6 +29,11 @@ function ports(): ThreeColumnPorts & { calls: string[] } {
     focusRightTab() { calls.push('focus-tab'); },
     selectRemoteMainPanel() { calls.push('remote-main'); },
     returnToLocalMainPanel() { calls.push('local-main'); },
+    async checkStatus() {
+      calls.push('check-status');
+      return { gateway: 'ready' as const, pi: 'connected' as const, command: 'gateway-bridge', canStart: false };
+    },
+    async startGateway() { calls.push('start'); return { gateway: 'ready' as const, pi: 'connected' as const, command: 'gateway-bridge', canStart: false }; },
     async listSessions() { return [SUMMARY]; },
     async createSession() { return ok({ ...CONVERSATION, summary: { ...SUMMARY, title: 'New remote session' } }); },
     async openSession() { return ok(CONVERSATION); },

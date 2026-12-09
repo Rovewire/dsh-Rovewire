@@ -42,6 +42,7 @@ export const Config = Schema.object({
   gatewayArgs: Schema.array(Schema.string()),
   identity: Schema.string().pattern(/^[0-9a-f]{64}$/),
   replicaPath: text().description('Directory for the confirmed Session replica and verified detail cache.'),
+  gatewayStatusPath: text().description('Read-only Gateway status registry the sidebar checks; it is never spawned or connected by a status read.'),
   device: Schema.union([Schema.object({
     id: id(),
     label: text(),
