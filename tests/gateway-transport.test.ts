@@ -536,3 +536,30 @@ test('a cancel recorded during a lookup keeps its intent and never cancels the t
     await client.close();
   }
 });
+
+test('a failed connect against a pipe-holding descendant returns boundedly instead of waiting for close', async () => {
+  // The fixture never announces readiness and leaves a grandchild holding the
+  // inherited stdio pipes, so the child's `close` event never fires.
+  const stuck = fileURLToPath(new URL('./fixtures/stuck-gateway.js', import.meta.url));
+  const transport = createGatewayTransport({
+    gatewayCommand: process.execPath,
+    gatewayArgs: [stuck],
+    connectTimeoutMs: 250,
+    shutdownTimeoutMs: 300,
+  });
+  const started = Date.now();
+  try {
+    await assert.rejects(transport.connect(), (error: unknown) => {
+      assert.ok(isGatewayError(error));
+      assert.equal(error.code, 'timeout');
+      return true;
+    });
+    const elapsed = Date.now() - started;
+    // connect timeout (250 ms) + failed-connect shutdown grace (500 ms) + margin.
+    assert.ok(elapsed < 2_000, 'a failed connect must return boundedly, took ' + String(elapsed) + 'ms');
+    assert.equal(transport.state, 'disconnected');
+    assert.equal(transport.running, false);
+  } finally {
+    await transport.close();
+  }
+});
