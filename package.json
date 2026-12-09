@@ -68,6 +68,7 @@
     "build": "tsc -p tsconfig.build.json",
     "test": "tsc -p tsconfig.test.json && node --test .test-dist/tests/**/*.test.js",
     "prepack": "node scripts/verify-package-inputs.mjs",
+    "pack:desktop": "node scripts/pack-desktop.mjs",
     "prepublishOnly": "npm run clean && npm run typecheck && npm run license:check && npm test && npm run build"
   },
   "peerDependencies": {

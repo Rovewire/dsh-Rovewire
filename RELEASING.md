@@ -10,6 +10,14 @@ This repository follows Rovewire's release policy:
 
 Pack the Android distribution with Linux npm (including WSL). The extracted archive must contain an executable `package/bin/relay-probe` with mode `0755`. Native Windows npm can emit mode `0644`, which prevents Android from starting the probe.
 
+For a Windows desktop package that does not ship the Android probe, pack with the explicit desktop target:
+
+```bash
+npm run pack:desktop
+```
+
+It builds `dist/index.js`, runs the desktop manifest checks only (no ELF or executable-mode assertions), and writes the tarball into `dist/`. A plain `npm pack` keeps the Android release path and still fails on Windows by design; do not work around that with `--ignore-scripts`.
+
 ## One-Time Setup
 
 ### 1. Log in to npm locally (WSL)
