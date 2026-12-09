@@ -1,0 +1,28 @@
+{
+  "mode": "continue-only",
+  "marker": "lab-host-history-unique-7f3a",
+  "workspaces": [
+    { "id": "pi-workspace", "title": "Pi 工作区", "canRead": true, "canContinue": true, "canCreate": true },
+    { "id": "locked-workspace", "title": "受限工作区", "canRead": false, "canContinue": false, "canCreate": false }
+  ],
+  "sessions": [
+    {
+      "nativeSessionId": "pi-session-lab",
+      "workspaceId": "pi-workspace",
+      "title": "已存在的 Pi 会话",
+      "history": [
+        ["user_input", { "text": "lab-host-history-unique-7f3a" }],
+        ["agent_output", { "text": "这是此前的 Pi 回答。" }]
+      ]
+    },
+    {
+      "nativeSessionId": "pi-session-locked",
+      "workspaceId": "locked-workspace",
+      "title": "受限 Pi 会话",
+      "history": [
+        ["user_input", { "text": "locked-marker" }],
+        ["agent_output", { "text": "你无权读取此会话。" }]
+      ]
+    }
+  ]
+}

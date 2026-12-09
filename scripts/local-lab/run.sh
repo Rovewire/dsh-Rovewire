@@ -23,7 +23,7 @@ case "${1:-status}" in
   serve)
     mode=${2:-simulated}
     case "$mode" in
-      simulated|owned) ;;
+      simulated|owned|owned-host|owned-continue-only|owned-disabled) ;;
       *) printf 'Unknown lab mode: %s\n' "$mode" >&2; exit 2 ;;
     esac
     existing=$(pid || true)
@@ -44,7 +44,7 @@ case "${1:-status}" in
     }
     node "$script_dir/prepare-native-host.mjs" "$runtime"
     test -f "$repo/dist/index.js"
-    if [[ "$mode" == owned ]]; then
+    if [[ "$mode" == owned || "$mode" == owned-* ]]; then
       for binary in rovewire-gateway-bridge rovewire-gateway-fixture; do
         test -x "$repo/.test-dist/rust-gateway-target/debug/$binary" || {
           echo 'Build the owned Gateway first with bash native/owned-gateway/build.sh.' >&2

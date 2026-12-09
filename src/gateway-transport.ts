@@ -48,6 +48,7 @@ import {
   FrameDecoder,
   FrameReader,
   GATEWAY_CAPABILITIES,
+  GATEWAY_CAPABILITY_HOST_SESSION,
   GATEWAY_CAPABILITY_NATIVE_API,
   GATEWAY_CAPABILITY_SESSION_PULL,
   GATEWAY_PROTOCOL,
@@ -71,11 +72,23 @@ import {
   isSessionId,
   parseCoreSession,
   parseEventBatch,
+  parseHostBind,
+  parseHostCancel,
+  parseHostCatalog,
+  parseHostCreatedSession,
+  parseHostDescribe,
+  parseHostLive,
   parseLookup,
   parseSnapshotPage,
   parseTurnOutcome,
   type CoreSession,
   type EventBatch,
+  type HostBindResult,
+  type HostCancelResult,
+  type HostCatalogResult,
+  type HostCreatedSession,
+  type HostDescribeResult,
+  type HostLiveResult,
   type LookupResult,
   type SnapshotPage,
   type TurnOutcome,
@@ -124,6 +137,12 @@ export interface GatewayAttach {
 /** How to reach a Gateway: an owned process or an attached endpoint. */
 export interface GatewayTransportOptions {
   readonly remoteDshSessions?: boolean;
+  /**
+   * Offer the optional host_session_v1 capability. It is never required: when
+   * the peer omits it the link still succeeds and host sessions are reported
+   * as unavailable rather than as an empty catalog.
+   */
+  readonly hostSessions?: boolean;
   /** Executable that bridges to a Gateway over length-prefixed stdio frames. */
   readonly gatewayCommand?: string;
   readonly gatewayArgs?: readonly string[];
@@ -222,6 +241,46 @@ export interface DetailPayload {
 
 /** lookup input. */
 export interface GatewayLookupInput {
+  readonly requestId: string;
+}
+
+/** host_catalog input. */
+export interface HostCatalogInput {
+  readonly hostRefs?: readonly string[];
+  readonly workspaceIds?: readonly string[];
+}
+
+/** host_bind input. */
+export interface HostBindInput {
+  readonly requestId: string;
+  readonly hostRef: string;
+  readonly nativeSessionId: string;
+  readonly mode: 'read' | 'continue';
+  /** Opaque adapter resume token; omitted on the first page. */
+  readonly importAfter?: string;
+  readonly maxEntries?: number;
+}
+
+/** host_create_session input. */
+export interface HostCreateSessionInput {
+  readonly requestId: string;
+  readonly hostRef: string;
+  readonly workspaceId: string;
+  /** Profile JSON text, forwarded unchanged so a replay stays idempotent. */
+  readonly profileJson: string;
+}
+
+/** host_live input. */
+export interface HostLiveInput {
+  readonly sessionId: string;
+  readonly afterLiveCheckpoint?: string;
+  readonly maxFrames?: number;
+}
+
+/** host_cancel input. */
+export interface HostCancelInput {
+  readonly sessionId: string;
+  readonly attemptId: string;
   readonly requestId: string;
 }
 
@@ -957,6 +1016,132 @@ export class GatewayTransport implements ConnectionTransport {
     return parseLookup(data);
   }
 
+  // ------------------------------------------------------------ host sessions
+  //
+  // These six methods implement the optional host_session_v1 capability. Each
+  // one requires the negotiated capability (enforced in #invoke) and validates
+  // its own reply shape. `create_session` is never used to reach a native host:
+  // new host sessions always go through hostCreateSession with an explicit
+  // host_ref, per docs/design/dsh2pi-host-session-wiring.md sections 1.8 and 5.
+
+  /** host_describe: the host set and its per-host operation/constraint metadata. */
+  async hostDescribe(options?: GatewayCallOptions): Promise<HostDescribeResult> {
+    const data = await this.#invoke('host_describe', {}, options);
+    return parseHostDescribe(data);
+  }
+
+  /** host_catalog: authorized workspaces and sessions, filtered by the peer. */
+  async hostCatalog(input: HostCatalogInput = {}, options?: GatewayCallOptions): Promise<HostCatalogResult> {
+    const fields: Record<string, JsonValue> = {};
+    if (input.hostRefs !== undefined) {
+      for (const ref of input.hostRefs) assertRequestKey(ref, 'hostRefs');
+      fields.host_refs = [...input.hostRefs];
+    }
+    if (input.workspaceIds !== undefined) {
+      for (const id of input.workspaceIds) assertRequestKey(id, 'workspaceIds');
+      fields.workspace_ids = [...input.workspaceIds];
+    }
+    const data = await this.#invoke('host_catalog', fields, options);
+    return parseHostCatalog(data);
+  }
+
+  /** host_bind: idempotent open/continue with one bounded import page. */
+  async hostBind(input: HostBindInput, options?: GatewayCallOptions): Promise<HostBindResult> {
+    assertRequestKey(input.requestId, 'requestId');
+    assertRequestKey(input.hostRef, 'hostRef');
+    if (!isNonEmptyString(input.nativeSessionId)) {
+      throw new GatewayError('ingress_rejected', "'nativeSessionId' must be a non-empty string");
+    }
+    if (input.mode !== 'read' && input.mode !== 'continue') {
+      throw new GatewayError('ingress_rejected', "'mode' must be 'read' or 'continue'");
+    }
+    const fields: Record<string, JsonValue> = {
+      request_id: input.requestId,
+      host_ref: input.hostRef,
+      native_session_id: input.nativeSessionId,
+      mode: input.mode,
+    };
+    if (input.importAfter !== undefined) {
+      if (!isNonEmptyString(input.importAfter)) {
+        throw new GatewayError('ingress_rejected', "'importAfter' must be a non-empty resume token");
+      }
+      fields.import_after = input.importAfter;
+    }
+    if (input.maxEntries !== undefined) {
+      if (!isInteger(input.maxEntries, 1, Number.MAX_SAFE_INTEGER)) {
+        throw new GatewayError('ingress_rejected', "'maxEntries' must be a positive integer");
+      }
+      fields.max_entries = input.maxEntries;
+    }
+    const data = await this.#invoke('host_bind', fields, options);
+    return parseHostBind(data);
+  }
+
+  /** host_create_session: create one native session; never via create_session. */
+  async hostCreateSession(input: HostCreateSessionInput, options?: GatewayCallOptions): Promise<HostCreatedSession> {
+    assertRequestKey(input.requestId, 'requestId');
+    assertRequestKey(input.hostRef, 'hostRef');
+    assertWorkspace(input.workspaceId);
+    if (typeof input.profileJson !== 'string') {
+      throw new GatewayError('ingress_rejected', "'profileJson' must be JSON text");
+    }
+    try {
+      JSON.parse(input.profileJson);
+    } catch {
+      throw new GatewayError('ingress_rejected', "'profileJson' must be valid JSON text");
+    }
+    const data = await this.#invoke(
+      'host_create_session',
+      {
+        request_id: input.requestId,
+        host_ref: input.hostRef,
+        workspace_id: input.workspaceId,
+        profile_json: input.profileJson,
+      },
+      options,
+    );
+    return parseHostCreatedSession(data);
+  }
+
+  /** host_live: one ephemeral, bounded pull of transient frames. */
+  async hostLive(input: HostLiveInput, options?: GatewayCallOptions): Promise<HostLiveResult> {
+    if (!isSessionId(input.sessionId)) {
+      throw new GatewayError('ingress_rejected', "'sessionId' must be a Core session identity");
+    }
+    const fields: Record<string, JsonValue> = { session_id: input.sessionId };
+    if (input.afterLiveCheckpoint !== undefined) {
+      if (!isNonEmptyString(input.afterLiveCheckpoint)) {
+        throw new GatewayError('ingress_rejected', "'afterLiveCheckpoint' must be a non-empty string");
+      }
+      fields.after_live_checkpoint = input.afterLiveCheckpoint;
+    }
+    if (input.maxFrames !== undefined) {
+      if (!isInteger(input.maxFrames, 1, Number.MAX_SAFE_INTEGER)) {
+        throw new GatewayError('ingress_rejected', "'maxFrames' must be a positive integer");
+      }
+      fields.max_frames = input.maxFrames;
+    }
+    const data = await this.#invoke('host_live', fields, options);
+    return parseHostLive(data);
+  }
+
+  /** host_cancel: request cancellation of one matching active Attempt. */
+  async hostCancel(input: HostCancelInput, options?: GatewayCallOptions): Promise<HostCancelResult> {
+    if (!isSessionId(input.sessionId)) {
+      throw new GatewayError('ingress_rejected', "'sessionId' must be a Core session identity");
+    }
+    assertRequestKey(input.requestId, 'requestId');
+    if (!isNonEmptyString(input.attemptId)) {
+      throw new GatewayError('ingress_rejected', "'attemptId' must be a non-empty string");
+    }
+    const data = await this.#invoke(
+      'host_cancel',
+      { session_id: input.sessionId, attempt_id: input.attemptId, request_id: input.requestId },
+      options,
+    );
+    return parseHostCancel(data);
+  }
+
   // -------------------------------------------------- ConnectionTransport
 
   /** Hello-based negotiation; the requester identity comes from the link. */
@@ -1056,7 +1241,10 @@ export class GatewayTransport implements ConnectionTransport {
     const endpoint = attach === undefined ? new OwnedExchange(this.#options, onLost) : new AttachedExchange(attach, onLost);
     this.#endpoint = endpoint;
     const base = this.#options.capabilities ?? GATEWAY_CAPABILITIES;
-    const offered = this.#options.remoteDshSessions ? [...new Set([...base, 'dsh_session_v1'])] : base;
+    const required = this.#options.remoteDshSessions ? [...new Set([...base, 'dsh_session_v1'])] : base;
+    // host_session_v1 is offered as an optional name only: a peer that omits it
+    // keeps the link and simply has no host sessions (wiring doc section 2).
+    const optional = this.#options.hostSessions ? [GATEWAY_CAPABILITY_HOST_SESSION] : [];
     try {
       if (attach?.identity?.length === 0) {
         throw new GatewayError('ingress_rejected', 'attach.identity must be a non-empty identity');
@@ -1066,11 +1254,11 @@ export class GatewayTransport implements ConnectionTransport {
           && endpoint.identity !== undefined && endpoint.identity !== this.#options.identity) {
         throw new GatewayError('invalid_request', 'The Gateway requester identity does not match the configured identity');
       }
-      const helloText = await endpoint.exchange(encodeHello(offered), HELLO_FRAME_LIMIT, {
+      const helloText = await endpoint.exchange(encodeHello(required, optional), HELLO_FRAME_LIMIT, {
         timeoutMs,
         ...(options?.signal === undefined ? {} : { signal: options.signal }),
       });
-      const ack = decodeHelloAck(helloText, offered);
+      const ack = decodeHelloAck(helloText, required, optional);
       if (this.#endpoint !== endpoint) throw new GatewayError('disconnected', 'Gateway link was closed during Hello');
       const session: GatewaySessionInfo = {
         revision: ack.revision,
@@ -1142,6 +1330,11 @@ export class GatewayTransport implements ConnectionTransport {
       }
       if (method === 'dsh_session' && !session.capabilities.includes('dsh_session_v1')) {
         throw new GatewayError('unsupported_capability', 'Peer DSH session integration unavailable', { method });
+      }
+      if (method.startsWith('host_') && !session.capabilities.includes(GATEWAY_CAPABILITY_HOST_SESSION)) {
+        throw new GatewayError('unsupported_capability', 'The negotiated link does not offer host_session_v1', {
+          method,
+        });
       }
       if (
         (method === 'events_after' || method === 'ack_cursor') &&
