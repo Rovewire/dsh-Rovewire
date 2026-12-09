@@ -261,3 +261,31 @@ test('a slow linked projection cannot push /state past its one second budget', a
   assert.equal(body.stateDetail, 'pending');
   assert.equal(body.gateway, 'ready');
 });
+
+test('the displayed start command prefers the official terminal entry over the internal bridge', async () => {
+  const checker = new GatewayStatusChecker({
+    gatewayMode: 'owned',
+    gatewayCommand: 'C:/Rovewire/rovewire-gateway.exe',
+    gatewayArgs: ['bridge', '--config', 'gateway.json'],
+    startCommand: 'C:/Rovewire/rovewire-gateway.exe',
+    startArgs: ['start'],
+    probe: async () => ({ gateway: 'stopped', pi: 'unavailable' }),
+  });
+  const status = await checker.check();
+  assert.equal(status.command, 'C:/Rovewire/rovewire-gateway.exe start',
+    'the copyable command is the official start entry, not the internal bridge');
+});
+
+test('a ready Gateway is only attachable when the bridge is attach-only', async () => {
+  const base = {
+    gatewayMode: 'owned' as const,
+    gatewayCommand: 'gateway.exe',
+    gatewayArgs: ['bridge'],
+    probe: async () => ({ gateway: 'ready' as const, pi: 'unavailable' as const }),
+  };
+  const owned = await new GatewayStatusChecker(base).check();
+  assert.equal(owned.canAttach, false, 'an owned bridge must stay store-only in a status read');
+  const attached = await new GatewayStatusChecker({ ...base, attachOnReady: true }).check();
+  assert.equal(attached.canAttach, true);
+  assert.equal(attached.linked, false);
+});

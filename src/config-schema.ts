@@ -44,6 +44,9 @@ export const Config = Schema.object({
   replicaPath: text().description('Directory for the confirmed Session replica and verified detail cache.'),
   gatewayStatusPath: text().description('Read-only Gateway status registry the sidebar checks; it is never spawned or connected by a status read.'),
   gatewayDataDir: text().description('Directory holding gateway.lock; the sidebar probes the Gateway control endpoint read-only and never starts a process.'),
+  gatewayStartCommand: text().description('Official terminal command shown while the Gateway is stopped. Display only, never executed by the browser.'),
+  gatewayStartArgs: Schema.array(Schema.string()),
+  gatewayAttachOnly: Schema.boolean().default(false).description('The configured gatewayCommand only attaches to an existing Gateway; a status read may open the link.'),
   device: Schema.union([Schema.object({
     id: id(),
     label: text(),

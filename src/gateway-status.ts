@@ -36,6 +36,13 @@ export interface GatewayStatusSnapshot {
   readonly canStart: boolean;
   /** True when this process already holds a live link to the Gateway. */
   readonly linked: boolean;
+  /**
+   * True when a ready, unlinked Gateway may be attached through the normal
+   * transport entry without creating one. The web host uses it to open the
+   * panel on the first mount; a spawned-bridge configuration sets it only when
+   * the bridge itself is attach-only.
+   */
+  readonly canAttach?: boolean;
 }
 
 /** Structural view of the transport; deliberately excludes connect(). */
@@ -57,8 +64,15 @@ export interface GatewayStatusCheckerOptions {
   /** Live transport, used only for its `running`/`state` getters. */
   readonly transport?: GatewayStatusTransport;
   readonly gatewayMode?: 'owned' | 'attached';
+  /** Internal stdio bridge used for owned launches. */
   readonly gatewayCommand?: string;
   readonly gatewayArgs?: readonly string[];
+  /**
+   * Official terminal entry displayed while the Gateway is stopped. When set
+   * it is used for the copyable command instead of the internal bridge.
+   */
+  readonly startCommand?: string;
+  readonly startArgs?: readonly string[];
   readonly hostSessions?: boolean;
   /** Registry/lock file path. Absent means only the live link is observable. */
   readonly registryPath?: string;
@@ -71,6 +85,12 @@ export interface GatewayStatusCheckerOptions {
    * a live link. Implementations must not connect or spawn.
    */
   readonly piProbe?: () => Promise<PiLayerState | undefined> | PiLayerState | undefined;
+  /**
+   * True when the configured transport entry only attaches to an existing
+   * Gateway and can never start one. Only then may a status read open the
+   * link; otherwise it must stay store-only so it cannot spawn.
+   */
+  readonly attachOnReady?: boolean;
 }
 
 /** A bounded read-only status provider consumed by the web host routes. */
@@ -203,7 +223,13 @@ export class GatewayStatusChecker implements GatewayStatusProvider {
 
   /** Full configured start command, independent of the current state. */
   commandLine(): string | null {
-    return gatewayCommandLine(this.#options.gatewayCommand, this.#options.gatewayArgs);
+    // Prefer the official terminal entry over the internal stdio bridge: the
+    // user must be able to paste a command that starts the Gateway the same
+    // way the packaged install documents.
+    return gatewayCommandLine(
+      this.#options.startCommand ?? this.#options.gatewayCommand,
+      this.#options.startCommand === undefined ? this.#options.gatewayArgs : this.#options.startArgs,
+    );
   }
 
   async check(): Promise<GatewayStatusSnapshot> {
@@ -231,6 +257,7 @@ export class GatewayStatusChecker implements GatewayStatusProvider {
       gateway, pi, command,
       canStart: configured && gateway === 'stopped',
       linked,
+      canAttach: gateway === 'ready' && !linked && this.#options.attachOnReady === true,
     };
   }
 

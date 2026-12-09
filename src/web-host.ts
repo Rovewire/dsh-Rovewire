@@ -76,6 +76,7 @@ function statusFields(status: GatewayStatusSnapshot): Record<string, unknown> {
     command: status.command,
     canStart: status.canStart,
     linked: status.linked,
+    canAttach: status.canAttach === true,
   };
 }
 
@@ -224,10 +225,11 @@ async function stateRoute(
       });
       return;
     }
-    // Reading live sessions requires this process's own link. Without one,
-    // report the ready layer plus the local catalog/replica projection, which
-    // is store-only and never opens a connection.
-    if (!checked.linked) {
+    // Reading live sessions requires this process's own link. When the
+    // configured entry can only attach (never spawn), a ready Gateway is
+    // provably safe to open here; otherwise report the local catalog/replica
+    // projection, which is store-only and never opens a connection.
+    if (!checked.linked && checked.canAttach !== true) {
       const local = await bounded<Record<string, unknown>>(
         bridge.state() as unknown as Promise<Record<string, unknown>>, STATE_BUDGET_MS - (Date.now() - started));
       json(response, 200, {
