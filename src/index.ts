@@ -26,6 +26,7 @@ import { RemoteUiBridge, RemoteUiSettingsController } from './remote-ui.js';
 import { FileRemoteUiSettingsStore, MemoryRemoteUiSettingsStore } from './remote-ui-settings.js';
 import { registerRemoteUiRoutes, type RemoteUiWebServer } from './web-host.js';
 import { GatewayStatusChecker, PiStatusRegistry } from './gateway-status.js';
+import { probeGatewayControl } from './gateway-control.js';
 import { DshRequesterUi } from './dsh-requester.js';
 import { HostSessionRequester } from './host-session.js';
 import { HostSessionRequesterUi } from './host-session-ui.js';
@@ -106,6 +107,13 @@ export interface Config {
    * connecting or spawning anything.
    */
   readonly gatewayStatusPath?: string;
+  /**
+   * R1: data directory holding the Gateway instance lock
+   * (`gateway.lock`). When set, the sidebar's status check probes the
+   * Gateway's own loopback control endpoint read-only, so the Pi layer comes
+   * from the Gateway rather than from a guess. Never starts a process.
+   */
+  readonly gatewayDataDir?: string;
 }
 
 /** Validated configuration with every default resolved. */
@@ -132,6 +140,7 @@ export interface ResolvedConfig {
   readonly identity: string | undefined;
   readonly replicaPath: string | undefined;
   readonly gatewayStatusPath: string | undefined;
+  readonly gatewayDataDir: string | undefined;
 }
 
 export const Config = configSchema;
@@ -235,6 +244,10 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
   if (gatewayStatusPath !== undefined && !isNonEmptyString(gatewayStatusPath)) {
     throw new ConfigError('config.gatewayStatusPath must be a non-empty string');
   }
+  const gatewayDataDir = config.gatewayDataDir ?? process.env.ROVEWIRE_GATEWAY_DATA_DIR;
+  if (gatewayDataDir !== undefined && !isNonEmptyString(gatewayDataDir)) {
+    throw new ConfigError('config.gatewayDataDir must be a non-empty string');
+  }
   const capabilities =
     config.capabilities ?? (transport === 'gateway' ? GATEWAY_CAPABILITIES : DEFAULT_CAPABILITIES);
   if (!isStringArray(capabilities)) throw new ConfigError('config.capabilities must be an array of strings');
@@ -261,6 +274,7 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
     identity,
     replicaPath,
     gatewayStatusPath,
+    gatewayDataDir,
   };
 }
 
@@ -493,6 +507,14 @@ function install(ctx: Context, config: Config | undefined, host?: RovewireHostAd
       // Read-only: this is a getter over the last gated host read, and it is
       // consulted only after the transport reports a live link.
       piProbe: () => piStatus.get(),
+      // Read-only control-endpoint probe: the Gateway itself answers with the
+      // real Pi layer. It never starts or stops anything.
+      ...(service.config.gatewayDataDir === undefined ? {} : {
+        probe: async () => {
+          const probed = await probeGatewayControl(service.config.gatewayDataDir!);
+          return probed === undefined ? {} : { gateway: probed.gateway, pi: probed.pi };
+        },
+      }),
     }, async () => { await gateway.connect(); });
     scope.fiber.effect(() => registerRemoteUiRoutes(server, bridge, settings, dsh, hostUi, status), 'rovewire:web-host');
   });

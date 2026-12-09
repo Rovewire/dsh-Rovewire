@@ -1,0 +1,115 @@
+/**
+ * Read-only control probe tests.
+ *
+ * A fake loopback server speaks the Gateway's one-line control protocol, so
+ * these tests pin the exact bytes the sidebar sends and prove that a missing,
+ * stale, or silent lock never turns into a running-Gateway claim.
+ */
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { probeGatewayControl, readGatewayLock } from '../src/gateway-control.js';
+
+function listen(handler: (line: string) => string | undefined): Promise<{ server: Server; port: number }> {
+  return new Promise((resolve, reject) => {
+    const server = createServer((socket) => {
+      socket.setEncoding('utf8');
+      let buffer = '';
+      socket.on('data', (chunk: string) => {
+        buffer += chunk;
+        const newline = buffer.indexOf('\n');
+        if (newline < 0) return;
+        const reply = handler(buffer.slice(0, newline));
+        if (reply !== undefined) socket.write(reply);
+      });
+      socket.on('error', () => {});
+    });
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      if (address === null || typeof address === 'string') {
+        reject(new Error('no address'));
+        return;
+      }
+      resolve({ server, port: address.port });
+    });
+  });
+}
+
+test('the probe sends exactly the status operation and maps the Gateway reply', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'rovewire-control-'));
+  const seen: string[] = [];
+  const { server, port } = await listen((line) => {
+    seen.push(line);
+    return JSON.stringify({
+      ok: true,
+      status: { gateway: 'running', pid: 4242, instance: 'abc', endpoint: null, config: 'c', pi: 'available', started_at_unix_ms: 1 },
+    }) + '\n';
+  });
+  try {
+    writeFileSync(join(directory, 'gateway.lock'), JSON.stringify({
+      version: 1, pid: 4242, control_address: '127.0.0.1:' + String(port), pi_address: '127.0.0.1:43999',
+    }));
+    const lock = await readGatewayLock(directory);
+    assert.equal(lock?.pid, 4242);
+    const status = await probeGatewayControl(directory);
+    assert.deepEqual(status, { gateway: 'ready', pid: 4242, pi: 'connected' });
+    assert.deepEqual(seen, ['{"op":"status"}']);
+  } finally {
+    server.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a disabled Pi layer stays disabled and an absent adapter stays unavailable', async () => {
+  for (const [layer, expected] of [['disabled', 'disabled'], ['unavailable', 'unavailable']] as const) {
+    const directory = mkdtempSync(join(tmpdir(), 'rovewire-control-'));
+    const { server, port } = await listen(() => JSON.stringify({
+      ok: true,
+      status: { gateway: 'running', pid: 11, instance: 'a', endpoint: null, config: 'c', pi: layer, started_at_unix_ms: 1 },
+    }) + '\n');
+    try {
+      writeFileSync(join(directory, 'gateway.lock'), JSON.stringify({ version: 1, pid: 11, control_address: '127.0.0.1:' + String(port) }));
+      const status = await probeGatewayControl(directory);
+      assert.equal(status?.gateway, 'ready');
+      assert.equal(status?.pi, expected);
+    } finally {
+      server.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a missing lock, a silent endpoint, and a malformed reply are all "no answer"', async () => {
+  const missing = mkdtempSync(join(tmpdir(), 'rovewire-control-'));
+  try {
+    assert.equal(await probeGatewayControl(missing), undefined);
+  } finally {
+    rmSync(missing, { recursive: true, force: true });
+  }
+
+  const silent = mkdtempSync(join(tmpdir(), 'rovewire-control-'));
+  const { server, port } = await listen(() => undefined);
+  try {
+    writeFileSync(join(silent, 'gateway.lock'), JSON.stringify({ version: 1, pid: 22, control_address: '127.0.0.1:' + String(port) }));
+    const started = Date.now();
+    assert.equal(await probeGatewayControl(silent, 200), undefined);
+    assert.ok(Date.now() - started < 1_000, 'a silent endpoint is bounded');
+  } finally {
+    server.close();
+    rmSync(silent, { recursive: true, force: true });
+  }
+
+  const malformed = mkdtempSync(join(tmpdir(), 'rovewire-control-'));
+  const bad = await listen(() => 'not-json\n');
+  try {
+    writeFileSync(join(malformed, 'gateway.lock'), JSON.stringify({ version: 1, pid: 33, control_address: '127.0.0.1:' + String(bad.port) }));
+    assert.equal(await probeGatewayControl(malformed), undefined);
+  } finally {
+    bad.server.close();
+    rmSync(malformed, { recursive: true, force: true });
+  }
+});
