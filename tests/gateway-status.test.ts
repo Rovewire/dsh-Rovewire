@@ -289,3 +289,59 @@ test('a ready Gateway is only attachable when the bridge is attach-only', async 
   assert.equal(attached.canAttach, true);
   assert.equal(attached.linked, false);
 });
+
+test('a ready attach-only Gateway reports attach required and never opens the link inside /state', async () => {
+  let attachCalls = 0;
+  const harness = routeHarness({ gateway: 'ready', pi: 'unavailable', command: 'gateway.exe start', canStart: false, linked: false, canAttach: true });
+  const withAttach = {
+    check: async () => ({ gateway: 'ready' as const, pi: 'unavailable' as const, command: 'gateway.exe start', canStart: false, linked: attachCalls > 0, canAttach: true }),
+    attach: async () => { attachCalls += 1; },
+  };
+  let handler: ((request: unknown, response: unknown) => Promise<void> | void) | undefined;
+  const server: RemoteUiWebServer = { host: '127.0.0.1', port: 18493,
+    register(route) { handler = route.handler as typeof handler; return () => {}; } };
+  const bridge = { state: async () => ({ sessions: [SUMMARY] }) } as unknown as RemoteUiBridge;
+  const settings = { async read() { return {}; } } as unknown as RemoteUiSettingsController;
+  registerRemoteUiRoutes(server, bridge, settings, undefined, undefined, withAttach);
+
+  const first = response();
+  await handler!(request('GET', '/rovewire-connect/state', { host: '127.0.0.1:18493' }), first);
+  const body = JSON.parse(first.body) as Record<string, unknown>;
+  assert.equal(body.attach, 'required', 'the first read asks the panel for the explicit attach');
+  assert.equal(body.linked, false);
+  assert.deepEqual(body.sessions, [], 'the read never renders an empty list as if it were the real one');
+  assert.equal(attachCalls, 0, '/state must not perform the cold attach inside its read budget');
+
+  const attached = response();
+  await handler!(request('POST', '/rovewire-connect/action',
+    { host: '127.0.0.1:18493', origin: 'http://127.0.0.1:18493', 'content-type': 'application/json' },
+    '{"type":"attach"}'), attached);
+  assert.equal(attached.status, 200);
+  assert.equal(attachCalls, 1);
+  assert.equal((JSON.parse(attached.body) as Record<string, unknown>).attached, true);
+
+  const after = response();
+  await handler!(request('GET', '/rovewire-connect/state', { host: '127.0.0.1:18493' }), after);
+  const live = JSON.parse(after.body) as Record<string, unknown>;
+  assert.equal(live.attach, 'ready');
+  assert.equal(live.linked, true);
+});
+
+test('concurrent attach requests share one bridge connect', async () => {
+  let calls = 0;
+  let release: (() => void) | undefined;
+  const checker = new GatewayStatusChecker({
+    gatewayMode: 'owned', gatewayCommand: 'gateway.exe', gatewayArgs: ['bridge'], attachOnReady: true,
+    transport: { running: false, state: 'idle' },
+    probe: async () => ({ gateway: 'ready', pi: 'unavailable' }),
+  }, async () => {}, false, async () => {
+    calls += 1;
+    await new Promise<void>((resolve) => { release = resolve; });
+  });
+  const one = checker.attach();
+  const two = checker.attach();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(calls, 1, 'a second panel request joins the in-flight attach');
+  release?.();
+  await Promise.all([one, two]);
+});
