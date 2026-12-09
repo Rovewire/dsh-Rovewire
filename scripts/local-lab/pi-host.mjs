@@ -11,14 +11,13 @@
  * a local mock, and no real Pi/DSH profile or credential is read.
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer, connect } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { WORKSPACE_ID } from './gateway.mjs';
 
 const here = join(fileURLToPath(import.meta.url), '..');
 const repo = join(here, '..', '..');
@@ -38,31 +37,45 @@ export function isOwnedPiMode(mode) {
   return OWNED_PI_MODES.has(mode);
 }
 
-/** Copy the adapter build and Pi package to a native path, patched for the wire. */
-function ensureCache() {
+/**
+ * Cache stamp for the /tmp adapter copy: the Pi package version plus the adapter
+ * dist build identity, so a rebuilt adapter is never served from the stale cache.
+ */
+export function adapterCacheStamp(adapterDir) {
   const piVersion = JSON.parse(
     readFileSync(join(adapterDir, 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json'), 'utf8'),
   ).version;
+  const cli = statSync(join(adapterDir, 'dist', 'cli.js'));
+  const host = readFileSync(join(adapterDir, 'dist', 'host.js'));
+  const hostHash = createHash('sha256').update(host).digest('hex');
+  return piVersion + ':' + cli.size + '-' + Math.round(cli.mtimeMs) + '-' + hostHash;
+}
+
+/**
+ * Require the cached adapter to be the shipped build: pi-Rovewire already emits
+ * string checkpoints (`native_checkpoint: encodeCheckpoint(`). A numeric
+ * checkpoint build is refused instead of being silently rewritten.
+ */
+export function assertShippedAdapter(hostJsText) {
+  if (!hostJsText.includes('native_checkpoint: encodeCheckpoint(')) {
+    throw new Error(
+      'cached adapter is not the shipped build: missing "native_checkpoint: encodeCheckpoint(" '
+      + '(refusing to patch a numeric-checkpoint adapter)',
+    );
+  }
+}
+
+/** Copy the adapter build and Pi package to a native path for the lab. */
+function ensureCache() {
   const marker = join(CACHE, 'marker');
-  const stamp = piVersion + ':' + 'v1';
+  const stamp = adapterCacheStamp(adapterDir);
   if (!existsSync(marker) || readFileSync(marker, 'utf8') !== stamp) {
     cpSync(join(adapterDir, 'dist'), join(CACHE, 'adapter', 'dist'), { recursive: true });
     cpSync(join(adapterDir, 'package.json'), join(CACHE, 'adapter', 'package.json'));
     cpSync(join(adapterDir, 'node_modules'), join(CACHE, 'pirun', 'node_modules'), { recursive: true });
     writeFileSync(marker, stamp);
   }
-  // Wire-compat shim: the shipped adapter serializes live-frame checkpoints as
-  // raw integers while the Gateway requires strings and checkpoints.ts says
-  // "strings on the wire". Restored on the ephemeral /tmp copy only.
-  const hostJs = join(CACHE, 'adapter', 'dist', 'host.js');
-  if (existsSync(hostJs)) {
-    const before = readFileSync(hostJs, 'utf8');
-    const patched = before
-      .replace('native_checkpoint: frame.checkpoint,', 'native_checkpoint: encodeCheckpoint(frame.checkpoint),')
-      .replace('next_live_checkpoint: encodeCheckpoint(frames.at(-1)?.native_checkpoint ?? after)',
-        'next_live_checkpoint: encodeCheckpoint(page.at(-1)?.checkpoint ?? after)');
-    if (patched !== before) writeFileSync(hostJs, patched);
-  }
+  assertShippedAdapter(readFileSync(join(CACHE, 'adapter', 'dist', 'host.js'), 'utf8'));
   return {
     adapterCli: join(CACHE, 'adapter', 'dist', 'cli.js'),
     piCli: join(CACHE, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js'),
@@ -193,6 +206,9 @@ function isolatedEnv(state) {
  * additions for the Rovewire plugin plus a cleanup function.
  */
 export async function startOwnedPiHost(mode, directory) {
+  // Loaded lazily so the pure cache helpers above can be imported (and tested)
+  // without booting the gateway fixture stack.
+  const { WORKSPACE_ID } = await import('./gateway.mjs');
   const cache = ensureCache();
   const state = join(directory, 'owned-pi');
   mkdirSync(state, { recursive: true });
