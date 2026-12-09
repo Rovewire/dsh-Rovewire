@@ -82,8 +82,9 @@ function statusFields(status: GatewayStatusSnapshot): Record<string, unknown> {
 /** Collect the provider projection without letting one slow read break the budget. */
 async function bounded<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
   return await new Promise<T | undefined>((resolve) => {
+    // Ref'ed on purpose: this promise is awaited, so its bound is what must
+    // end the wait when the wrapped work never settles.
     const timer = setTimeout(() => resolve(undefined), Math.max(1, ms));
-    timer.unref();
     work.then(
       (value) => { clearTimeout(timer); resolve(value); },
       () => { clearTimeout(timer); resolve(undefined); },

@@ -172,8 +172,9 @@ export async function readGatewayStatusRegistry(path: string): Promise<GatewaySt
 
 function deadline<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
   return new Promise<T | undefined>((resolve) => {
+    // The timer is intentionally ref'ed: the returned promise is awaited, so
+    // it must be what keeps the process alive until the bound is reached.
     const timer = setTimeout(() => resolve(undefined), Math.max(1, ms));
-    timer.unref();
     promise.then(
       (value) => { clearTimeout(timer); resolve(value); },
       () => { clearTimeout(timer); resolve(undefined); },
