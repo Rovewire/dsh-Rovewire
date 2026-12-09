@@ -117,6 +117,10 @@ window.__ModuleLoader__.load({
         view: undefined, permission: null, binding: null, panel: 'devices',
         settingsOpen: false, loading: false, error: '', creating: false, saveState: '', notice: '', dshSessions: false,
         hostSessions: false, hostStatus: null, hostDraft: [], hostRunningTools: [],
+        // Gateway and Pi layers are independent. `gateway: 'stopped'` selects
+        // the dedicated stopped view and suppresses every stale list below.
+        gateway: 'stopped', pi: 'unavailable', command: null, canStart: false, checking: false,
+        statusLoaded: false, launchNotice: '',
       };
       var listeners = new Set();
       var shadowDisposers = [];
@@ -156,7 +160,8 @@ window.__ModuleLoader__.load({
       }
 
       function refresh() {
-        update({ loading: true, error: '' });
+        if (state.checking) return Promise.resolve(undefined);
+        update({ loading: true, error: '', checking: true, launchNotice: '' });
         function fetchState() {
           return fetch(ROUTE + '/state').then(function (reply) {
             return reply.json().then(function (data) {
@@ -166,24 +171,83 @@ window.__ModuleLoader__.load({
           });
         }
         function accept(data) {
-          device = data.device || null;
-          update({ sessions: data.sessions || [], settings: data.settings || state.settings,
-            device: data.device || null, presets: (data.presets || []).map(clone), dshSessions: data.dshSessions === true,
-            hostSessions: data.hostSessions === true, hostStatus: data.hostStatus || null, loading: false, error: '' });
+          var gateway = data.gateway === 'ready' ? 'ready' : 'stopped';
+          var pi = data.pi === 'connected' || data.pi === 'disabled' ? data.pi : 'unavailable';
+          device = gateway === 'stopped' ? null : (data.device || null);
+          update({
+            gateway: gateway, pi: pi, command: typeof data.command === 'string' ? data.command : null,
+            canStart: data.canStart === true, checking: false, loading: false, error: '', statusLoaded: true,
+            sessions: gateway === 'stopped' ? [] : (data.sessions || []),
+            settings: data.settings || state.settings,
+            device: device,
+            presets: gateway === 'stopped' ? [] : (data.presets || []).map(clone),
+            dshSessions: gateway !== 'stopped' && data.dshSessions === true,
+            hostSessions: gateway !== 'stopped' && data.hostSessions === true,
+            hostStatus: gateway === 'stopped' ? null : (data.hostStatus || null),
+          });
         }
         return fetchState().then(accept).catch(function (error) {
+          update({ checking: false, loading: false });
           if (isAccessFailure(error)) { loseAccess(error); return; }
           // The first panel mount can race the host route registration; retry once.
           setTimeout(function () {
-            fetchState().then(accept).catch(function (retry) { loseAccess(retry); });
+            fetchState().then(accept).catch(function (retry) {
+              update({ checking: false });
+              loseAccess(retry);
+            });
           }, 400);
+        });
+      }
+
+      /**
+       * Launch the Gateway through the same configured command the packaged
+       * install uses. A browser has no local execute permission, so the host
+       * answers `canStart: false` plus the exact command; never run a shell here.
+       */
+      function startGateway() {
+        update({ error: '', launchNotice: '' });
+        return action('launch', {}).then(function (result) {
+          var patch = { gateway: result.gateway === 'ready' ? 'ready' : 'stopped',
+            pi: result.pi === 'connected' || result.pi === 'disabled' ? result.pi : 'unavailable',
+            command: typeof result.command === 'string' ? result.command : state.command,
+            canStart: result.canStart === true };
+          if (result.canStart !== true) {
+            patch.launchNotice = result.command
+              ? '浏览器无法启动本机进程。请复制下面的命令到终端执行：'
+              : (result.message || '未配置可用的 Gateway 启动命令。');
+          }
+          update(patch);
+          if (patch.gateway === 'ready') return refresh();
+          return result;
+        }).catch(function (error) { update({ error: error.message }); throw error; });
+      }
+
+      /** Re-check Gateway and adapter only. Never starts a process. */
+      function checkStatus() {
+        update({ error: '', checking: true, launchNotice: '' });
+        return fetch(ROUTE + '/check-status', { cache: 'no-store' }).then(function (reply) {
+          return reply.json();
+        }).then(function (data) {
+          var gateway = data.gateway === 'ready' ? 'ready' : 'stopped';
+          var pi = data.pi === 'connected' || data.pi === 'disabled' ? data.pi : 'unavailable';
+          if (gateway === 'stopped') device = null;
+          update({ gateway: gateway, pi: pi, checking: false, statusLoaded: true,
+            command: typeof data.command === 'string' ? data.command : state.command,
+            canStart: data.canStart === true,
+            sessions: gateway === 'stopped' ? [] : state.sessions,
+            loading: false });
+          return data;
+        }).catch(function (error) {
+          update({ checking: false, loading: false, error: error.message });
+          throw error;
         });
       }
 
       function loseAccess(error) {
         if (activeBinding) localSessionSelected();
         device = null;
-        update({ sessions: [], device: null, loading: false, error: error.message });
+        update({ sessions: [], device: null, presets: [], dshSessions: false, hostSessions: false, hostStatus: null,
+          loading: false, checking: false, error: error.message });
       }
 
       function clone(value) { return JSON.parse(JSON.stringify(value)); }
@@ -305,6 +369,7 @@ window.__ModuleLoader__.load({
         getSnapshot: snapshot, subscribe: subscribe, refresh: refresh, open: open, create: create,
         submit: submit, selectPermission: selectPermission, saveSettings: saveSettings,
         addDirectory: addDirectory, removeDirectory: removeDirectory, localSessionSelected: localSessionSelected,
+        startGateway: startGateway, checkStatus: checkStatus,
         setPanel: function (panel) { update({ panel: panel }); },
         toggleSettings: function () { update({ settingsOpen: !state.settingsOpen }); },
         dispose: dispose,
@@ -540,43 +605,66 @@ window.__ModuleLoader__.load({
         });
       }
 
+      // Follow loops are event-driven: a submission or an open row kicks one,
+      // a running/more view keeps it alive, and an idle view stops after a
+      // final confirmation. Failures are bounded so a stopped Gateway can
+      // never spin "reconnecting" forever.
+      var FOLLOW_LIMIT = 5;
+      var followFailures = { host: 0, dsh: 0 };
+
       function kickHost() {
-        if (!isHostBinding) return;
+        if (!isHostBinding) { kickDsh(); return; }
+        followFailures.host = 0;
         if (hostWatch) clearTimeout(hostWatch);
         hostWatch = setTimeout(followHost, 150);
+      }
+
+      function kickDsh() {
+        if (isHostBinding) return;
+        followFailures.dsh = 0;
+        if (dshWatch) clearTimeout(dshWatch);
+        dshWatch = setTimeout(followDsh, 0);
       }
 
       function followHost() {
         if (disposed) return;
         if (hostSyncing) { hostWatch = setTimeout(followHost, 200); return; }
+        if (followFailures.host >= FOLLOW_LIMIT) { update({ lastAgentError: '同步已暂停，请手动刷新或重新打开会话' }); return; }
         hostSyncing = true;
         action('sync', { sessionId: serverId }).then(function (result) {
           hostSyncing = false;
           if (disposed) return;
           if (result.status !== 'ok') throw Object.assign(new Error(result.message), { code: result.code });
+          followFailures.host = 0;
           project(result.view);
-          hostWatch = setTimeout(followHost, result.view && result.view.running ? 250 : 1200);
+          // Live tail only while the host reports running; idle stops.
+          if (result.view && result.view.running) hostWatch = setTimeout(followHost, 400);
         }).catch(function (error) {
           hostSyncing = false;
           if (disposed) return;
           if (isAccessFailure(error)) { loseAccess(error); return; }
+          followFailures.host += 1;
           update({ lastAgentError: error.message });
-          hostWatch = setTimeout(followHost, 1500);
+          if (followFailures.host < FOLLOW_LIMIT) hostWatch = setTimeout(followHost, 1500);
         });
       }
 
       function followDsh() {
         if (disposed) return;
+        if (followFailures.dsh >= FOLLOW_LIMIT) { update({ lastAgentError: '同步已暂停，请手动刷新或重新打开会话' }); return; }
         action('sync', { sessionId: serverId, after: dshCursor }).then(function (result) {
           if (disposed) return;
           if (result.status !== 'ok') throw Object.assign(new Error(result.message), { code: result.code });
+          followFailures.dsh = 0;
           project(result.view);
-          dshWatch = setTimeout(followDsh, result.view.more ? 0 : 150);
+          if (result.view && result.view.more) dshWatch = setTimeout(followDsh, 0);
+          else if (result.view && result.view.running) dshWatch = setTimeout(followDsh, 500);
         }).catch(function (error) {
           if (disposed) return;
           if (isAccessFailure(error)) { loseAccess(error); return; }
+          followFailures.dsh += 1;
           update({ lastAgentError: error.message });
-          dshWatch = setTimeout(followDsh, 1000);
+          if (followFailures.dsh < FOLLOW_LIMIT) dshWatch = setTimeout(followDsh, 1000);
         });
       }
 
@@ -919,6 +1007,57 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** Layered status: Gateway and Pi are separate levels, never one "offline". */
+    function gatewayLayerText(gateway, pi) {
+      if (gateway === 'stopped') return 'Gateway 已停止';
+      if (pi === 'disabled') return 'Gateway 已就绪 · Pi 适配器已禁用';
+      if (pi === 'unavailable') return 'Gateway 已就绪 · Pi 适配器未连接';
+      return 'Gateway 已就绪 · Pi 适配器已连接';
+    }
+
+    function GatewayStoppedView(props) {
+      var snapshot = props.snapshot;
+      var [copied, setCopied] = useState(false);
+      var copy = function () {
+        if (!snapshot.command) return;
+        try {
+          navigator.clipboard.writeText(snapshot.command).then(function () { setCopied(true); },
+            function () { setCopied(false); });
+        } catch (error) { setCopied(false); }
+      };
+      return h('div', { 'data-gateway-stopped': '', style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0,
+        padding: 16, gap: 12, background: 'var(--dsw-alias-bg-base)' } },
+        h('div', { style: tokenStyle({ fontWeight: 600, fontSize: 14 }) },
+          snapshot.statusLoaded ? 'Gateway 未运行' : '正在检查 Gateway 状态…'),
+        h('div', { style: tokenStyle({ color: 'var(--dsw-alias-label-secondary)', lineHeight: '20px' }) },
+          'Rovewire Gateway 当前未启动，因此没有设备、会话或操作可显示。启动 Gateway 后点击「查看状态」重新检查。'),
+        h('div', { style: { display: 'flex', gap: 8 } },
+          h('button', { type: 'button', 'data-gateway-start': '', disabled: snapshot.checking,
+            onClick: function () { store.startGateway().catch(function () {}); },
+            style: tokenStyle({ padding: '5px 14px', border: 'none', borderRadius: 'var(--dsw-radius-md, 8px)',
+              background: 'var(--dsw-alias-state-business-primary)', color: '#fff',
+              cursor: snapshot.checking ? 'default' : 'pointer' }) },
+            snapshot.checking ? '检查中…' : '启动'),
+          h('button', { type: 'button', 'data-gateway-check': '', disabled: snapshot.checking,
+            onClick: function () { store.checkStatus().catch(function () {}); },
+            style: tokenStyle({ padding: '5px 14px', border: '0.5px solid var(--dsw-alias-border-l3)',
+              borderRadius: 'var(--dsw-radius-md, 8px)', background: 'transparent',
+              cursor: snapshot.checking ? 'default' : 'pointer' }) }, '查看状态')),
+        snapshot.launchNotice ? h('div', { role: 'status', style: tokenStyle({ color: 'var(--dsw-alias-label-secondary)' }) }, snapshot.launchNotice) : null,
+        snapshot.launchNotice && snapshot.command
+          ? h('div', { style: { display: 'flex', gap: 8, alignItems: 'stretch' } },
+              h('code', { 'data-gateway-command': '', title: snapshot.command, style: tokenStyle({
+                flex: 1, padding: '6px 8px', borderRadius: 'var(--dsw-radius-sm, 6px)',
+                background: 'var(--dsw-alias-bg-layer-1)', border: '0.5px solid var(--dsw-alias-border-l3)',
+                fontFamily: 'ui-monospace, monospace', fontSize: 12, overflow: 'auto', whiteSpace: 'pre-wrap' }) }, snapshot.command),
+              h('button', { type: 'button', onClick: copy,
+                style: tokenStyle({ padding: '5px 10px', border: '0.5px solid var(--dsw-alias-border-l3)',
+                  borderRadius: 'var(--dsw-radius-sm, 6px)', background: 'transparent', cursor: 'pointer' }) }, copied ? '已复制' : '复制'))
+          : null,
+        snapshot.error ? h('div', { role: 'alert', style: tokenStyle({ color: 'var(--dsw-alias-state-error-primary)' }) }, snapshot.error) : null,
+      );
+    }
+
     function RemotePanel(props) {
       var snapshot = useStoreValue();
       var [creating, setCreating] = useState(false);
@@ -926,6 +1065,9 @@ window.__ModuleLoader__.load({
       useEffect(function () { store.refresh(); }, []);
       var settings = snapshot.settings;
       var settingsOpen = snapshot.settingsOpen;
+      // Stopped Gateway: explanation plus exactly「启动」「查看状态」; no stale
+      // device/session/action lists and no endless reconnect indicator.
+      if (snapshot.gateway !== 'ready') return h(GatewayStoppedView, { snapshot: snapshot });
       return h('div', { style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, background: 'var(--dsw-alias-bg-base)' } },
         h('div', { style: { display: 'flex', alignItems: 'center', height: 38, padding: '0 6px 0 12px', gap: 4,
           borderBottom: '0.5px solid var(--dsw-alias-border-l3)', flex: 'none' } },
@@ -942,6 +1084,10 @@ window.__ModuleLoader__.load({
           h('div', { style: { flex: 1 } }),
           snapshot.loading ? h('span', { style: tokenStyle({ fontSize: 12, color: 'var(--dsw-alias-label-caption)' }) }, '同步中…') : null),
         snapshot.error ? h('div', { role: 'alert', style: tokenStyle({ color: 'var(--dsw-alias-state-error-primary)', padding: '0 12px 8px' }) }, snapshot.error) : null,
+        h('div', { role: 'status', 'data-gateway-layer': snapshot.gateway, 'data-pi-layer': snapshot.pi,
+            style: tokenStyle({ margin: '0 12px 8px', padding: '8px 10px', borderRadius: 'var(--dsw-radius-md, 8px)',
+              border: '0.5px solid var(--dsw-alias-border-l3)', color: 'var(--dsw-alias-label-secondary)' }) },
+            gatewayLayerText(snapshot.gateway, snapshot.pi)),
         snapshot.hostSessions && snapshot.hostStatus && snapshot.hostStatus.kind !== 'ready'
           ? h('div', { role: 'status', 'data-host-status': snapshot.hostStatus.kind,
               style: tokenStyle({ margin: '0 12px 8px', padding: '8px 10px', borderRadius: 'var(--dsw-radius-md, 8px)',

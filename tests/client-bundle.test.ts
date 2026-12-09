@@ -51,3 +51,23 @@ test('the remote main panel keeps an embedded management column and releases loc
   assert.match(packaged, /localSessionSelected/);
   assert.doesNotMatch(packaged, /rovewire-debug/);
 });
+
+test('the stopped Gateway view keeps only the explanation and the two actions', async () => {
+  const packaged = await text('client.js');
+  assert.match(packaged, /data-gateway-stopped/);
+  assert.match(packaged, /data-gateway-start/);
+  assert.match(packaged, /data-gateway-check/);
+  assert.match(packaged, /data-gateway-command/);
+  assert.match(packaged, /浏览器无法启动本机进程/);
+  // The stopped branch returns before any device/session toolbar renders.
+  assert.match(packaged, /if \(snapshot\.gateway !== 'ready'\) return h\(GatewayStoppedView/);
+});
+
+test('follow loops are bounded and do not loop forever after a failure', async () => {
+  const packaged = await text('client.js');
+  assert.match(packaged, /var FOLLOW_LIMIT = 5;/);
+  assert.match(packaged, /if \(followFailures\.host < FOLLOW_LIMIT\) hostWatch = setTimeout\(followHost, 1500\)/);
+  assert.match(packaged, /if \(followFailures\.dsh < FOLLOW_LIMIT\) dshWatch = setTimeout\(followDsh, 1000\)/);
+  assert.equal(packaged.split('setTimeout(followHost, 1500)').length - 1, 1, 'no unguarded host retry remains');
+  assert.equal(packaged.split('setTimeout(followDsh, 1000)').length - 1, 1, 'no unguarded DSH retry remains');
+});
