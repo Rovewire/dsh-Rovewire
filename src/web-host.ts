@@ -77,6 +77,10 @@ function statusFields(status: GatewayStatusSnapshot): Record<string, unknown> {
     canStart: status.canStart,
     linked: status.linked,
     canAttach: status.canAttach === true,
+    // The panel only projects live sessions after the explicit attach step.
+    // Distinguish "attach has not happened yet" from "attach is running" so the
+    // first load shows work in progress instead of an empty device list.
+    attach: status.gateway !== 'ready' ? 'none' : status.linked ? 'ready' : status.canAttach === true ? 'required' : 'unavailable',
   };
 }
 
@@ -152,7 +156,7 @@ export function registerRemoteUiRoutes(
         json(response, 400, { status: 'error', code: 'invalid_input', message: String(error instanceof Error ? error.message : error) });
         return;
       }
-      if (body.type === 'launch' || body.type === 'check-status') {
+      if (body.type === 'launch' || body.type === 'check-status' || body.type === 'attach') {
         let checked: GatewayStatusSnapshot | undefined;
         try {
           checked = status === undefined ? undefined : await status.check();
@@ -160,6 +164,29 @@ export function registerRemoteUiRoutes(
           checked = undefined;
         }
         const safe = checked ?? { gateway: 'stopped' as const, pi: 'unavailable' as const, command: null, canStart: false, linked: false };
+        if (body.type === 'attach') {
+          // Explicit attach-only link step. It never runs a browser-supplied
+          // command and never starts a Gateway that no host has; the checker
+          // only opens the configured attach bridge to a Gateway that a status
+          // read proved ready. The panel calls this immediately after seeing
+          // `attach: 'required'`, then re-reads the projection.
+          if (safe.gateway !== 'ready' || status?.attach === undefined) {
+            json(response, 200, { status: 'ok', ...statusFields(safe), attached: false });
+            return;
+          }
+          try {
+            await status.attach();
+          } catch (error) {
+            json(response, 200, {
+              status: 'ok', ...statusFields(safe), attached: false,
+              message: error instanceof Error ? error.message : String(error),
+            });
+            return;
+          }
+          const after = await status.check().catch(() => undefined);
+          json(response, 200, { status: 'ok', ...statusFields(after ?? safe), attached: after?.linked === true });
+          return;
+        }
         json(response, 200, body.type === 'launch' ? await launchResult(safe, status) : { status: 'ok', ...statusFields(safe) });
         return;
       }
@@ -225,11 +252,21 @@ async function stateRoute(
       });
       return;
     }
-    // Reading live sessions requires this process's own link. When the
-    // configured entry can only attach (never spawn), a ready Gateway is
-    // provably safe to open here; otherwise report the local catalog/replica
-    // projection, which is store-only and never opens a connection.
-    if (!checked.linked && checked.canAttach !== true) {
+    // Reading live sessions requires this process's own link. A cold attach is
+    // a bridge spawn plus Hello and does not fit the panel's read budget, so
+    // this route never performs it implicitly: an attach-only entry reports
+    // `attach: 'required'` and the panel explicitly requests the attach step,
+    // then re-reads. An owned entry stays store-only here and shows the local
+    // catalog/replica projection, which never opens a connection.
+    if (!checked.linked && checked.canAttach === true) {
+      json(response, 200, {
+        status: 'ok', ...base,
+        device: null, presets: [], sessions: [],
+        hostSessions: false, dshSessions: false,
+      });
+      return;
+    }
+    if (!checked.linked) {
       const local = await bounded<Record<string, unknown>>(
         bridge.state() as unknown as Promise<Record<string, unknown>>, STATE_BUDGET_MS - (Date.now() - started));
       json(response, 200, {

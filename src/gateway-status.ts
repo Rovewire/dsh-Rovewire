@@ -97,6 +97,13 @@ export interface GatewayStatusCheckerOptions {
 export interface GatewayStatusProvider {
   check(): Promise<GatewayStatusSnapshot>;
   /**
+   * Open the attach-only link to a ready Gateway. This spawns the configured
+   * bridge when it is not already running, so it is a privileged local action
+   * budgeted separately from the status read; the browser itself never calls
+   * a shell. A provider without this method keeps the store-only behavior.
+   */
+  attach?(): Promise<void>;
+  /**
    * Execute the configured start command through the normal transport entry.
    * Only a host that actually owns local execution authority may expose this
    * to the panel; the browser route must never call it.
@@ -212,13 +219,18 @@ function deadline<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
 export class GatewayStatusChecker implements GatewayStatusProvider {
   readonly #options: GatewayStatusCheckerOptions;
   readonly #start: (() => Promise<void>) | undefined;
+  readonly #attach: (() => Promise<void>) | undefined;
+  /** One in-flight attach shared by concurrent panel requests. */
+  #attaching: Promise<void> | undefined;
   /** Desktop hosts opt in explicitly; the browser default stays read-only. */
   readonly canLaunch: boolean;
 
-  constructor(options: GatewayStatusCheckerOptions, start?: () => Promise<void>, canLaunch = false) {
+  constructor(options: GatewayStatusCheckerOptions, start?: () => Promise<void>, canLaunch = false,
+    attach?: () => Promise<void>) {
     this.#options = options;
     this.#start = start;
     this.canLaunch = canLaunch;
+    this.#attach = attach;
   }
 
   /** Full configured start command, independent of the current state. */
@@ -259,6 +271,25 @@ export class GatewayStatusChecker implements GatewayStatusProvider {
       linked,
       canAttach: gateway === 'ready' && !linked && this.#options.attachOnReady === true,
     };
+  }
+
+  /**
+   * Open the attach-only link. This is the cold-start connect (bridge spawn
+   * plus Hello), so it carries the transport's own connect timeout instead of
+   * the panel's read budget. Concurrent requests share one attempt.
+   */
+  async attach(): Promise<void> {
+    if (this.#attach === undefined) return;
+    if (this.#options.transport?.running === true) return;
+    const inFlight = this.#attaching;
+    if (inFlight !== undefined) return await inFlight;
+    const attempt = this.#attach();
+    this.#attaching = attempt;
+    try {
+      await attempt;
+    } finally {
+      if (this.#attaching === attempt) this.#attaching = undefined;
+    }
   }
 
   /**

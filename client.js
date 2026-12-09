@@ -120,7 +120,7 @@ window.__ModuleLoader__.load({
         // Gateway and Pi layers are independent. `gateway: 'stopped'` selects
         // the dedicated stopped view and suppresses every stale list below.
         gateway: 'stopped', pi: 'unavailable', command: null, canStart: false, checking: false,
-        statusLoaded: false, launchNotice: '',
+        statusLoaded: false, launchNotice: '', attach: 'none',
       };
       var listeners = new Set();
       var shadowDisposers = [];
@@ -184,9 +184,19 @@ window.__ModuleLoader__.load({
             dshSessions: gateway !== 'stopped' && data.dshSessions === true,
             hostSessions: gateway !== 'stopped' && data.hostSessions === true,
             hostStatus: gateway === 'stopped' ? null : (data.hostStatus || null),
+            // A ready Gateway with an attach-only entry has not opened this
+            // process's link yet. The panel performs that explicit step (a
+            // bridge spawn plus Hello) instead of waiting on an empty list.
+            attach: gateway === 'stopped' ? 'none' : (data.attach || (data.linked === true ? 'ready' : 'required')),
           });
+          return data;
         }
-        return fetchState().then(accept).catch(function (error) {
+        return fetchState().then(accept).then(function (data) {
+          if (data && data.gateway === 'ready' && data.linked !== true && data.attach === 'required') {
+            return attachThenRefresh();
+          }
+          return data;
+        }).catch(function (error) {
           update({ checking: false, loading: false });
           if (isAccessFailure(error)) { loseAccess(error); return; }
           // The first panel mount can race the host route registration; retry once.
@@ -196,6 +206,26 @@ window.__ModuleLoader__.load({
               loseAccess(retry);
             });
           }, 400);
+        });
+      }
+
+      /**
+       * Open the attach-only link once, then read the real projection. The host
+       * budgets this separately from the status read, so a cold bridge spawn
+       * cannot turn the first panel load into an empty list.
+       */
+      function attachThenRefresh() {
+        update({ loading: true, attach: 'working' });
+        return action('attach', {}).then(function (result) {
+          if (result && result.attached === true) {
+            update({ attach: 'ready', loading: false });
+            return refresh();
+          }
+          update({ attach: 'failed', loading: false, error: result && result.message ? result.message : '无法连接本机 Gateway' });
+          return result;
+        }).catch(function (error) {
+          update({ attach: 'failed', loading: false, error: error.message });
+          throw error;
         });
       }
 
@@ -223,8 +253,8 @@ window.__ModuleLoader__.load({
       }
 
       /** Re-check Gateway and adapter only. Never starts a process. */
-      function checkStatus() {
-        update({ error: '', checking: true, launchNotice: '' });
+      function checkStatus(silent) {
+        if (silent !== true) update({ error: '', launchNotice: '' });
         return fetch(ROUTE + '/check-status', { cache: 'no-store' }).then(function (reply) {
           return reply.json();
         }).then(function (data) {
@@ -234,11 +264,19 @@ window.__ModuleLoader__.load({
           update({ gateway: gateway, pi: pi, checking: false, statusLoaded: true,
             command: typeof data.command === 'string' ? data.command : state.command,
             canStart: data.canStart === true,
+            // A ready Gateway with no live link needs the explicit attach step,
+            // whether this is the first load or a recovery after a stop.
+            attach: gateway === 'stopped' ? 'none'
+              : (data.linked === true ? 'ready' : (state.attach === 'working' ? 'working' : 'required')),
             sessions: gateway === 'stopped' ? [] : state.sessions,
             loading: false });
+          if (gateway === 'ready' && data.linked !== true && state.attach === 'required') {
+            return attachThenRefresh().then(function () { return data; }, function () { return data; });
+          }
           return data;
         }).catch(function (error) {
-          update({ checking: false, loading: false, error: error.message });
+          update({ checking: false, loading: false });
+          if (silent !== true) update({ error: error.message });
           throw error;
         });
       }
@@ -1062,12 +1100,28 @@ window.__ModuleLoader__.load({
       var snapshot = useStoreValue();
       var [creating, setCreating] = useState(false);
       var [workspacePath, setWorkspacePath] = useState('');
-      useEffect(function () { store.refresh(); }, []);
+      // One initial read; while the panel stays mounted a slow status poll
+      // reflects a Gateway stop or recovery without a manual refresh. It is a
+      // read-only check: it never starts anything.
+      useEffect(function () {
+        store.refresh();
+        var timer = setInterval(function () { store.checkStatus().catch(function () {}); }, 3000);
+        return function () { clearInterval(timer); };
+      }, []);
       var settings = snapshot.settings;
       var settingsOpen = snapshot.settingsOpen;
       // Stopped Gateway: explanation plus exactly「启动」「查看状态」; no stale
       // device/session/action lists and no endless reconnect indicator.
       if (snapshot.gateway !== 'ready') return h(GatewayStoppedView, { snapshot: snapshot });
+      // First load of an attach-only entry: show that the local link is being
+      // opened instead of rendering an empty device list while it connects.
+      if (snapshot.attach === 'working' || (snapshot.attach === 'required' && snapshot.loading)) {
+        return h('div', { 'data-gateway-attaching': '', style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0,
+          padding: 16, gap: 10, background: 'var(--dsw-alias-bg-base)' } },
+          h('div', { style: tokenStyle({ fontWeight: 600, fontSize: 14 }) }, '正在连接 Gateway…'),
+          h('div', { style: tokenStyle({ color: 'var(--dsw-alias-label-secondary)' }) },
+            'Gateway 已就绪，正在打开本机连接并读取远端会话。'));
+      }
       return h('div', { style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, background: 'var(--dsw-alias-bg-base)' } },
         h('div', { style: { display: 'flex', alignItems: 'center', height: 38, padding: '0 6px 0 12px', gap: 4,
           borderBottom: '0.5px solid var(--dsw-alias-border-l3)', flex: 'none' } },

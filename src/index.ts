@@ -551,7 +551,12 @@ function install(ctx: Context, config: Config | undefined, host?: RovewireHostAd
       // Only an attach-only bridge can open a link to a ready Gateway without
       // risking a new process; an owned bridge must stay store-only.
       ...(service.config.gatewayAttachOnly ? { attachOnReady: true } : {}),
-    }, async () => { await gateway.connect(); });
+    }, async () => { await gateway.connect(); }, false,
+      // Explicit attach step, available only for an attach-only entry. A cold
+      // connect is a bridge spawn plus Hello, so it runs outside the panel's
+      // one-second status read and the panel requests it after `attach:
+      // required`. An owned entry stays store-only.
+      service.config.gatewayAttachOnly ? async () => { await gateway.connect(); } : undefined);
     scope.fiber.effect(() => registerRemoteUiRoutes(server, bridge, settings, dsh, hostUi, status), 'rovewire:web-host');
   });
 }
