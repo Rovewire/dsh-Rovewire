@@ -1,0 +1,117 @@
+/**
+ * Read-only probe of a running Gateway's loopback control endpoint.
+ *
+ * The terminal entry point writes `gateway.lock` beside the configuration and
+ * serves a one-line JSON control protocol on a loopback port. This module only
+ * reads the lock and asks `{"op":"status"}`; it never starts, stops, or
+ * otherwise changes the Gateway, and it never spawns a process.
+ *
+ * The reply is the Gateway's own report, so the Pi layer reflects the adapter
+ * the Gateway is configured to attach to rather than a guess made here.
+ *
+ * @module
+ */
+import { readFile } from 'node:fs/promises';
+import { connect } from 'node:net';
+import { join } from 'node:path';
+import type { PiLayerState } from './gateway-status.js';
+
+/** Lock document written by the Gateway instance lock. */
+export interface GatewayLockRecord {
+  readonly version?: number;
+  readonly pid?: number;
+  readonly control_address?: string;
+  readonly pi_address?: string | null;
+}
+
+/** One probed control status, narrowed to the fields the sidebar uses. */
+export interface GatewayControlStatus {
+  readonly gateway: 'ready';
+  readonly pid: number;
+  readonly pi: PiLayerState;
+}
+
+const PROBE_TIMEOUT_MS = 400;
+
+/** Read `gateway.lock` from a data directory, or `undefined` when absent. */
+export async function readGatewayLock(dataDir: string): Promise<GatewayLockRecord | undefined> {
+  let text: string;
+  try {
+    text = await readFile(join(dataDir, 'gateway.lock'), 'utf8');
+  } catch {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined;
+    return parsed as GatewayLockRecord;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseAddress(value: string): { host: string; port: number } | undefined {
+  const split = value.lastIndexOf(':');
+  if (split <= 0) return undefined;
+  const host = value.slice(0, split);
+  const port = Number(value.slice(split + 1));
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+  return { host, port };
+}
+
+function piLayer(value: unknown): PiLayerState {
+  if (value === 'available' || value === 'connected' || value === 'online') return 'connected';
+  if (value === 'disabled') return 'disabled';
+  return 'unavailable';
+}
+
+/**
+ * Ask one running Gateway for its status.
+ *
+ * Returns `undefined` when the lock is missing or malformed, the endpoint does
+ * not answer inside the bound, or the reply is not a status document. A stale
+ * lock is therefore reported as "no answer", which the caller treats as
+ * stopped.
+ */
+export async function probeGatewayControl(dataDir: string, timeoutMs = PROBE_TIMEOUT_MS): Promise<GatewayControlStatus | undefined> {
+  const lock = await readGatewayLock(dataDir);
+  const address = typeof lock?.control_address === 'string' ? parseAddress(lock.control_address) : undefined;
+  if (address === undefined) return undefined;
+  return await new Promise<GatewayControlStatus | undefined>((resolve) => {
+    let settled = false;
+    const finish = (value: GatewayControlStatus | undefined): void => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(value);
+    };
+    const socket = connect({ host: address.host, port: address.port });
+    const timer = setTimeout(() => finish(undefined), timeoutMs);
+    timer.unref();
+    let buffer = '';
+    socket.setEncoding('utf8');
+    socket.once('connect', () => socket.write('{"op":"status"}\n'));
+    socket.on('data', (chunk: string) => {
+      buffer += chunk;
+      const newline = buffer.indexOf('\n');
+      if (newline < 0) return;
+      clearTimeout(timer);
+      try {
+        const parsed: unknown = JSON.parse(buffer.slice(0, newline));
+        if (typeof parsed !== 'object' || parsed === null) return finish(undefined);
+        const reply = parsed as Record<string, unknown>;
+        const status = reply.status;
+        if (typeof status !== 'object' || status === null) return finish(undefined);
+        const value = status as Record<string, unknown>;
+        if (value.gateway !== 'running') return finish(undefined);
+        const pid = typeof value.pid === 'number' ? value.pid : 0;
+        finish({ gateway: 'ready', pid, pi: piLayer(value.pi) });
+      } catch {
+        finish(undefined);
+      }
+    });
+    socket.once('error', () => finish(undefined));
+    socket.once('close', () => finish(undefined));
+    socket.once('timeout', () => finish(undefined));
+  });
+}

@@ -43,6 +43,7 @@ export const Config = Schema.object({
   identity: Schema.string().pattern(/^[0-9a-f]{64}$/),
   replicaPath: text().description('Directory for the confirmed Session replica and verified detail cache.'),
   gatewayStatusPath: text().description('Read-only Gateway status registry the sidebar checks; it is never spawned or connected by a status read.'),
+  gatewayDataDir: text().description('Directory holding gateway.lock; the sidebar probes the Gateway control endpoint read-only and never starts a process.'),
   device: Schema.union([Schema.object({
     id: id(),
     label: text(),
