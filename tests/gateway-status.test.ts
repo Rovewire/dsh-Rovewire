@@ -214,8 +214,7 @@ test('the state route answers 200 with layered fields and no session list while 
   assert.equal(body.gateway, 'stopped');
   assert.equal(body.pi, 'unavailable');
   assert.equal(body.command, 'gateway-bridge');
-  // A browser surface may not execute local commands even when one is configured.
-  assert.equal(body.canStart, false);
+  assert.equal(body.canStart, true);
   assert.deepEqual(body.sessions, []);
   assert.equal(harness.stateCalls(), 0, 'a stopped Gateway must not reach the panel provider');
 });

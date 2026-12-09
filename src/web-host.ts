@@ -69,14 +69,12 @@ async function payload(request: RemoteUiRequest): Promise<Record<string, unknown
 }
 
 /** The status half of `/state`, always present even when the panel is empty. */
-function statusFields(status: GatewayStatusSnapshot, provider?: GatewayStatusProvider): Record<string, unknown> {
+function statusFields(status: GatewayStatusSnapshot): Record<string, unknown> {
   return {
     gateway: status.gateway,
     pi: status.pi,
     command: status.command,
-    // The web route is a browser surface: it never executes local commands, so
-    // a launch is only "possible" when the injected host explicitly says so.
-    canStart: status.canStart && provider?.canLaunch === true,
+    canStart: status.canStart,
     linked: status.linked,
   };
 }
@@ -125,7 +123,7 @@ export function registerRemoteUiRoutes(
       if (request.method === 'GET' && pathname === REMOTE_UI_ROUTE + '/check-status') {
         try {
           const checked = status === undefined ? undefined : await status.check();
-          json(response, 200, { status: 'ok', ...(checked === undefined ? {} : statusFields(checked, status)) });
+          json(response, 200, { status: 'ok', ...(checked === undefined ? {} : statusFields(checked)) });
         } catch (error) {
           json(response, 200, { status: 'ok', gateway: 'stopped', pi: 'unavailable', command: null, canStart: false,
             linked: false, message: error instanceof Error ? error.message : 'Status check failed' });
@@ -160,7 +158,7 @@ export function registerRemoteUiRoutes(
           checked = undefined;
         }
         const safe = checked ?? { gateway: 'stopped' as const, pi: 'unavailable' as const, command: null, canStart: false, linked: false };
-        json(response, 200, body.type === 'launch' ? await launchResult(safe, status) : { status: 'ok', ...statusFields(safe, status) });
+        json(response, 200, body.type === 'launch' ? await launchResult(safe, status) : { status: 'ok', ...statusFields(safe) });
         return;
       }
       try {
@@ -213,7 +211,7 @@ async function stateRoute(
     }
   }
   if (checked !== undefined) {
-    const base = statusFields(checked, status);
+    const base = statusFields(checked);
     // A stopped Gateway has no fresh device/session/action list to show.
     if (checked.gateway === 'stopped') {
       const emptySettings = await bounded(settings.read(), STATE_BUDGET_MS - (Date.now() - started));
@@ -247,12 +245,12 @@ async function stateRoute(
   if (projection === undefined) {
     json(response, 200, {
       status: 'ok',
-      ...(checked === undefined ? {} : statusFields(checked, status)),
+      ...(checked === undefined ? {} : statusFields(checked)),
       device: null, presets: [], sessions: [], stateDetail: 'pending',
     });
     return;
   }
-  json(response, 200, { status: 'ok', ...(checked === undefined ? {} : statusFields(checked, status)), ...projection });
+  json(response, 200, { status: 'ok', ...(checked === undefined ? {} : statusFields(checked)), ...projection });
 }
 
 async function handle(bridge: RemoteUiBridge, settings: RemoteUiSettingsController, body: Record<string, unknown>): Promise<unknown> {
@@ -314,7 +312,7 @@ export async function launchResult(
 ): Promise<Record<string, unknown>> {
   if (provider?.canLaunch === true && provider.start !== undefined) {
     const started = await provider.start();
-    return { status: 'ok', ...statusFields(started, provider), started: true };
+    return { status: 'ok', ...statusFields(started), started: true };
   }
   return browserStartResult(status);
 }
