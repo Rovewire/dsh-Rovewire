@@ -114,6 +114,19 @@ export interface Config {
    * from the Gateway rather than from a guess. Never starts a process.
    */
   readonly gatewayDataDir?: string;
+  /**
+   * R1: the official terminal command that starts the Gateway, shown to the
+   * user while it is stopped. It is display text only and is never executed
+   * by the browser; `gatewayCommand` below remains the internal stdio bridge.
+   */
+  readonly gatewayStartCommand?: string;
+  readonly gatewayStartArgs?: readonly string[];
+  /**
+   * R1: the configured `gatewayCommand` is an attach-only bridge that refuses
+   * to start a Gateway. The sidebar may then open the link to a ready Gateway
+   * on the first panel load instead of staying store-only.
+   */
+  readonly gatewayAttachOnly?: boolean;
 }
 
 /** Validated configuration with every default resolved. */
@@ -141,6 +154,9 @@ export interface ResolvedConfig {
   readonly replicaPath: string | undefined;
   readonly gatewayStatusPath: string | undefined;
   readonly gatewayDataDir: string | undefined;
+  readonly gatewayStartCommand: string | undefined;
+  readonly gatewayStartArgs: readonly string[];
+  readonly gatewayAttachOnly: boolean;
 }
 
 export const Config = configSchema;
@@ -248,6 +264,18 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
   if (gatewayDataDir !== undefined && !isNonEmptyString(gatewayDataDir)) {
     throw new ConfigError('config.gatewayDataDir must be a non-empty string');
   }
+  const gatewayStartCommand = config.gatewayStartCommand;
+  if (gatewayStartCommand !== undefined && !isNonEmptyString(gatewayStartCommand)) {
+    throw new ConfigError('config.gatewayStartCommand must be a non-empty string');
+  }
+  const gatewayStartArgs = config.gatewayStartArgs;
+  if (gatewayStartArgs !== undefined && !isStringArray(gatewayStartArgs)) {
+    throw new ConfigError('config.gatewayStartArgs must be an array of strings');
+  }
+  const gatewayAttachOnly = config.gatewayAttachOnly ?? false;
+  if (typeof gatewayAttachOnly !== 'boolean') {
+    throw new ConfigError('config.gatewayAttachOnly must be a boolean');
+  }
   const capabilities =
     config.capabilities ?? (transport === 'gateway' ? GATEWAY_CAPABILITIES : DEFAULT_CAPABILITIES);
   if (!isStringArray(capabilities)) throw new ConfigError('config.capabilities must be an array of strings');
@@ -275,6 +303,9 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
     replicaPath,
     gatewayStatusPath,
     gatewayDataDir,
+    gatewayStartCommand,
+    gatewayStartArgs: gatewayStartArgs ?? [],
+    gatewayAttachOnly,
   };
 }
 
@@ -502,6 +533,8 @@ function install(ctx: Context, config: Config | undefined, host?: RovewireHostAd
       gatewayMode: service.config.gatewayMode,
       ...(service.config.gatewayCommand === undefined ? {} : { gatewayCommand: service.config.gatewayCommand }),
       gatewayArgs: service.config.gatewayArgs,
+      ...(service.config.gatewayStartCommand === undefined ? {} : { startCommand: service.config.gatewayStartCommand }),
+      ...(service.config.gatewayStartArgs.length === 0 ? {} : { startArgs: service.config.gatewayStartArgs }),
       hostSessions: service.config.hostSessions,
       ...(service.config.gatewayStatusPath === undefined ? {} : { registryPath: service.config.gatewayStatusPath }),
       // Read-only: this is a getter over the last gated host read, and it is
@@ -515,6 +548,9 @@ function install(ctx: Context, config: Config | undefined, host?: RovewireHostAd
           return probed === undefined ? {} : { gateway: probed.gateway, pi: probed.pi };
         },
       }),
+      // Only an attach-only bridge can open a link to a ready Gateway without
+      // risking a new process; an owned bridge must stay store-only.
+      ...(service.config.gatewayAttachOnly ? { attachOnReady: true } : {}),
     }, async () => { await gateway.connect(); });
     scope.fiber.effect(() => registerRemoteUiRoutes(server, bridge, settings, dsh, hostUi, status), 'rovewire:web-host');
   });
