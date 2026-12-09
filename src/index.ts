@@ -25,6 +25,7 @@ import { SessionCatalog, FileSessionCatalogStore, MemorySessionCatalogStore } fr
 import { RemoteUiBridge, RemoteUiSettingsController } from './remote-ui.js';
 import { FileRemoteUiSettingsStore, MemoryRemoteUiSettingsStore } from './remote-ui-settings.js';
 import { registerRemoteUiRoutes, type RemoteUiWebServer } from './web-host.js';
+import { GatewayStatusChecker, PiStatusRegistry } from './gateway-status.js';
 import { DshRequesterUi } from './dsh-requester.js';
 import { HostSessionRequester } from './host-session.js';
 import { HostSessionRequesterUi } from './host-session-ui.js';
@@ -54,6 +55,7 @@ export * from './remote-ui.js';
 export * from './remote-ui-settings.js';
 export * from './web-host.js';
 export * from './three-column.js';
+export * from './gateway-status.js';
 
 /** Service name the plugin registers on the context. */
 export const ROVEWIRE_SERVICE_NAME = 'rovewire';
@@ -98,6 +100,12 @@ export interface Config {
   readonly identity?: string;
   /** R1: directory holding the durable session replica. */
   readonly replicaPath?: string;
+  /**
+   * R1: read-only Gateway status registry (lock file). The sidebar reads it to
+   * distinguish "Gateway stopped" from "Pi adapter unavailable" without
+   * connecting or spawning anything.
+   */
+  readonly gatewayStatusPath?: string;
 }
 
 /** Validated configuration with every default resolved. */
@@ -123,6 +131,7 @@ export interface ResolvedConfig {
   readonly gatewayArgs: readonly string[];
   readonly identity: string | undefined;
   readonly replicaPath: string | undefined;
+  readonly gatewayStatusPath: string | undefined;
 }
 
 export const Config = configSchema;
@@ -220,6 +229,12 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
   if (replicaPath !== undefined && !isNonEmptyString(replicaPath)) {
     throw new ConfigError('config.replicaPath must be a non-empty string');
   }
+  // A status registry is optional: without one the checker reports the live
+  // link state only, which is conservative and never implies a running Gateway.
+  const gatewayStatusPath = config.gatewayStatusPath ?? process.env.ROVEWIRE_GATEWAY_STATUS;
+  if (gatewayStatusPath !== undefined && !isNonEmptyString(gatewayStatusPath)) {
+    throw new ConfigError('config.gatewayStatusPath must be a non-empty string');
+  }
   const capabilities =
     config.capabilities ?? (transport === 'gateway' ? GATEWAY_CAPABILITIES : DEFAULT_CAPABILITIES);
   if (!isStringArray(capabilities)) throw new ConfigError('config.capabilities must be an array of strings');
@@ -245,6 +260,7 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
     gatewayArgs: gatewayArgs ?? [],
     identity,
     replicaPath,
+    gatewayStatusPath,
   };
 }
 
@@ -461,11 +477,24 @@ function install(ctx: Context, config: Config | undefined, host?: RovewireHostAd
     const bridge = service.ui;
     const settings = service.uiSettings;
     if (server === undefined || bridge === null || settings === null) return;
+    const piStatus = new PiStatusRegistry();
     const dsh = service.config.remoteDshSessions && service.gateway !== null
       ? new DshRequesterUi(service.gateway, service.config.device, settings) : undefined;
     const hostUi = service.hostSessions !== null
-      ? new HostSessionRequesterUi(service.hostSessions, settings) : undefined;
-    scope.fiber.effect(() => registerRemoteUiRoutes(server, bridge, settings, dsh, hostUi), 'rovewire:web-host');
+      ? new HostSessionRequesterUi(service.hostSessions, settings, piStatus) : undefined;
+    const gateway = service.gateway;
+    const status = gateway === null ? undefined : new GatewayStatusChecker({
+      transport: gateway,
+      gatewayMode: service.config.gatewayMode,
+      ...(service.config.gatewayCommand === undefined ? {} : { gatewayCommand: service.config.gatewayCommand }),
+      gatewayArgs: service.config.gatewayArgs,
+      hostSessions: service.config.hostSessions,
+      ...(service.config.gatewayStatusPath === undefined ? {} : { registryPath: service.config.gatewayStatusPath }),
+      // Read-only: this is a getter over the last gated host read, and it is
+      // consulted only after the transport reports a live link.
+      piProbe: () => piStatus.get(),
+    }, async () => { await gateway.connect(); });
+    scope.fiber.effect(() => registerRemoteUiRoutes(server, bridge, settings, dsh, hostUi, status), 'rovewire:web-host');
   });
 }
 

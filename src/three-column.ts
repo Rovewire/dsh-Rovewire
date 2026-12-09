@@ -8,9 +8,18 @@
  * click returns both the middle column and the native composer seats.
  */
 import type { RemoteConversationState, RemotePermissionState, RemoteSessionSummary, RemoteUiResult, RemoteUiState } from './remote-ui.js';
+import type { GatewayLayerState, PiLayerState } from './gateway-status.js';
 
 /** Which vertical section the right column is showing. */
 export type RightPanelSection = 'devices' | 'workspaces';
+
+/** Read-only status projection shared with the web host. */
+export interface GatewayStatusView {
+  readonly gateway: GatewayLayerState;
+  readonly pi: PiLayerState;
+  readonly command: string | null;
+  readonly canStart: boolean;
+}
 
 /** Observable three-column state. */
 export interface ThreeColumnSnapshot {
@@ -23,6 +32,14 @@ export interface ThreeColumnSnapshot {
   readonly sessions: readonly RemoteSessionSummary[];
   readonly permission: RemotePermissionState | undefined;
   readonly remoteBadgeVisible: boolean;
+  /** Gateway layer; `stopped` selects the dedicated stopped view. */
+  readonly gateway: GatewayLayerState;
+  /** Pi adapter layer, shown separately from the Gateway layer. */
+  readonly pi: PiLayerState;
+  /** Full configured start command, for display and copy. */
+  readonly command: string | null;
+  /** True when the configured command may be started from this surface. */
+  readonly canStart: boolean;
   readonly composer: {
     readonly modelSelectorVisible: boolean;
     readonly modelLoadingVisible: boolean;
@@ -37,6 +54,10 @@ export interface ThreeColumnPorts {
   focusRightTab(): void;
   selectRemoteMainPanel(): void;
   returnToLocalMainPanel(): void;
+  /** Read-only status check; must not connect, spawn, or start anything. */
+  checkStatus(): Promise<GatewayStatusView>;
+  /** Same command entry as the packaged local launch; may refuse in a browser. */
+  startGateway(): Promise<GatewayStatusView>;
   listSessions(): Promise<readonly RemoteSessionSummary[]>;
   createSession(selection: unknown, options?: { confirmed?: boolean }): Promise<RemoteUiResult<RemoteConversationState>>;
   openSession(sessionId: string): Promise<RemoteUiResult<RemoteConversationState>>;
@@ -55,6 +76,10 @@ function initial(): ThreeColumnSnapshot {
     permission: undefined,
     sessions: [],
     remoteBadgeVisible: false,
+    gateway: 'stopped',
+    pi: 'unavailable',
+    command: null,
+    canStart: false,
     composer: { modelSelectorVisible: true, modelLoadingVisible: true,
       permissionSlotVisible: true, permissionMode: 'standard' },
   };
@@ -103,8 +128,42 @@ export class ThreeColumnModel {
   }
 
   async refresh(): Promise<void> {
+    const status = await this.#ports.checkStatus();
+    this.applyStatus(status);
+    if (status.gateway === 'stopped') return;
     const sessions = await this.#ports.listSessions();
     this.#set({ sessions });
+  }
+
+  /**
+   * Read-only status check. It never calls `listSessions`, because that path
+   * reaches the Gateway; a stopped Gateway must stay a pure status read.
+   */
+  async checkStatus(): Promise<GatewayStatusView> {
+    const status = await this.#ports.checkStatus();
+    this.applyStatus(status);
+    return status;
+  }
+
+  /** Apply one status projection and drop stale rows once the Gateway is down. */
+  applyStatus(status: GatewayStatusView): void {
+    if (status.gateway === 'stopped') {
+      this.#set({ gateway: 'stopped', pi: status.pi, command: status.command, canStart: status.canStart,
+        sessions: [], mode: 'local', activeSessionId: undefined, permission: undefined,
+        remoteBadgeVisible: false });
+      return;
+    }
+    this.#set({ gateway: 'ready', pi: status.pi, command: status.command, canStart: status.canStart });
+  }
+
+  /**
+   * Launch through the configured entry point. A browser has no local execute
+   * permission, so a `canStart: false` result is displayed rather than retried.
+   */
+  async startGateway(): Promise<GatewayStatusView> {
+    const status = await this.#ports.startGateway();
+    this.applyStatus(status);
+    return status;
   }
 
   /** New Session: create Core Session and show the empty remote transcript. */

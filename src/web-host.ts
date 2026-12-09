@@ -5,11 +5,17 @@
  * has no generated descriptors, so the panel uses the host web server the same
  * way the isolated lab does. The route is loopback-only, rejects foreign Host
  * and Origin headers, requires JSON, and bounds the request body.
+ *
+ * `/state` is a status read first: it reports the Gateway and Pi layers from
+ * the read-only {@link GatewayStatusProvider} and never lets a status probe
+ * spawn a Gateway. Full panel state is only attached once this process already
+ * holds a live link.
  */
 import type { RemoteUiBridge } from './remote-ui.js';
 import type { RemoteUiSettingsController } from './remote-ui.js';
 import type { DshRequesterUi } from './dsh-requester.js';
 import type { HostSessionRequesterUi } from './host-session-ui.js';
+import type { GatewayStatusProvider, GatewayStatusSnapshot } from './gateway-status.js';
 
 /** Minimal structural view of DSH's web server service. */
 export interface RemoteUiWebServer {
@@ -36,6 +42,7 @@ interface RemoteUiResponse {
 
 export const REMOTE_UI_ROUTE = '/rovewire-connect';
 const REQUEST_LIMIT = 32 * 1024;
+const STATE_BUDGET_MS = 1_000;
 const HEADERS = {
   'Cache-Control': 'no-store',
   'X-Content-Type-Options': 'nosniff',
@@ -61,13 +68,44 @@ async function payload(request: RemoteUiRequest): Promise<Record<string, unknown
   return parsed as Record<string, unknown>;
 }
 
-/** Register the panel's health/state/action routes. */
+/** The status half of `/state`, always present even when the panel is empty. */
+function statusFields(status: GatewayStatusSnapshot, provider?: GatewayStatusProvider): Record<string, unknown> {
+  return {
+    gateway: status.gateway,
+    pi: status.pi,
+    command: status.command,
+    // The web route is a browser surface: it never executes local commands, so
+    // a launch is only "possible" when the injected host explicitly says so.
+    canStart: status.canStart && provider?.canLaunch === true,
+    linked: status.linked,
+  };
+}
+
+/** Collect the provider projection without letting one slow read break the budget. */
+async function bounded<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
+  return await new Promise<T | undefined>((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), Math.max(1, ms));
+    timer.unref();
+    work.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      () => { clearTimeout(timer); resolve(undefined); },
+    );
+  });
+}
+
+/**
+ * Register the panel's health/state/check-status/action routes.
+ *
+ * `status` is the independent read-only checker. It is optional so tests and
+ * non-gateway deployments keep the previous bridge-only behavior.
+ */
 export function registerRemoteUiRoutes(
   server: RemoteUiWebServer,
   bridge: RemoteUiBridge,
   settings: RemoteUiSettingsController,
   dsh?: DshRequesterUi,
   hostUi?: HostSessionRequesterUi,
+  status?: GatewayStatusProvider,
 ): () => void {
   return server.register({
     kind: 'prefix',
@@ -84,14 +122,18 @@ export function registerRemoteUiRoutes(
         json(response, 200, { ready: true, route: REMOTE_UI_ROUTE });
         return;
       }
-      if (request.method === 'GET' && pathname === REMOTE_UI_ROUTE + '/state') {
+      if (request.method === 'GET' && pathname === REMOTE_UI_ROUTE + '/check-status') {
         try {
-          const provider = hostUi ?? dsh;
-          json(response, 200, { status: 'ok', ...(await (provider ? provider.state() : bridge.state())) });
+          const checked = status === undefined ? undefined : await status.check();
+          json(response, 200, { status: 'ok', ...(checked === undefined ? {} : statusFields(checked, status)) });
         } catch (error) {
-          const failure = (hostUi ?? dsh)?.failure(error) ?? { message: 'Rovewire state is unavailable' };
-          json(response, 502, failure);
+          json(response, 200, { status: 'ok', gateway: 'stopped', pi: 'unavailable', command: null, canStart: false,
+            linked: false, message: error instanceof Error ? error.message : 'Status check failed' });
         }
+        return;
+      }
+      if (request.method === 'GET' && pathname === REMOTE_UI_ROUTE + '/state') {
+        await stateRoute(request, response, bridge, settings, dsh, hostUi, status);
         return;
       }
       if (request.method !== 'POST' || pathname !== REMOTE_UI_ROUTE + '/action') {
@@ -110,6 +152,17 @@ export function registerRemoteUiRoutes(
         json(response, 400, { status: 'error', code: 'invalid_input', message: String(error instanceof Error ? error.message : error) });
         return;
       }
+      if (body.type === 'launch' || body.type === 'check-status') {
+        let checked: GatewayStatusSnapshot | undefined;
+        try {
+          checked = status === undefined ? undefined : await status.check();
+        } catch {
+          checked = undefined;
+        }
+        const safe = checked ?? { gateway: 'stopped' as const, pi: 'unavailable' as const, command: null, canStart: false, linked: false };
+        json(response, 200, body.type === 'launch' ? await launchResult(safe, status) : { status: 'ok', ...statusFields(safe, status) });
+        return;
+      }
       try {
         const provider = hostUi ?? dsh;
         const result = await (provider ? provider.action(body) : handle(bridge, settings, body));
@@ -120,6 +173,86 @@ export function registerRemoteUiRoutes(
       }
     },
   });
+}
+
+/**
+ * `/state`: bounded status first, provider projection only for a live link.
+ *
+ * The important rule is that status probing never reaches `connect()`: a
+ * stopped Gateway therefore answers 200 with the launch command instead of
+ * spawning a child and hanging on its pipes.
+ */
+async function stateRoute(
+  request: RemoteUiRequest,
+  response: RemoteUiResponse,
+  bridge: RemoteUiBridge,
+  settings: RemoteUiSettingsController,
+  dsh: DshRequesterUi | undefined,
+  hostUi: HostSessionRequesterUi | undefined,
+  status: GatewayStatusProvider | undefined,
+): Promise<void> {
+  const started = Date.now();
+  let checked: GatewayStatusSnapshot | undefined;
+  if (status !== undefined) {
+    try {
+      checked = await bounded(Promise.resolve(status.check()), STATE_BUDGET_MS - 100);
+    } catch {
+      checked = undefined;
+    }
+    if (checked === undefined) {
+      // A status provider exists but could not answer. Never fall through to a
+      // provider state read: that path reaches connect() and can spawn.
+      const emptySettings = await bounded(settings.read(), STATE_BUDGET_MS - (Date.now() - started));
+      json(response, 200, {
+        status: 'ok', gateway: 'stopped', pi: 'unavailable', command: null, canStart: false, linked: false,
+        device: null, presets: [], sessions: [],
+        ...(emptySettings === undefined ? {} : { settings: emptySettings }),
+        hostSessions: false, dshSessions: false, statusDetail: 'check_failed',
+      });
+      return;
+    }
+  }
+  if (checked !== undefined) {
+    const base = statusFields(checked, status);
+    // A stopped Gateway has no fresh device/session/action list to show.
+    if (checked.gateway === 'stopped') {
+      const emptySettings = await bounded(settings.read(), STATE_BUDGET_MS - (Date.now() - started));
+      json(response, 200, {
+        status: 'ok', ...base,
+        device: null, presets: [], sessions: [],
+        ...(emptySettings === undefined ? {} : { settings: emptySettings }),
+        hostSessions: false, dshSessions: false,
+      });
+      return;
+    }
+    // Reading sessions requires a live link. Without one, report the ready
+    // layer and leave the list empty; no probe opens a connection.
+    if (!checked.linked) {
+      const emptySettings = await bounded(settings.read(), STATE_BUDGET_MS - (Date.now() - started));
+      json(response, 200, {
+        status: 'ok', ...base,
+        device: null, presets: [], sessions: [],
+        ...(emptySettings === undefined ? {} : { settings: emptySettings }),
+        hostSessions: false, dshSessions: false,
+      });
+      return;
+    }
+  }
+  const provider = hostUi ?? dsh;
+  const budget = Math.max(1, STATE_BUDGET_MS - (Date.now() - started));
+  const projection = await bounded<Record<string, unknown>>(
+    (provider ? provider.state() : bridge.state()) as Promise<Record<string, unknown>>,
+    budget,
+  );
+  if (projection === undefined) {
+    json(response, 200, {
+      status: 'ok',
+      ...(checked === undefined ? {} : statusFields(checked, status)),
+      device: null, presets: [], sessions: [], stateDetail: 'pending',
+    });
+    return;
+  }
+  json(response, 200, { status: 'ok', ...(checked === undefined ? {} : statusFields(checked, status)), ...projection });
 }
 
 async function handle(bridge: RemoteUiBridge, settings: RemoteUiSettingsController, body: Record<string, unknown>): Promise<unknown> {
@@ -167,4 +300,42 @@ async function handle(bridge: RemoteUiBridge, settings: RemoteUiSettingsControll
     default:
       return { status: 'error', code: 'invalid_input', message: 'Unknown action type' };
   }
+}
+
+/**
+ * Launch through the host only when it declares local execution authority.
+ *
+ * The default (and every browser route) has no such authority and receives the
+ * copyable command instead. No shell string is ever executed from the browser.
+ */
+export async function launchResult(
+  status: GatewayStatusSnapshot,
+  provider: GatewayStatusProvider | undefined,
+): Promise<Record<string, unknown>> {
+  if (provider?.canLaunch === true && provider.start !== undefined) {
+    const started = await provider.start();
+    return { status: 'ok', ...statusFields(started, provider), started: true };
+  }
+  return browserStartResult(status);
+}
+
+/**
+ * The browser-side launch action.
+ *
+ * A browser has no authority to execute a local command, so this always
+ * returns `canStart: false` plus the exact configured command for the panel to
+ * display and copy. The actual launch path for a privileged host is
+ * {@link GatewayStatusProvider.start}, never a shell string from this route.
+ */
+export function browserStartResult(status: GatewayStatusSnapshot): Record<string, unknown> {
+  return {
+    status: 'ok',
+    gateway: status.gateway,
+    pi: status.pi,
+    canStart: false,
+    command: status.command,
+    message: status.command === null
+      ? 'No Gateway command is configured'
+      : 'The browser cannot start a local process; copy this command into a terminal',
+  };
 }
