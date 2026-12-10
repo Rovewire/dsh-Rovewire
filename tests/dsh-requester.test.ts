@@ -16,11 +16,46 @@ const scope = identity + '/' + address;
 function requester(call: (request: Record<string, JsonValue>) => Promise<JsonValue>) {
   const transport = {
     connect: async () => ({ identity, address }),
-    dshSession: async (request: Record<string, JsonValue>, expected?: string) => {
-      if (expected !== undefined) assert.equal(expected, scope);
-      return call(request);
+    hostCatalog: async ({ hostRefs }: { hostRefs: string[] }) => {
+      assert.deepEqual(hostRefs, ['dsh:local']);
+      const data = await call({ op: 'catalog' }) as Record<string, JsonValue>;
+      if (!Array.isArray(data.workspaces) || !Array.isArray(data.sessions)) throw new Error('Invalid host catalog');
+      return {
+        workspaces: data.workspaces.map((workspace) => {
+          const value = workspace as Record<string, JsonValue>;
+          return { workspaceId: value.id, title: value.path, canCreate: value.can_create };
+        }),
+        sessions: data.sessions.map((session) => {
+          const value = session as Record<string, JsonValue>;
+          return { nativeSessionId: value.id, workspaceId: value.workspace_id, title: value.title, busy: false };
+        }),
+      };
     },
-  } as GatewayTransport;
+    hostBind: async (input: { hostRef: string; nativeSessionId: string; mode: string }) => {
+      assert.equal(input.hostRef, 'dsh:local');
+      assert.equal(input.mode, 'continue');
+      await call({ op: 'bind', session_id: input.nativeSessionId });
+    },
+    hostRead: async (input: { hostRef: string; nativeSessionId: string; after?: number }, expected?: string) => {
+      if (expected !== undefined) assert.equal(expected, scope);
+      assert.equal(input.hostRef, 'dsh:local');
+      const data = await call({
+        op: 'read', session_id: input.nativeSessionId, ...(input.after === undefined ? {} : { after: input.after }),
+      }) as { events: { seq: number }[]; cursor: number; more: boolean; running: boolean };
+      return {
+        ...data,
+        segments: data.events.map((event, index) => ({
+          cursor: (input.after ?? -1) + index + 1, kind: 'dsh.presentation.event', payload: event,
+        })),
+      };
+    },
+    hostAdmit: async (input: { hostRef: string; nativeSessionId: string; requestId: string; prompt: string }, expected: string) => {
+      assert.equal(input.hostRef, 'dsh:local');
+      assert.equal(expected, scope);
+      const data = await call({ op: 'submit', session_id: input.nativeSessionId, request_id: input.requestId, prompt: input.prompt });
+      return (data as { accepted: boolean }).accepted;
+    },
+  } as unknown as GatewayTransport;
   const settings = { read: async () => ({}) } as RemoteUiSettingsController;
   return new DshRequesterUi(transport, undefined, settings);
 }
@@ -44,13 +79,13 @@ test('a disclosed DSH session is opened through the Gateway without a creation g
   });
   assert.deepEqual(calls.at(-1), { op: 'read', session_id: 'session-pc' });
   await assert.rejects(ui.action({ type: 'add-directory', directory: '/pc/new' }), /unavailable/);
-  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.map((call) => call.op), ['catalog', 'catalog', 'bind', 'read']);
 });
 
-test('the requester rejects gaps and cannot recover a catalog from local records', async () => {
-  const ui = requester(async () => ({ events: [{ seq: 2, type: 'user/message' }], cursor: 2, more: false, running: false }));
+test('the requester rejects invalid native events and cannot recover a catalog from local records', async () => {
+  const ui = requester(async () => ({ events: [{ seq: -1, type: 'user/message' }], cursor: 1, more: false, running: false }));
   await assert.rejects(ui.action({ type: 'sync', sessionId: 'session-pc', after: 0 }), /invalid event sequence/);
-  await assert.rejects(ui.state(), /Expected a DSH array/);
+  await assert.rejects(ui.state(), /Invalid host catalog/);
 });
 
 

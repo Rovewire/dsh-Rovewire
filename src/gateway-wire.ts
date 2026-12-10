@@ -887,6 +887,7 @@ export interface HostConstraints {
   readonly busy: HostBusyConstraints;
   readonly cancel: HostCancelConstraints;
   readonly createSession: HostCreateConstraints;
+  readonly presentation?: { readonly segmentKinds: readonly string[] };
 }
 
 /** One host instance reported by host_describe. */
@@ -1029,6 +1030,7 @@ function parseHostConstraints(value: unknown, method?: string): HostConstraints 
   const busyBlock = isRecord(constraints.busy) ? constraints.busy : {};
   const cancelBlock = isRecord(constraints.cancel) ? constraints.cancel : {};
   const createBlock = isRecord(constraints.create_session) ? constraints.create_session : {};
+  const presentation = isRecord(constraints.presentation) ? constraints.presentation : undefined;
   const maxEntries = importBlock.max_entries === undefined ? 64 : importBlock.max_entries;
   if (!isInteger(maxEntries, 1, Number.MAX_SAFE_INTEGER)) invalid("'constraints.import.max_entries' must be a positive integer", method);
   const maxBytes = importBlock.max_bytes === undefined ? 1_048_576 : importBlock.max_bytes;
@@ -1041,6 +1043,9 @@ function parseHostConstraints(value: unknown, method?: string): HostConstraints 
     },
     busy: { behavior: typeof busyBlock.behavior === 'string' ? busyBlock.behavior : 'reject' },
     cancel: { supported: readBooleanDefault(cancelBlock.supported, false, 'constraints.cancel.supported', method) },
+    ...(Array.isArray(presentation?.segment_kinds) ? {
+      presentation: { segmentKinds: presentation.segment_kinds.filter(isNonEmptyString) },
+    } : {}),
     createSession: {
       routing: typeof createBlock.routing === 'string' ? createBlock.routing : 'explicit_required',
     },

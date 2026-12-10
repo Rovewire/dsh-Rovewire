@@ -319,6 +319,9 @@ window.__ModuleLoader__.load({
         }).then(function (data) {
           var gateway = data.gateway === 'ready' ? 'ready' : 'stopped';
           var pi = data.pi === 'connected' || data.pi === 'disabled' ? data.pi : 'unavailable';
+          var projectionMayHaveChanged = gateway === 'ready' && data.linked === true
+            && (state.gateway !== 'ready' || state.attach !== 'ready'
+              || (state.pi !== 'connected' && pi === 'connected'));
           if (gateway === 'stopped') device = null;
           update({ gateway: gateway, pi: pi, checking: false, statusLoaded: true,
             command: typeof data.command === 'string' ? data.command : state.command,
@@ -332,6 +335,7 @@ window.__ModuleLoader__.load({
           if (gateway === 'ready' && data.linked !== true && state.attach === 'required') {
             return attachThenRefresh().then(function () { return data; }, function () { return data; });
           }
+          if (projectionMayHaveChanged) return refresh().then(function () { return data; });
           return data;
         }).catch(function (error) {
           update({ checking: false, loading: false });
@@ -1207,7 +1211,7 @@ window.__ModuleLoader__.load({
         h('div', { role: 'status', 'data-gateway-layer': snapshot.gateway, 'data-pi-layer': snapshot.pi,
             style: tokenStyle({ margin: '0 12px 8px', padding: '8px 10px', borderRadius: 'var(--dsw-radius-md, 8px)',
               border: '0.5px solid var(--dsw-alias-border-l3)', color: 'var(--dsw-alias-label-secondary)' }) },
-            gatewayLayerText(snapshot.gateway, snapshot.pi)),
+            snapshot.dshSessions ? 'Gateway 已就绪 · DSH 主机已连接' : gatewayLayerText(snapshot.gateway, snapshot.pi)),
         snapshot.hostSessions && snapshot.hostStatus && snapshot.hostStatus.kind !== 'ready'
           ? h('div', { role: 'status', 'data-host-status': snapshot.hostStatus.kind,
               style: tokenStyle({ margin: '0 12px 8px', padding: '8px 10px', borderRadius: 'var(--dsw-radius-md, 8px)',

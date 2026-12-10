@@ -283,7 +283,7 @@ async function stateRoute(
     // connected. Do not spend the read budget on a host projection that is
     // guaranteed to fail; report the exact missing layer instead of an empty
     // device list.
-    if (checked.pi === 'unavailable' || checked.pi === 'disabled') {
+    if ((dsh === undefined || hostUi !== undefined) && (checked.pi === 'unavailable' || checked.pi === 'disabled')) {
       const emptySettings = await bounded(settings.read(), STATE_BUDGET_MS - (Date.now() - started));
       json(response, 200, {
         status: 'ok', ...base,

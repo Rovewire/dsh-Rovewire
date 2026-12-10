@@ -93,6 +93,8 @@ import {
   type SnapshotPage,
   type TurnOutcome,
 } from './gateway-wire.js';
+
+const HOST_NATIVE_SESSION = 'host_native_session_v1';
 import { formatLookupOutput, type Receipt } from './receipts.js';
 import type {
   CallOptions,
@@ -576,11 +578,18 @@ class OwnedExchange implements GatewayEndpoint {
     }
     this.#child = child;
     child.stdout.on('data', (chunk: Buffer) => this.#onStdout(chunk));
-    child.stderr.on('data', (chunk: Buffer) => {
-      for (const line of chunk.toString('utf8').split(/\r?\n/)) {
+    let diagnosticTail = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      const lines = (diagnosticTail + chunk).split('\n');
+      diagnosticTail = (lines.pop() ?? '').slice(-8192);
+      for (const line of lines) {
         const trimmed = line.trimEnd();
         if (trimmed.length > 0) this.#options.onDiagnostic?.(trimmed);
       }
+    });
+    child.stderr.on('end', () => {
+      if (diagnosticTail.trimEnd()) this.#options.onDiagnostic?.(diagnosticTail.trimEnd());
     });
     child.on('error', (error: Error) => {
       this.#markLost('Gateway process failed: ' + error.message);
@@ -907,8 +916,47 @@ export class GatewayTransport implements ConnectionTransport {
 
   // ---------------------------------------------------------------- native
 
-  async dshSession(request: Record<string, JsonValue>, submissionScope?: string): Promise<JsonValue> {
-    return this.#invoke('dsh_session', { request }, undefined, REPLY_FRAME_LIMIT, submissionScope);
+  async hostRead(input: { hostRef: string; nativeSessionId: string; after?: number }, scope?: string) {
+    assertRequestKey(input.hostRef, 'hostRef');
+    assertRequestKey(input.nativeSessionId, 'nativeSessionId');
+    if (input.after !== undefined && !isInteger(input.after, 0, Number.MAX_SAFE_INTEGER)) {
+      throw new GatewayError('invalid_request', 'Invalid native presentation cursor');
+    }
+    const reply = await this.#invoke('host_read', {
+      host_ref: input.hostRef, native_session_id: input.nativeSessionId,
+      ...(input.after === undefined ? {} : { after: input.after }),
+    }, undefined, REPLY_FRAME_LIMIT, scope);
+    if (!isRecord(reply) || !Array.isArray(reply.segments)
+        || typeof reply.more !== 'boolean' || typeof reply.running !== 'boolean') {
+      throw new GatewayError('invalid_request', 'Invalid host presentation page');
+    }
+    let cursor = input.after ?? -1;
+    const segments = reply.segments.map((segment) => {
+      if (!isRecord(segment) || !isNonEmptyString(segment.kind)
+          || !Number.isSafeInteger(segment.cursor) || segment.cursor !== ++cursor || !('payload' in segment)) {
+        throw new GatewayError('stale_cursor', 'Invalid host presentation segment sequence');
+      }
+      return { cursor, kind: segment.kind, payload: segment.payload as JsonValue };
+    });
+    if (reply.cursor !== (cursor === -1 ? null : cursor) || (reply.more && segments.length === 0)) {
+      throw new GatewayError('stale_cursor', 'Invalid host presentation cursor');
+    }
+    return { segments, cursor, more: reply.more, running: reply.running };
+  }
+
+  async hostAdmit(input: { hostRef: string; nativeSessionId: string; requestId: string; prompt: string }, scope: string) {
+    assertRequestKey(input.hostRef, 'hostRef');
+    assertRequestKey(input.nativeSessionId, 'nativeSessionId');
+    assertRequestKey(input.requestId, 'requestId');
+    if (!isNonEmptyString(input.prompt)) throw new GatewayError('invalid_request', 'Enter an instruction');
+    const reply = await this.#invoke('host_admit', {
+      host_ref: input.hostRef, native_session_id: input.nativeSessionId,
+      request_id: input.requestId, prompt: input.prompt,
+    }, undefined, REPLY_FRAME_LIMIT, scope);
+    if (!isRecord(reply) || typeof reply.accepted !== 'boolean') {
+      throw new GatewayError('outcome_unknown', 'Native admission did not return a verdict');
+    }
+    return reply.accepted;
   }
 
   /** create_session: idempotent on request_id. */
@@ -1283,10 +1331,12 @@ export class GatewayTransport implements ConnectionTransport {
     const endpoint = attach === undefined ? new OwnedExchange(this.#options, onLost) : new AttachedExchange(attach, onLost);
     this.#endpoint = endpoint;
     const base = this.#options.capabilities ?? GATEWAY_CAPABILITIES;
-    const required = this.#options.remoteDshSessions ? [...new Set([...base, 'dsh_session_v1'])] : base;
+    const required = this.#options.remoteDshSessions
+      ? [...new Set([...base, GATEWAY_CAPABILITY_HOST_SESSION, HOST_NATIVE_SESSION])] : base;
     // host_session_v1 is offered as an optional name only: a peer that omits it
     // keeps the link and simply has no host sessions (wiring doc section 2).
-    const optional = this.#options.hostSessions ? [GATEWAY_CAPABILITY_HOST_SESSION] : [];
+    const optional = this.#options.hostSessions && !required.includes(GATEWAY_CAPABILITY_HOST_SESSION)
+      ? [GATEWAY_CAPABILITY_HOST_SESSION] : [];
     try {
       if (attach?.identity?.length === 0) {
         throw new GatewayError('ingress_rejected', 'attach.identity must be a non-empty identity');
@@ -1372,8 +1422,8 @@ export class GatewayTransport implements ConnectionTransport {
           method,
         });
       }
-      if (method === 'dsh_session' && !session.capabilities.includes('dsh_session_v1')) {
-        throw new GatewayError('unsupported_capability', 'Peer DSH session integration unavailable', { method });
+      if ((method === 'host_read' || method === 'host_admit') && !session.capabilities.includes(HOST_NATIVE_SESSION)) {
+        throw new GatewayError('unsupported_capability', 'Peer native host session integration unavailable', { method });
       }
       if (method.startsWith('host_') && !session.capabilities.includes(GATEWAY_CAPABILITY_HOST_SESSION)) {
         throw new GatewayError('unsupported_capability', 'The negotiated link does not offer host_session_v1', {

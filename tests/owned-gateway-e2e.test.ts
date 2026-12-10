@@ -79,7 +79,10 @@ async function createSession(transport: GatewayTransport) {
   return await transport.createSession({ requestId: 'create', workspaceId: 'fixture', profileJson });
 }
 
-function assertOwnedPids(transport: GatewayTransport, gateway: number | undefined): [number, number] {
+async function assertOwnedPids(transport: GatewayTransport, pids: readonly number[]): Promise<[number, number]> {
+  // Readiness and the PID announcement arrive over independent pipes.
+  for (let attempt = 0; attempt < 100 && pids.length === 0; attempt += 1) await delay(10);
+  const gateway = pids[0];
   const pid = transport.pid;
   assert.ok(pid !== undefined && gateway !== undefined);
   assert.notEqual(pid, gateway);
@@ -92,7 +95,7 @@ test('owned bridge interoperates with the stock rovewire-gateway executable', op
   const hello = await transport.negotiate(negotiation);
   assert.equal(hello.requesterId, identity);
   assert.deepEqual(hello.capabilities, ['native_api', 'session_pull']);
-  const children = assertOwnedPids(transport, pids[0]);
+  const children = await assertOwnedPids(transport, pids);
   const { session_id: sessionId } = await createSession(transport);
   assert.equal((await transport.lookup({ requestId: 'create' })).kind, 'session_created');
   await assert.rejects(
@@ -110,7 +113,7 @@ test('real-owned Gateway, SQLite and HostAdapter execute the seven Native APIs',
   const hello = await transport.negotiate(negotiation);
   assert.equal(hello.requesterId, identity);
   assert.deepEqual(hello.capabilities, ['native_api', 'session_pull']);
-  const children = assertOwnedPids(transport, pids[0]);
+  const children = await assertOwnedPids(transport, pids);
   const session = await createSession(transport);
   assert.equal(session.owner, identity);
   const sessionId = session.session_id;
@@ -180,7 +183,7 @@ test('real-owned Gateway, SQLite and HostAdapter execute the seven Native APIs',
 test('disconnect drops the reply while admitted Core work drains and is recoverable on reconnect', options, async (t) => {
   const { directory, transport, pids, release } = owned(t, 'rovewire-gateway-fixture', true);
   const { session_id: sessionId } = await createSession(transport);
-  const children = assertOwnedPids(transport, pids[0]);
+  const children = await assertOwnedPids(transport, pids);
   const submission = transport.submitTurn({ requestId: 'held-turn', sessionId, prompt: 'disconnect after admission' });
   const dropped = assert.rejects(submission, { code: 'disconnected' });
   void dropped.catch(() => {});
@@ -210,7 +213,7 @@ test('disconnect drops the reply while admitted Core work drains and is recovera
 test('a timed-out native reply cannot be consumed by the next stdio caller', options, async (t) => {
   const { directory, transport, pids, release } = owned(t, 'rovewire-gateway-fixture', true);
   const { session_id: sessionId } = await createSession(transport);
-  const children = assertOwnedPids(transport, pids[0]);
+  const children = await assertOwnedPids(transport, pids);
   const timedOut = assert.rejects(
     transport.submitTurn({ requestId: 'slow-turn', sessionId, prompt: 'deferred reply' }, { timeoutMs: 500 }),
     { code: 'timeout' },
