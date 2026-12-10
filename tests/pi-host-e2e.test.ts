@@ -20,7 +20,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
+  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { connect, createServer as createNetServer } from 'node:net';
@@ -31,6 +31,10 @@ import test from 'node:test';
 import { detailId } from '../src/conversation-view.js';
 import { GatewayTransport } from '../src/gateway-transport.js';
 import { HostSessionRequester, type HostConversation } from '../src/host-session.js';
+import { HostSessionRequesterUi } from '../src/host-session-ui.js';
+import { resolveConfig } from '../src/index.js';
+import { RemoteUiSettingsController } from '../src/remote-ui.js';
+import { MemoryRemoteUiSettingsStore } from '../src/remote-ui-settings.js';
 import { MemoryReplicaStore, SessionReplica } from '../src/session-replica.js';
 import { repositoryRoot } from './support/paths.js';
 
@@ -39,9 +43,10 @@ const PROVIDER = 'dsh2pi-e2e';
 const MODEL = 'dsh2pi-e2e-model';
 const WS = 'ws';
 const NATIVE = 'native-e2e';
+const STRICT = process.env.ROVEWIRE_PI_HOST_STRICT_ARTIFACT === '1';
 const CACHE = '/tmp/dsh2pi-e2e-cache';
 
-const target = join(repositoryRoot(), '.test-dist', 'rust-gateway-target', 'debug');
+const target = process.env.ROVEWIRE_PI_HOST_GATEWAY_TARGET ?? join(repositoryRoot(), '.test-dist', 'rust-gateway-target', 'debug');
 const bridge = join(target, 'rovewire-gateway-bridge');
 const fixture = join(target, 'rovewire-gateway-fixture');
 
@@ -58,13 +63,7 @@ function adapterSource(): string | undefined {
 }
 
 const source = adapterSource();
-const skip = !RUN
-  ? 'set ROVEWIRE_RUN_PI_HOST_E2E=1 (Linux/WSL) to run the real Pi host stack'
-  : source === undefined
-    ? 'pi-Rovewire adapter build is not present (set PI_ROVEWIRE_DIR)'
-    : process.platform !== 'linux'
-      ? 'the real Pi host stack only runs on Linux/WSL'
-      : false;
+const skip = !RUN && !STRICT && 'set ROVEWIRE_RUN_PI_HOST_E2E=1 (Linux/WSL) to run the real Pi host stack';
 
 /**
  * Wire-compat shim (ephemeral /tmp copy only; the pi-RoveWire repo and its dist
@@ -78,7 +77,7 @@ const skip = !RUN
  * deserialization failure ("adapter returned an unusable live frame").
  */
 function applyCheckpointShim(hostJs: string): void {
-  if (process.env.ROVEWIRE_PI_HOST_STRICT_ARTIFACT === '1') return;
+  if (STRICT) return;
   if (!existsSync(hostJs)) return;
   const before = readFileSync(hostJs, 'utf8');
   const patched = before
@@ -89,28 +88,58 @@ function applyCheckpointShim(hostJs: string): void {
 }
 
 /** Copy the adapter build and Pi package to a native Linux path, cached. */
-function ensureCache(from: string): { adapterCli: string; piCli: string; piPackage: string } {
+function ensureCache(from: string, t: { diagnostic(message: string): void; after(fn: () => void): void }) {
+  // Include the executed adapter build, requester build, and Gateway binaries
+  // in the identity. Strict runs always copy fresh, even for identical inputs.
+  const digest = createHash('sha256');
+  function hash(path: string) {
+    if (statSync(path).isDirectory()) {
+      for (const name of readdirSync(path).sort()) {
+        digest.update(name + '\0');
+        hash(join(path, name));
+      }
+    } else {
+      digest.update(createHash('sha256').update(readFileSync(path)).digest());
+    }
+  }
+  let directory = CACHE;
+  if (STRICT) {
+    for (const artifact of [bridge, fixture, join(repositoryRoot(), '.test-dist', 'src'), join(from, 'dist'),
+      join(from, 'package-lock.json'), join(from, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist')]) {
+      hash(artifact);
+    }
+    const artifactDigest = digest.digest('hex');
+    directory = mkdtempSync('/tmp/dsh2pi-strict-' + artifactDigest + '-');
+    const cleanup = directory;
+    t.after(() => rmSync(cleanup, { recursive: true, force: true }));
+    cpSync(bridge, join(directory, 'rovewire-gateway-bridge'));
+    cpSync(fixture, join(directory, 'rovewire-gateway-fixture'));
+    t.diagnostic('strict artifact sha256=' + artifactDigest + ' directory=' + directory);
+  }
   const piVersion = JSON.parse(
     readFileSync(join(from, 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json'), 'utf8'),
   ).version as string;
-  const marker = join(CACHE, 'marker');
+  const marker = join(directory, 'marker');
   const stamp = String(statSync(join(from, 'dist', 'cli.js')).mtimeMs) + ':' + piVersion;
   if (!existsSync(marker) || readFileSync(marker, 'utf8') !== stamp) {
-    rmSync(CACHE, { recursive: true, force: true });
-    const adapter = join(CACHE, 'adapter');
+    if (!STRICT) rmSync(directory, { recursive: true, force: true });
+    const adapter = join(directory, 'adapter');
     mkdirSync(join(adapter, 'dist'), { recursive: true });
     cpSync(join(from, 'dist'), join(adapter, 'dist'), { recursive: true });
     cpSync(join(from, 'package.json'), join(adapter, 'package.json'));
-    const pirun = join(CACHE, 'pirun', 'node_modules');
+    const pirun = join(directory, 'pirun', 'node_modules');
     mkdirSync(pirun, { recursive: true });
     cpSync(join(from, 'node_modules'), pirun, { recursive: true });
     writeFileSync(marker, stamp);
   }
-  applyCheckpointShim(join(CACHE, 'adapter', 'dist', 'host.js'));
+  applyCheckpointShim(join(directory, 'adapter', 'dist', 'host.js'));
   return {
-    adapterCli: join(CACHE, 'adapter', 'dist', 'cli.js'),
-    piCli: join(CACHE, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js'),
-    piPackage: join(CACHE, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js'),
+    directory,
+    bridge: STRICT ? join(directory, 'rovewire-gateway-bridge') : bridge,
+    fixture: STRICT ? join(directory, 'rovewire-gateway-fixture') : fixture,
+    adapterCli: join(directory, 'adapter', 'dist', 'cli.js'),
+    piCli: join(directory, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js'),
+    piPackage: join(directory, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js'),
   };
 }
 
@@ -317,10 +346,11 @@ interface Stack {
   requester: HostSessionRequester;
   adapter?: ChildProcess;
   hostRef?: string;
+  gatewayPids: string[];
 }
 
 async function createStackOptions(
-  ctx: { mockBaseUrl: string; cache: { adapterCli: string; piCli: string; piPackage: string }; marker: string },
+  ctx: { mockBaseUrl: string; cache: ReturnType<typeof ensureCache>; marker: string },
   grants: 'enabled' | 'continue-only' | 'disabled',
 ): Promise<Stack> {
   const state = mkdtempSync('/tmp/dsh2pi-stack-');
@@ -333,7 +363,7 @@ async function createStackOptions(
   mkdirSync(join(state, 'gwdata'), { recursive: true });
   const token = 'a'.repeat(64);
   writeFileSync(join(state, 'token'), token);
-  const identity = execFileSync(bridge, ['prepare', state, WS], { encoding: 'utf8' }).trim();
+  const identity = execFileSync(ctx.cache.bridge, ['prepare', state, WS], { encoding: 'utf8' }).trim();
   seedSession(sessionDir, workspace, NATIVE, ctx.marker);
   writeModels(agentDir, ctx.mockBaseUrl);
 
@@ -360,7 +390,7 @@ async function createStackOptions(
       '--provider', PROVIDER,
       '--model', MODEL,
       '--tools', 'bash',
-    ], { cwd: CACHE, env: { ...process.env, ...isolatedEnv(state) }, stdio: ['ignore', 'ignore', 'inherit'] });
+    ], { cwd: ctx.cache.directory, env: { ...process.env, ...isolatedEnv(state) }, stdio: ['ignore', 'ignore', 'inherit'] });
     if (!(await waitTcp(adapterAddress, 15000))) throw new Error('adapter did not become reachable');
   }
 
@@ -381,21 +411,25 @@ async function createStackOptions(
     env.ROVEWIRE_PI_HOST = piHostFile;
     env.ROVEWIRE_PI_HOST_GRANTS = grants === 'continue-only' ? 'continue-only' : 'enabled';
   }
+  const gatewayPids: string[] = [];
   const transport = new GatewayTransport({
-    gatewayCommand: bridge,
-    gatewayArgs: [fixture, join(state, 'gateway.json'), join(state, 'requester.json')],
+    gatewayCommand: ctx.cache.bridge,
+    gatewayArgs: [ctx.cache.fixture, join(state, 'gateway.json'), join(state, 'requester.json')],
     env,
     identity,
     hostSessions: true,
     requestTimeoutMs: 120000,
     connectTimeoutMs: 60000,
     shutdownTimeoutMs: 8000,
-    onDiagnostic: (line: string) => { if (/Error|panic/.test(line)) process.stderr.write('[gw] ' + line + '\n'); },
+    onDiagnostic: (line: string) => {
+      if (/^Owned Gateway pid=\d+$/.test(line)) gatewayPids.push(line.split('=')[1]!);
+      if (/Error|panic/.test(line)) process.stderr.write('[gw] ' + line + '\n');
+    },
   });
   const replica = new SessionReplica({ store: new MemoryReplicaStore(), transport });
   const requester = new HostSessionRequester(transport, replica);
   return {
-    state, workspace, identity, adapterAddress, token,
+    state, workspace, identity, adapterAddress, token, gatewayPids,
     gatewayJson: join(state, 'gateway.json'), requesterJson: join(state, 'requester.json'), piHostFile,
     grants, transport, replica, requester, ...(adapter === undefined ? {} : { adapter }),
   };
@@ -427,9 +461,11 @@ async function stopChild(child: ChildProcess | undefined): Promise<void> {
 }
 
 test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { skip, timeout: 600_000 }, async (t) => {
-  assert.ok(source, 'adapter source required');
-  const cache = ensureCache(source);
-  t.diagnostic('cache ready at ' + CACHE);
+  assert.equal(process.platform, 'linux', 'the real Pi host stack requires Linux/WSL');
+  assert.ok(source, 'build the adapter and install Pi in PI_ROVEWIRE_DIR before running');
+  assert.ok(existsSync(bridge) && existsSync(fixture), 'build the Gateway bridge and fixture before running');
+  const cache = ensureCache(source, t);
+  t.diagnostic('Gateway bridge=' + cache.bridge + ' fixture=' + cache.fixture + ' adapter=' + cache.adapterCli + ' Pi=' + cache.piCli);
   const mock = await startMock();
   const marker = 'HISTORY-MARKER-' + randomUUID().slice(0, 8);
   const ctx = { mockBaseUrl: mock.baseUrl, cache, marker };
@@ -452,7 +488,7 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
       return host.hostRef;
     })();
     assert.equal(await enabled.requester.capabilityNegotiated(), true);
-    t.diagnostic('1) discovery: capability negotiated, host ' + enabled.hostRef);
+    t.diagnostic('1) discovery: host=' + enabled.hostRef + ' adapter PID=' + enabled.adapter?.pid + ' native session=' + NATIVE);
 
     const catalog = await enabled.requester.catalog();
     t.diagnostic('2a) catalog status=' + JSON.stringify(catalog.status));
@@ -608,6 +644,36 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
     t.diagnostic('8) lost receipt: replay stable, new id ran again, native user rows=' + fixedCount);
 
     // ---- durability across separate adapter + gateway restarts (no re-run)
+    const nativeFile = join(enabled.state, 'sessions', NATIVE + '.jsonl');
+    const executedBeforeRestart = countUserText(nativeFile, runPrompt);
+    assert.equal(executedBeforeRestart, 1, 'the native tool turn ran once');
+    const settings = new RemoteUiSettingsController(resolveConfig({}), new MemoryRemoteUiSettingsStore());
+    async function openSidebar(requester: HostSessionRequester) {
+      const ui = new HostSessionRequesterUi(requester, settings);
+      const state = await ui.state() as Record_;
+      const sessionId = state.sessions.find((session: Record_) => session.sessionId.includes(NATIVE))?.sessionId;
+      assert.ok(sessionId, 'native session is visible in the Pi sidebar');
+      const opened = await ui.action({ type: 'open', sessionId }) as Record_;
+      assert.equal(opened.status, 'ok', JSON.stringify(opened));
+      assert.ok(opened.submissionScope, 'both authenticated endpoint IDs are available');
+      return { ui, sessionId, scope: opened.submissionScope };
+    }
+    const sidebar = await openSidebar(enabled.requester);
+    const lostRequestId = randomUUID();
+    const lostPrompt = 'e2e Pi sidebar lost reply ' + lostRequestId;
+    const lost = await sidebar.ui.action({
+      type: 'submit', sessionId: sidebar.sessionId, submissionScope: sidebar.scope,
+      requestId: lostRequestId, prompt: lostPrompt,
+    }) as Record_;
+    // Simulate the browser losing this terminal HTTP reply after execution.
+    assert.equal(lost.turnState, 'completed', JSON.stringify(lost));
+    assert.equal(countUserText(nativeFile, lostPrompt), 1);
+    const originalProc = execFileSync('ps', ['--ppid', String(enabled.adapter?.pid), '-o', 'pid=,args='],
+      { encoding: 'utf8' }).trim();
+    // Pi may replace its argv display with its process title after startup.
+    assert.match(originalProc, /^\d+\s+(?:pi$|.*--mode rpc)/m);
+    t.diagnostic('bridge PID=' + enabled.transport.pid + ' Gateway PID=' + enabled.gatewayPids.join(',')
+      + ' Pi process=' + originalProc);
     const providerCallsBefore = mock.requests();
     const finalAgents = afterReconnect.rows.filter((r) => r.kind === 'agent' && (r as any).text.includes('Final answer')).length;
     const finalTools = afterReconnect.rows.filter((r) => r.kind === 'tool' && (r as any).status === 'completed').length;
@@ -620,19 +686,33 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
       '--instance-id', 'pi-e2e', '--data-dir', join(enabled.state, 'pdata'), '--agent-dir', join(enabled.state, 'agent'),
       '--session-dir', join(enabled.state, 'sessions'), '--workspaces-json', JSON.stringify(workspaces),
       '--pi-cli', cache.piCli, '--pi-package', cache.piPackage, '--provider', PROVIDER, '--model', MODEL, '--tools', 'bash',
-    ], { cwd: CACHE, env: { ...process.env, ...isolatedEnv(enabled.state) }, stdio: ['ignore', 'ignore', 'inherit'] });
+    ], { cwd: cache.directory, env: { ...process.env, ...isolatedEnv(enabled.state) }, stdio: ['ignore', 'ignore', 'inherit'] });
     enabled.adapter = restartedAdapter;
     assert.ok(await waitTcp(enabled.adapterAddress, 15000), 'restarted adapter reachable');
     // Restart the Gateway with the same state/database.
     await enabled.transport.close();
     const restarted = new GatewayTransport({
-      gatewayCommand: bridge,
-      gatewayArgs: [fixture, enabled.gatewayJson, enabled.requesterJson],
+      gatewayCommand: cache.bridge,
+      gatewayArgs: [cache.fixture, enabled.gatewayJson, enabled.requesterJson],
       env: { ROVEWIRE_PI_HOST: enabled.piHostFile, ROVEWIRE_PI_HOST_GRANTS: 'enabled' },
       identity: enabled.identity, hostSessions: true,
+      onDiagnostic: (line) => { if (/^Owned Gateway pid=\d+$/.test(line)) t.diagnostic('restarted ' + line); },
       requestTimeoutMs: 120000, connectTimeoutMs: 60000, shutdownTimeoutMs: 8000,
     });
+    t.after(() => restarted.close());
     await restarted.connect();
+    const reopened = await openSidebar(new HostSessionRequester(restarted,
+      new SessionReplica({ store: new MemoryReplicaStore(), transport: restarted })));
+    assert.equal(reopened.scope, sidebar.scope);
+    assert.equal(reopened.sessionId, sidebar.sessionId);
+    const restored = await reopened.ui.action({
+      type: 'recoverTurn', sessionId: reopened.sessionId, submissionScope: reopened.scope, requestId: lostRequestId,
+    }) as Record_;
+    assert.equal(restored.status, 'ok', JSON.stringify(restored));
+    assert.equal(restored.turnState, 'completed');
+    assert.equal(restored.settled, true);
+    assert.equal(countUserText(nativeFile, runPrompt), executedBeforeRestart);
+    assert.equal(countUserText(nativeFile, lostPrompt), 1, 'lost-reply turn executed exactly once after restart');
     const snapshot = await restarted.getSessionSnapshot({ sessionId: coreSessionId, afterCursor: 0, maxEntries: 256 });
     const snapAgents = snapshot.log.filter((e) => e.event_kind === 'agent_output' && (e.payload as any).text?.includes('Final answer')).length;
     const snapTools = snapshot.log.filter((e) => e.event_kind === 'tool_call').length;
@@ -640,7 +720,9 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
     assert.equal(snapTools >= finalTools, true, 'durable tool result reconciled after restart');
     assert.equal(mock.requests(), providerCallsBefore, 'restart reconciliation made no new provider calls');
     await restarted.close();
-    t.diagnostic('9) durability: adapter+gateway restarted, events reconciled without re-running');
+    t.diagnostic('9) restarted adapter PID=' + restartedAdapter.pid + ' native session=' + NATIVE
+      + ' receipt=' + restored.turnState + ' lost-reply executions=' + countUserText(nativeFile, lostPrompt)
+      + ' provider requests before/after=' + providerCallsBefore + '/' + mock.requests());
 
     await enabled.transport.close();
 
