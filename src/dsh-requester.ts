@@ -1,11 +1,11 @@
-import { randomBytes } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { GatewayError } from './gateway-wire.js';
 import { dshSubmissionScope, type GatewayTransport } from './gateway-transport.js';
 import { isRecord, type JsonValue } from './json.js';
 import type { RemoteUiSettingsController } from './remote-ui.js';
 import type { RemoteDevice } from './workspace-policy.js';
 
-const UNREGISTERED = '__unregistered';
+const HOST = 'dsh:local';
 
 /** Device session access uses the peer's current DSH catalog and event log. */
 export class DshRequesterUi {
@@ -17,19 +17,13 @@ export class DshRequesterUi {
 
   async state() {
     const deviceId = this.device?.id ?? 'dsh-peer';
-    const data = record(await this.transport.dshSession({ op: 'catalog' }));
-    const workspaces = array(data.workspaces).map((entry) => {
-      const value = record(entry);
-      return { id: text(value.id), label: text(value.path), canCreate: value.can_create === true };
-    });
-    const sessions = array(data.sessions).map((entry) => {
-      const value = record(entry);
-      return summary(text(value.id), deviceId, typeof value.workspace_id === 'string' ? value.workspace_id : UNREGISTERED,
-        typeof value.title === 'string' ? value.title : 'Untitled remote session', value.running === true);
-    });
-    if (sessions.some((session) => session.workspaceId === UNREGISTERED)) {
-      workspaces.push({ id: UNREGISTERED, label: 'Other conversations', canCreate: false });
-    }
+    const data = await this.transport.hostCatalog({ hostRefs: [HOST] });
+    const workspaces = data.workspaces.map((workspace) => ({
+      id: workspace.workspaceId, label: workspace.title, canCreate: workspace.canCreate,
+    }));
+    const sessions = data.sessions.map((session) => summary(
+      session.nativeSessionId, deviceId, session.workspaceId, session.title, session.busy,
+    ));
     return {
       device: { id: deviceId, label: this.device?.label ?? deviceId, workspaces },
       sessions, presets: [], dshSessions: true, settings: await this.settings.read(),
@@ -41,8 +35,11 @@ export class DshRequesterUi {
       case 'create': {
         if (!isRecord(body.selection)) throw invalid('Choose a registered workspace');
         const workspace = text(body.selection.workspaceId);
-        const created = record(await this.transport.dshSession({ op: 'create', workspace_id: workspace, request_id: randomBytes(16).toString('hex') }));
-        return this.open(text(created.session_id), workspace);
+        const created = await this.transport.hostCreateSession({
+          hostRef: HOST, workspaceId: workspace, requestId: randomUUID(),
+          profileJson: JSON.stringify({ schema: 'rovewire.agent-profile.v1', workspace_id: workspace }),
+        });
+        return this.open(created.nativeSessionId, workspace);
       }
       case 'open': return this.open(text(body.sessionId));
       case 'sync': {
@@ -52,15 +49,14 @@ export class DshRequesterUi {
       case 'submit': {
         const sessionId = text(body.sessionId);
         const requestId = mutationId(body.requestId);
-        const result = record(await this.transport.dshSession(
-          { op: 'submit', session_id: sessionId, request_id: requestId, prompt: text(body.prompt) },
+        const accepted = await this.transport.hostAdmit(
+          { hostRef: HOST, nativeSessionId: sessionId, requestId, prompt: text(body.prompt) },
           text(body.submissionScope),
-        ));
+        );
         // Only a native admission verdict resolves a browser submission record.
-        if (result.accepted === false) {
+        if (!accepted) {
           return { status: 'error', admission: 'rejected', message: 'DSH did not accept the instruction' };
         }
-        if (result.accepted !== true) throw new GatewayError('execution_failed', 'DSH admission result is unavailable');
         return { status: 'ok', admission: 'accepted', view: { kind: 'dsh', events: [], running: true } };
       }
       default: throw invalid('Operation is unavailable for the remote DSH');
@@ -80,23 +76,33 @@ export class DshRequesterUi {
     const session = sessions.find((item) => item.sessionId === sessionId)
       ?? (workspace === undefined ? undefined : summary(sessionId, device.id, workspace, 'New remote session', false));
     if (!session) throw new GatewayError('not_found', 'Remote DSH session no longer exists');
+    if (workspace === undefined) {
+      await this.transport.hostBind({
+        hostRef: HOST, nativeSessionId: sessionId, requestId: randomUUID(), mode: 'continue',
+      });
+    }
     const view = await this.view(sessionId, -1, submissionScope);
     return { status: 'ok', summary: session, view, permission: null,
       ...(submissionScope === undefined ? {} : { submissionScope }) };
   }
 
   private async view(sessionId: string, after: number, submissionScope?: string) {
-    const value = record(await this.transport.dshSession({ op: 'read', session_id: sessionId, ...(after < 0 ? {} : { after }) }, submissionScope));
-    const events = array(value.events);
-    let expected = after;
-    for (const event of events) {
-      const entry = record(event);
-      if (entry.seq !== ++expected || typeof entry.type !== 'string') throw invalid('Remote DSH sent an invalid event sequence');
+    const page = await this.transport.hostRead({
+      hostRef: HOST, nativeSessionId: sessionId, ...(after < 0 ? {} : { after }),
+    }, submissionScope);
+    const events: JsonValue[] = [];
+    for (const segment of page.segments) {
+      if (segment.kind !== 'dsh.presentation.event') continue;
+      const entry = segment.payload;
+      if (!isRecord(entry) || typeof entry.seq !== 'number' || !Number.isSafeInteger(entry.seq)
+          || entry.seq < 0 || typeof entry.type !== 'string') {
+        throw invalid('Remote DSH sent an invalid event sequence');
+      }
+      // The native event sequence and the extensible presentation cursor
+      // can diverge once the stream contains additional segment kinds.
+      events.push({ ...(segment.payload as Record<string, JsonValue>), seq: segment.cursor });
     }
-    if (value.cursor !== expected || typeof value.running !== 'boolean' || typeof value.more !== 'boolean') {
-      throw invalid('Remote DSH sent an invalid history cursor');
-    }
-    return { kind: 'dsh', events, cursor: expected, running: value.running, more: value.more };
+    return { kind: 'dsh', events, cursor: page.cursor, running: page.running, more: page.more };
   }
 }
 
@@ -108,16 +114,6 @@ function mutationId(value: unknown): string {
     throw invalid('Expected a stable DSH mutation request ID');
   }
   return value.replace(/-/g, '').toLowerCase();
-}
-
-function record(value: unknown): Record<string, unknown> {
-  if (!isRecord(value)) throw invalid('Expected a DSH record');
-  return value;
-}
-
-function array(value: unknown): JsonValue[] {
-  if (!Array.isArray(value)) throw invalid('Expected a DSH array');
-  return value as JsonValue[];
 }
 
 function text(value: unknown): string {

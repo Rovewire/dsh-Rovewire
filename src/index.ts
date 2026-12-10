@@ -525,7 +525,7 @@ function install(ctx: Context, config: Config | undefined, host?: RovewireHostAd
     const piStatus = new PiStatusRegistry();
     const dsh = service.config.remoteDshSessions && service.gateway !== null
       ? new DshRequesterUi(service.gateway, service.config.device, settings) : undefined;
-    const hostUi = service.hostSessions !== null
+    const hostUi = dsh === undefined && service.hostSessions !== null
       ? new HostSessionRequesterUi(service.hostSessions, settings, piStatus) : undefined;
     const gateway = service.gateway;
     const status = gateway === null ? undefined : new GatewayStatusChecker({

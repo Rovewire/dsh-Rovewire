@@ -1,11 +1,22 @@
 # P2 DSH Session takeover
 
 Enable `remoteDshSessions` on the requester with an authenticated Gateway
-transport. The client requires `dsh_session_v1`. The DSH directory comes from
+transport. The client requires `host_session_v1` and the
+`host_native_session_v1` extension on Gateway revision 1. Deploy the Gateway
+before updating requesters. The DSH directory comes from
 the executing DSH profile and groups Sessions by its registered workspace paths.
 The requester keeps a live presentation of the selected DSH Session in the
 native conversation surface. Its subscription advances from the last received
 remote presentation sequence through bounded reads.
+
+The Gateway uses `host_catalog`, `host_bind`, and `host_create_session` for
+discovery, open, and creation. Native DSH owns the presented history and the
+prompt admission receipt. Requesters use `host_read` for ordered, typed
+presentation segments and `host_admit` for idempotent native admission.
+Unrecognized segment kinds advance the cursor and are skipped by older
+requesters. The DSH adapter continues to run the projection policy on the
+original host. Multiple paired requesters can continue the same native
+session under its existing DSH queue rules.
 
 The PC uses one presentation projection for history pages and live reads.
 A user message must have native source kind `user`, and an assistant message

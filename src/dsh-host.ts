@@ -175,7 +175,12 @@ async function catalog(host: Host, signal: AbortSignal): Promise<object> {
       const workspace = membership.get(session.sessionId) ?? (session.cwd ? byPath.get(session.cwd) : undefined);
       const projection = session.projections?.values?.title;
       const title = isRecord(projection) ? projection.title : projection;
-      return { id: session.sessionId, workspace_id: workspace ?? null, path: session.cwd, title: typeof title === 'string' ? title : undefined, running: session.running === true };
+      return {
+        id: session.sessionId, workspace_id: workspace ?? null, path: session.cwd,
+        title: typeof title === 'string' ? title : undefined,
+        modified_at: Number.isFinite(session.updatedAt) ? new Date(session.updatedAt).toISOString() : undefined,
+        running: session.running === true,
+      };
     }),
   };
 }

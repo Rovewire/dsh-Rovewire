@@ -88,24 +88,14 @@ export class HostSessionRequesterUi {
   }
 
   async state(): Promise<Record<string, unknown>> {
-    const settings = await this.#settings.read();
-    const described = await this.#requester.describe();
-    this.#piStatus?.record(described.status);
-    if (described.status.kind === 'unavailable' || described.status.kind === 'no_hosts') {
-      return {
-        device: null, presets: [], settings, hostSessions: true,
-        hostStatus: described.status, sessions: [],
-      };
+    const [settings, catalog] = await Promise.all([this.#settings.read(), this.#requester.catalog()]);
+    const status = catalog.status.kind === 'ready' && catalog.hosts.length === 0
+      ? { kind: 'no_hosts' } as const : catalog.status;
+    this.#piStatus?.record(status);
+    if (status.kind !== 'ready') {
+      return { device: null, presets: [], settings, hostSessions: true, hostStatus: status, sessions: [] };
     }
-    if (described.status.kind !== 'ready') {
-      return { device: null, presets: [], settings, hostSessions: true, hostStatus: described.status, sessions: [] };
-    }
-    this.#hostRef = described.hosts[0]?.hostRef ?? 'host';
-    const catalog = await this.#requester.catalog();
-    this.#piStatus?.record(catalog.status);
-    if (catalog.status.kind !== 'ready') {
-      return { device: null, presets: [], settings, hostSessions: true, hostStatus: catalog.status, sessions: [] };
-    }
+    this.#hostRef = catalog.hosts[0]?.hostRef ?? 'host';
     this.#targets.clear();
     const workspaces: Record<string, unknown>[] = [];
     const sessions: Record<string, unknown>[] = [];
@@ -116,7 +106,7 @@ export class HostSessionRequesterUi {
       });
       for (const session of group.sessions) {
         const key = uiKey(session.hostRef, session.nativeSessionId);
-        const mode: 'read' | 'continue' = session.binding?.mode === 'read' ? 'read' : 'continue';
+        const mode = group.canContinue ? 'continue' : 'read';
         this.#targets.set(key, {
           hostRef: session.hostRef, nativeSessionId: session.nativeSessionId, workspaceId: session.workspaceId,
           canRead: group.canRead, canContinue: group.canContinue, title: session.title, mode,
@@ -182,12 +172,27 @@ export class HostSessionRequesterUi {
   async #submit(key: string, prompt: string): Promise<object> {
     const entry = this.#conversations.get(key);
     if (entry === undefined) return { status: 'error', code: 'not_found', message: 'Open the host session first' };
+    if (entry.conversation.mode !== 'continue') {
+      return { status: 'error', code: 'grant_denied', message: 'This host session is read-only.' };
+    }
+    let state: string;
     try {
-      await entry.conversation.submit(prompt);
-      const view = await this.#read(entry.conversation, key);
-      return { status: 'ok', view };
+      state = (await entry.conversation.submit(prompt)).state;
     } catch (error) {
       return this.#failureFor(error);
+    }
+    if (state === 'outcome_unknown') {
+      return { status: 'error', code: state, message: 'The outcome is unknown. Check the session before sending again.' };
+    }
+    if (state === 'failed' || state === 'cancelled') {
+      return { status: 'error', code: state, message: `The host turn ${state}.` };
+    }
+    // The turn receipt is authoritative. A failed history read must not make
+    // the browser present an admitted turn as a failed submission.
+    try {
+      return { status: 'ok', view: await this.#read(entry.conversation, key) };
+    } catch {
+      return { status: 'ok' };
     }
   }
 
