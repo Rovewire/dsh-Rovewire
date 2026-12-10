@@ -95,7 +95,7 @@ type Sender = {
   submit(prompt: string): Promise<object>;
   retry(id: string): Promise<object>;
 };
-type Bind = (scope: string | undefined, session: string) => Sender;
+type Bind = (scope: string | undefined, session: string, host?: boolean) => Sender;
 
 function storage() {
   const entries = new Map<string, string>();
@@ -205,4 +205,34 @@ test('the requester refuses to send when the pending record cannot be persisted'
   await assert.rejects(bind(undefined, 'session-pc').submit('hello'), /identify both devices/);
   await assert.rejects(bind(scope, 'session-pc').submit('hello'), /storage unavailable/);
   assert.equal(dispatched, false);
+});
+
+test('Pi sidebar keeps a lost-reply ID across reload and checks the receipt without resubmitting', async () => {
+  const saved = storage();
+  const receipts = new Set<string>();
+  let executions = 0;
+  const send: BrowserAction = async (type, fields) => {
+    const id = String(fields.requestId);
+    assert.equal(fields.submissionScope, scope);
+    assert.equal(fields.sessionId, 'Pi session');
+    if (type === 'submit') {
+      assert.equal(saved.length, 1, 'the request was stored before dispatch');
+      executions += 1;
+      receipts.add(id);
+      throw new Error('link disconnected after execution');
+    }
+    assert.equal(type, 'recoverTurn');
+    assert.ok(receipts.has(id), 'lookup uses the original request ID');
+    return { status: 'ok', settled: true, turnState: 'completed' };
+  };
+  const original = (await browserMutation('client.js', send, saved))(scope, 'Pi session', true);
+  await assert.rejects(original.submit('run only once'), /link disconnected/);
+  const rebuilt = await browserMutation('client.js', send, saved);
+  assert.equal(rebuilt(scope, 'other session', true).pending().length, 0);
+  assert.equal(rebuilt('c'.repeat(64) + '/' + address, 'Pi session', true).pending().length, 0);
+  const reloaded = rebuilt(scope, 'Pi session', true);
+  await assert.rejects(reloaded.submit('run only once'), /Check the pending Pi turn/);
+  await reloaded.retry(reloaded.pending()[0]!.requestId);
+  assert.equal(reloaded.pending().length, 0);
+  assert.equal(executions, 1);
 });

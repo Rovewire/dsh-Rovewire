@@ -16,7 +16,7 @@ import { ScriptedHostGateway } from './support/scripted-host-gateway.js';
 
 function harness(gateway: ScriptedHostGateway) {
   const transport = new GatewayTransport({
-    attach: gateway.attach(),
+    attach: { ...gateway.attach(), identity: 'a'.repeat(64), address: 'b'.repeat(64) },
     hostSessions: true,
     connectTimeoutMs: 3000,
     requestTimeoutMs: 3000,
@@ -79,12 +79,17 @@ test('panel preserves the unknown submission outcome and keeps the conversation 
     await ui.state();
     const created = await ui.action({ type: 'create', selection: { workspaceId: 'pi-workspace' } }) as {
       summary: { sessionId: string };
+      submissionScope: string;
     };
     const sessionId = created.summary.sessionId;
     gateway.failNextSubmit('outcome_unknown');
-    const result = await ui.action({ type: 'submit', sessionId, prompt: 'A lost receipt' }) as Record<string, unknown>;
+    const result = await ui.action({
+      type: 'submit', sessionId, prompt: 'A lost receipt',
+      requestId: 'original-submission', submissionScope: created.submissionScope,
+    }) as Record<string, unknown>;
     assert.equal(result.status, 'error');
     assert.equal(result.code, 'outcome_unknown');
+    assert.equal(result.settled, false);
     const synced = await ui.action({ type: 'sync', sessionId }) as Record<string, unknown>;
     assert.equal(synced.status, 'ok');
   } finally {

@@ -1,3 +1,4 @@
+import { dshSubmissionScope } from './gateway-transport.js';
 /**
  * Requester-side host sessions (optional `host_session_v1`, dsh2pi).
  *
@@ -43,7 +44,7 @@ export const MAX_LIVE_PAGES = 64;
 
 /** The transport surface host sessions need; `GatewayTransport` satisfies it. */
 export interface HostSessionTransport {
-  connect(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<{ readonly capabilities: readonly string[] }>;
+  connect(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<{ readonly capabilities: readonly string[]; readonly identity?: string | undefined; readonly address?: string | undefined }>;
   hostDescribe(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<HostDescribeResult>;
   hostCatalog(
     input?: { hostRefs?: readonly string[]; workspaceIds?: readonly string[] },
@@ -70,11 +71,11 @@ export interface HostSessionTransport {
   ): Promise<HostCancelResult>;
   submitTurn(
     input: { requestId: string; sessionId: string; prompt: string },
-    options?: { signal?: AbortSignal; timeoutMs?: number },
+    options?: { signal?: AbortSignal; timeoutMs?: number; submissionScope?: string },
   ): Promise<TurnOutcome>;
   lookup(
     input: { requestId: string },
-    options?: { signal?: AbortSignal; timeoutMs?: number },
+    options?: { signal?: AbortSignal; timeoutMs?: number; submissionScope?: string },
   ): Promise<LookupResult>;
 }
 
@@ -215,7 +216,7 @@ export class HostConversation {
   readonly #durableToolAttempts = new Set<string>();
   #afterLiveCheckpoint: string | undefined;
   #liveSupported: boolean;
-  #pending: { requestId: string; prompt: string } | undefined;
+  #pending: { requestId: string } | undefined;
 
   constructor(init: {
     sessionId: string;
@@ -314,35 +315,40 @@ export class HostConversation {
    * reuses the same request id (`options.requestId`) so it resolves the original
    * admission; a deliberate second send omits it and gets a new id.
    */
-  async submit(prompt: string, options: { requestId?: string } = {}): Promise<TurnOutcome> {
+  async submissionScope(): Promise<string | undefined> {
+    return dshSubmissionScope(await this.#transport.connect());
+  }
+
+  async submit(prompt: string, options: { requestId?: string; submissionScope?: string } = {}): Promise<TurnOutcome> {
     if (!prompt.trim()) throw new GatewayError('invalid_request', 'Enter an instruction');
     const requestId = options.requestId ?? randomUUID();
     const previous = this.#pending;
-    this.#pending = { requestId, prompt };
+    const pending = { requestId };
+    this.#pending = pending;
+    const wire = options.submissionScope === undefined ? undefined : { submissionScope: options.submissionScope };
     try {
-      const outcome = await this.#transport.submitTurn({ requestId, sessionId: this.sessionId, prompt });
-      if (isTerminal(outcome.state)) this.#pending = undefined;
+      const outcome = await this.#transport.submitTurn({ requestId, sessionId: this.sessionId, prompt }, wire);
+      if (this.#pending === pending && isTerminal(outcome.state)) this.#pending = undefined;
       return outcome;
     } catch (error) {
-      // A pre-admission rejection never dispatched, so restore the previous
-      // recoverable request rather than letting it shadow a lost-reply pending.
-      if (rejectedBeforeAdmission(error)) this.#pending = previous;
+      if (this.#pending === pending && rejectedBeforeAdmission(error)) this.#pending = previous;
       throw error;
     }
   }
 
   /** Resolve a lost submit reply by request id; never re-executes. */
-  async recoverTurn(): Promise<TurnOutcome | null> {
+  async recoverTurn(requestId = this.#pending?.requestId, submissionScope?: string): Promise<TurnOutcome | null> {
+    if (requestId === undefined) return null;
     const pending = this.#pending;
-    if (pending === undefined) return null;
-    const result = await this.#transport.lookup({ requestId: pending.requestId });
+    const wire = submissionScope === undefined ? undefined : { submissionScope };
+    const result = await this.#transport.lookup({ requestId }, wire);
     if (result.kind === 'not_found') return null;
-    if (result.kind !== 'task' || result.record?.session_id !== this.sessionId) {
+    if (result.kind !== 'task' || result.record?.session_id !== this.sessionId || result.record.request_id !== requestId) {
       throw new GatewayError('invalid_request', 'Turn lookup did not match the pending request');
     }
     const record = result.record;
     const state = String(record.state ?? record.outcome ?? '');
-    if (isTerminal(state)) this.#pending = undefined;
+    if (this.#pending === pending && pending?.requestId === requestId && isTerminal(state)) this.#pending = undefined;
     return {
       task_id: String(record.task_id ?? ''),
       attempt_id: typeof record.attempt_id === 'string' ? record.attempt_id : null,
@@ -464,12 +470,12 @@ function isRecordLike(value: unknown): value is Record<string, JsonValue> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isTerminal(state: string): boolean {
+export function isTerminal(state: string): boolean {
   return state === 'completed' || state === 'failed' || state === 'cancelled' || state === 'outcome_unknown';
 }
 
 /** Failures that prove the submit never dispatched, so no reply is owed. */
-function rejectedBeforeAdmission(error: unknown): boolean {
+export function rejectedBeforeAdmission(error: unknown): boolean {
   const code = hostFailureCode(error);
   return code === 'session_busy' || code === 'busy' || code === 'grant_denied' || code === 'revoked'
     || code === 'authentication' || code === 'unsupported_capability' || code === 'ingress_rejected'

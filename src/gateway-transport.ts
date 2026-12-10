@@ -134,8 +134,10 @@ export interface GatewayStreams {
 
 /** Attachment hook for a Gateway somebody else owns. */
 export interface GatewayAttach {
-  /** Identity of the authenticated remote endpoint, when known. */
+  /** Authenticated requester endpoint ID, when known. */
   readonly identity?: string;
+  /** Authenticated Gateway endpoint ID for scoped submission recovery. */
+  readonly address?: string;
   /** Open one bidirectional stream for one RPC. */
   open(): Promise<GatewayStreams>;
   /** Detach this link without stopping the external Gateway. */
@@ -178,10 +180,11 @@ export interface GatewayTransportOptions {
 export interface GatewayCallOptions {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
+  readonly submissionScope?: string;
 }
 
 /** Stable Iroh endpoints reported by the authenticated Gateway attachment. */
-export function dshSubmissionScope(session: GatewaySessionInfo): string | undefined {
+export function dshSubmissionScope(session: { readonly identity?: string | undefined; readonly address?: string | undefined }): string | undefined {
   const endpointId = /^[a-f0-9]{64}$/;
   if (!session.identity || !session.address || !endpointId.test(session.identity) || !endpointId.test(session.address)) {
     return undefined;
@@ -451,7 +454,7 @@ class AttachedExchange implements GatewayEndpoint {
   }
 
   get address(): string | undefined {
-    return undefined;
+    return this.#attach.address;
   }
 
   async exchange(
@@ -1407,6 +1410,7 @@ export class GatewayTransport implements ConnectionTransport {
     limit = REPLY_FRAME_LIMIT,
     submissionScope?: string,
   ): Promise<JsonValue> {
+    submissionScope ??= options?.submissionScope;
     if (this.#closed) throw new GatewayError('closed', 'Gateway transport is closed');
     const max = this.#options.maxPendingCalls ?? MAX_RPC_IN_FLIGHT;
     if (this.#inFlight >= max) {

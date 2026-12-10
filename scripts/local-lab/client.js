@@ -55,20 +55,25 @@ window.__ModuleLoader__.load({
     }
 
     function createDshMutationSender(send, getStorage) {
-      return function (scope, sessionId) {
-        var prefix = 'rovewire.dsh.pending.v1/' + JSON.stringify([scope, sessionId]) + '/';
+      return function (scope, sessionId, host) {
+        var prefix = (host ? 'rovewire.pi.pending.v1/' : 'rovewire.dsh.pending.v1/') + JSON.stringify([scope, sessionId]) + '/';
 
         function storage() {
-          if (!scope) throw new Error('The Gateway must identify both devices before sending a DSH instruction.');
+          if (!scope) throw new Error('The Gateway must identify both devices before sending a remote instruction.');
           return getStorage();
         }
 
-        async function dispatch(saved, key, requestId, prompt) {
+        async function dispatch(saved, key, requestId, prompt, recover) {
           var result;
           try {
-            result = await send('submit', { sessionId: sessionId, submissionScope: scope, requestId: requestId, prompt: prompt });
+            result = await send(recover ? 'recoverTurn' : 'submit', { sessionId: sessionId, submissionScope: scope, requestId: requestId, prompt: prompt });
           } catch (error) {
-            throw new Error('Remote outcome is unknown. Retry the saved submission. ' + error.message);
+            throw new Error((host ? 'Remote outcome is unknown. Check the saved submission. ' : 'Remote outcome is unknown. Retry the saved submission. ') + error.message);
+          }
+          if (host) {
+            if (result.settled === true) saved.removeItem(key);
+            if (result.status !== 'ok') throw new Error(result.message || 'Host turn status unavailable');
+            return result;
           }
           if (result.status === 'error' && result.admission === 'rejected') {
             saved.removeItem(key);
@@ -95,6 +100,7 @@ window.__ModuleLoader__.load({
           },
           submit: async function (prompt) {
             var saved = storage();
+            if (host && this.pending().length > 0) throw new Error('Check the pending Pi turn before sending again.');
             var id = crypto.randomUUID();
             var key = prefix + id;
             // Store each intent under its own ID before issuing any request.
@@ -106,7 +112,7 @@ window.__ModuleLoader__.load({
             var key = prefix + id;
             var prompt = saved.getItem(key);
             if (prompt === null) throw new Error('This submission is no longer pending.');
-            return dispatch(saved, key, id, prompt);
+            return dispatch(saved, key, id, prompt, host);
           },
         };
       };
@@ -379,7 +385,7 @@ window.__ModuleLoader__.load({
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot open this session');
           releaseBinding();
           activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess,
-            result.view && result.view.kind === 'dsh' ? dshMutation(result.submissionScope, result.summary.sessionId) : null, update);
+            result.view && ['dsh', 'host'].includes(result.view.kind) ? dshMutation(result.submissionScope, result.summary.sessionId, result.view.kind === 'host') : null, update);
           update({ binding: activeBinding, sessions: mergeSummary(state.sessions, result.summary) });
           project(activeBinding, result, false);
           installShadows();
@@ -399,7 +405,7 @@ window.__ModuleLoader__.load({
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot create the remote session');
           releaseBinding();
           activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess,
-            result.view && result.view.kind === 'dsh' ? dshMutation(result.submissionScope, result.summary.sessionId) : null, update);
+            result.view && ['dsh', 'host'].includes(result.view.kind) ? dshMutation(result.submissionScope, result.summary.sessionId, result.view.kind === 'host') : null, update);
           update({ binding: activeBinding, activeSessionId: result.summary.sessionId,
             sessions: mergeSummary(state.sessions, result.summary), creating: false });
           project(activeBinding, result, false);
@@ -531,7 +537,11 @@ window.__ModuleLoader__.load({
         busy = true;
         update({ retryingDshSubmission: true, dshRetryError: null });
         try {
-          project((await sender.retry(id)).view);
+          var result = await sender.retry(id);
+          if (result.view) project(result.view);
+          if (isHostBinding) {
+            update({ remoteSubmissionError: result.turnState ? 'Pi turn status: ' + result.turnState : null });
+          }
         } catch (error) {
           update({ dshRetryError: error.message });
         } finally {
@@ -868,7 +878,7 @@ window.__ModuleLoader__.load({
       return {
         sessionId: sessionId, serverId: serverId, binding: binding, session: session,
         ready: Promise.resolve(binding), release: release, expandTool: expandTool, project: project,
-        submit: session.submit, retrySubmission: sender ? retrySubmission : undefined,
+        submit: session.submit, isHostBinding: isHostBinding, retrySubmission: sender ? retrySubmission : undefined,
         get canSubmit() { return !sessionState.getSnapshot().running; },
       };
     }
@@ -1374,7 +1384,7 @@ window.__ModuleLoader__.load({
         return h('div', { key: entry.requestId, style: { display: 'flex', alignItems: 'center', gap: 8 } },
           h('span', { title: entry.prompt, style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, entry.prompt),
           h('button', { type: 'button', disabled: state.retryingDshSubmission === true,
-            onClick: function () { void binding.retrySubmission(entry.requestId); } }, '重试待确认提交'));
+            onClick: function () { void binding.retrySubmission(entry.requestId); } }, binding.isHostBinding ? '查询 Pi 提交状态' : '重试待确认提交'));
       }));
     }
 

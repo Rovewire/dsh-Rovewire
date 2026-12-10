@@ -16,6 +16,8 @@
 import { GatewayError } from './gateway-wire.js';
 import {
   HostSessionRequester,
+  isTerminal,
+  rejectedBeforeAdmission,
   type HostConversation,
   type HostConversationView,
   type HostUiStatus,
@@ -127,7 +129,9 @@ export class HostSessionRequesterUi {
     switch (body.type) {
       case 'open': return this.#open(text(body.sessionId, 'sessionId'));
       case 'sync': return this.#sync(text(body.sessionId, 'sessionId'));
-      case 'submit': return this.#submit(text(body.sessionId, 'sessionId'), text(body.prompt, 'prompt'));
+      case 'submit':
+      case 'recoverTurn':
+        return this.#turn(body, body.type === 'recoverTurn');
       case 'detail': return this.#detail(text(body.sessionId, 'sessionId'), number(body.cursor));
       case 'create': return this.#create(body.selection);
       default: throw new GatewayError('invalid_request', 'Operation is unavailable for host sessions');
@@ -155,7 +159,7 @@ export class HostSessionRequesterUi {
     const conversation = opened.conversation;
     this.#conversations.set(key, { conversation, target: { ...target } });
     const view = await this.#read(conversation, key);
-    return { status: 'ok', summary: this.#summary(key, target, view), view };
+    return { status: 'ok', summary: this.#summary(key, target, view), view, submissionScope: await conversation.submissionScope() };
   }
 
   async #sync(key: string): Promise<object> {
@@ -169,31 +173,34 @@ export class HostSessionRequesterUi {
     }
   }
 
-  async #submit(key: string, prompt: string): Promise<object> {
+  async #turn(body: Record<string, unknown>, recover: boolean): Promise<object> {
+    const key = text(body.sessionId, 'sessionId');
+    const requestId = text(body.requestId, 'requestId');
+    const submissionScope = text(body.submissionScope, 'submissionScope');
     const entry = this.#conversations.get(key);
     if (entry === undefined) return { status: 'error', code: 'not_found', message: 'Open the host session first' };
-    if (entry.conversation.mode !== 'continue') {
-      return { status: 'error', code: 'grant_denied', message: 'This host session is read-only.' };
+    if (!recover && entry.conversation.mode !== 'continue') {
+      return { status: 'error', code: 'grant_denied', message: 'This host session is read-only.', settled: true };
     }
-    let state: string;
+    let outcome;
     try {
-      state = (await entry.conversation.submit(prompt)).state;
+      outcome = recover
+        ? await entry.conversation.recoverTurn(requestId, submissionScope)
+        : await entry.conversation.submit(text(body.prompt, 'prompt'), { requestId, submissionScope });
     } catch (error) {
-      return this.#failureFor(error);
+      return { ...this.#failureFor(error), settled: !recover && rejectedBeforeAdmission(error) };
     }
-    if (state === 'outcome_unknown') {
-      return { status: 'error', code: state, message: 'The outcome is unknown. Check the session before sending again.' };
+    if (outcome === null) {
+      return { status: 'error', code: 'not_found', message: 'The Gateway has no receipt for this request yet.' };
     }
-    if (state === 'failed' || state === 'cancelled') {
-      return { status: 'error', code: state, message: `The host turn ${state}.` };
+    const { state } = outcome;
+    const settled = isTerminal(state);
+    if (state === 'outcome_unknown' || state === 'failed' || state === 'cancelled') {
+      return { status: 'error', code: state, message: 'Host turn status: ' + state, settled };
     }
-    // The turn receipt is authoritative. A failed history read must not make
-    // the browser present an admitted turn as a failed submission.
-    try {
-      return { status: 'ok', view: await this.#read(entry.conversation, key) };
-    } catch {
-      return { status: 'ok' };
-    }
+    // A failed projection must not hide the authoritative turn receipt.
+    const view = await this.#read(entry.conversation, key).catch(() => undefined);
+    return { status: 'ok', view, settled, turnState: state };
   }
 
   async #detail(key: string, cursor: number): Promise<object> {
@@ -229,7 +236,7 @@ export class HostSessionRequesterUi {
     this.#targets.set(key, target);
     this.#conversations.set(key, { conversation: created.conversation, target });
     const view = await this.#read(created.conversation, key);
-    return { status: 'ok', summary: this.#summary(key, target, view), view };
+    return { status: 'ok', summary: this.#summary(key, target, view), view, submissionScope: await created.conversation.submissionScope() };
   }
 
   async #read(conversation: HostConversation, key: string): Promise<HostUiView> {
