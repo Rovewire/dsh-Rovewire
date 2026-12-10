@@ -250,7 +250,9 @@ test('a slow linked projection cannot push /state past its one second budget', a
   const never = new Promise<never>(() => {});
   const bridge = { state: async () => await never } as unknown as RemoteUiBridge;
   const settings = { async read() { return {}; } } as unknown as RemoteUiSettingsController;
-  const status = { check: async () => ({ gateway: 'ready' as const, pi: 'unavailable' as const, command: 'gateway-bridge', canStart: false, linked: true }) };
+  // Pi connected so the slow projection is actually attempted; an offline Pi
+  // now short-circuits with an explicit layer report instead.
+  const status = { check: async () => ({ gateway: 'ready' as const, pi: 'connected' as const, command: 'gateway-bridge', canStart: false, linked: true }) };
   registerRemoteUiRoutes(server, bridge, settings, undefined, undefined, status);
   const reply = response();
   const started = Date.now();
@@ -379,4 +381,29 @@ test('a control probe that cannot answer leaves a ready link alone', async () =>
   const status = await checker.check();
   assert.equal(status.gateway, 'ready');
   assert.equal(detaches, 0, 'an inconclusive probe never tears down a live link');
+});
+
+test('a ready Gateway with Pi unavailable skips the host projection and names the missing layer', async () => {
+  let handler: ((request: unknown, response: unknown) => Promise<void> | void) | undefined;
+  const server: RemoteUiWebServer = { host: '127.0.0.1', port: 18494,
+    register(route) { handler = route.handler as typeof handler; return () => {}; } };
+  let stateCalls = 0;
+  const bridge = { async state() { stateCalls += 1; return { sessions: [] }; } } as unknown as RemoteUiBridge;
+  const settings = { async read() { return {}; } } as unknown as RemoteUiSettingsController;
+  const status = { check: async () => ({
+    gateway: 'ready' as const, pi: 'unavailable' as const, command: 'gateway.exe start',
+    canStart: false, linked: true, canAttach: false,
+  }) };
+  registerRemoteUiRoutes(server, bridge, settings, undefined, undefined, status);
+  const reply = response();
+  const started = Date.now();
+  await handler!(request('GET', '/rovewire-connect/state', { host: '127.0.0.1:18494' }), reply);
+  const body = JSON.parse(reply.body) as Record<string, unknown>;
+  assert.equal(body.gateway, 'ready');
+  assert.equal(body.pi, 'unavailable');
+  assert.equal(body.piOffline, 'unavailable');
+  assert.deepEqual(body.sessions, []);
+  assert.equal(body.stateDetail, undefined, 'no budget-expired projection fallback');
+  assert.equal(stateCalls, 0, 'a known-offline adapter does not pay for a failing projection');
+  assert.ok(Date.now() - started < 1_000, 'the bounded read still answers fast');
 });

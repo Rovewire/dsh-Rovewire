@@ -279,6 +279,21 @@ async function stateRoute(
       });
       return;
     }
+    // The Gateway is up, but its own control reply says the Pi adapter is not
+    // connected. Do not spend the read budget on a host projection that is
+    // guaranteed to fail; report the exact missing layer instead of an empty
+    // device list.
+    if (checked.pi === 'unavailable' || checked.pi === 'disabled') {
+      const emptySettings = await bounded(settings.read(), STATE_BUDGET_MS - (Date.now() - started));
+      json(response, 200, {
+        status: 'ok', ...base,
+        device: null, presets: [], sessions: [],
+        ...(emptySettings === undefined ? {} : { settings: emptySettings }),
+        hostSessions: false, dshSessions: false,
+        piOffline: checked.pi,
+      });
+      return;
+    }
   }
   const provider = hostUi ?? dsh;
   const budget = Math.max(1, STATE_BUDGET_MS - (Date.now() - started));
