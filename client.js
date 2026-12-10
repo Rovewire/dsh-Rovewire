@@ -213,15 +213,23 @@ window.__ModuleLoader__.load({
       function refresh() {
         if (state.checking) return Promise.resolve(undefined);
         update({ loading: true, error: '', checking: true, launchNotice: '' });
-        function fetchState() {
+        function fetchState(retries) {
           return fetch(ROUTE + '/state').then(function (reply) {
             return reply.json().then(function (data) {
               if (!reply.ok) throw Object.assign(new Error(data.message || 'Rovewire state is unavailable'), { code: data.code });
+              if (data.stateDetail === 'pending' && retries > 0) {
+                return new Promise(function (resolve) { setTimeout(resolve, 250); })
+                  .then(function () { return fetchState(retries - 1); });
+              }
               return data;
             });
           });
         }
         function accept(data) {
+          if (data.stateDetail === 'pending') {
+            update({ loading: false, checking: false, error: '会话列表暂未就绪，请查看状态后重试。' });
+            return data;
+          }
           var gateway = data.gateway === 'ready' ? 'ready' : 'stopped';
           var pi = data.pi === 'connected' || data.pi === 'disabled' ? data.pi : 'unavailable';
           device = gateway === 'stopped' ? null : (data.device || null);
@@ -242,7 +250,7 @@ window.__ModuleLoader__.load({
           });
           return data;
         }
-        return fetchState().then(accept).then(function (data) {
+        return fetchState(3).then(accept).then(function (data) {
           if (data && data.gateway === 'ready' && data.linked !== true && data.attach === 'required') {
             return attachThenRefresh();
           }
@@ -252,7 +260,7 @@ window.__ModuleLoader__.load({
           if (isAccessFailure(error)) { loseAccess(error); return; }
           // The first panel mount can race the host route registration; retry once.
           setTimeout(function () {
-            fetchState().then(accept).catch(function (retry) {
+            fetchState(3).then(accept).catch(function (retry) {
               update({ checking: false });
               loseAccess(retry);
             });
@@ -478,7 +486,7 @@ window.__ModuleLoader__.load({
         sessionId: sessionId, blank: false, running: false, openState: 'open', pendingSubmissions: [],
         subagent: null, removed: false, openError: null, hasMore: false, historyWasPartial: false,
         loadingOlder: false, historyLoadStatus: 'idle', promptError: null, lastAgentError: null,
-        promptAttempted: false, awaitingFirstTurn: false,
+        promptAttempted: false, awaitingFirstTurn: false, remoteSubmissionError: null,
       });
       var eventSource = new MutableSessionEventSource();
       var detailRefs = new Map();
@@ -684,7 +692,7 @@ window.__ModuleLoader__.load({
 
       function projectHost(snapshot) {
         eventSource.replace(buildHostEntries(snapshot), false);
-        update({ running: snapshot.running === true, lastAgentError: null });
+        update({ running: busy || snapshot.running === true, lastAgentError: null });
         // Surface the ephemeral overlay (draft text + running tool rows) to the
         // main pane through the store, since the durable transcript stays
         // durable-only and must not repeat these transient rows.
@@ -799,17 +807,19 @@ window.__ModuleLoader__.load({
           var pending = submission && submission.requestId === requestId ? submission : undefined;
           submission = undefined;
           busy = true;
-          update({ running: true, promptAttempted: true, lastAgentError: null });
+          update({ running: true, promptAttempted: true, lastAgentError: null, remoteSubmissionError: null });
           return sendPrompt(content.map(function (part) { return part.text; }).join('\n'))
             .then(function (result) {
-              if (result.status !== 'ok') throw new Error(result.message || 'Remote submission failed');
-              project(result.view);
+              if (result.status !== 'ok') throw Object.assign(new Error(result.message || 'Remote submission failed'), { code: result.code });
+              busy = false;
+              if (result.view) project(result.view);
               kickHost();
               if (pending) { pending.input.onAccept && pending.input.onAccept(); pending.input.onRetire && pending.input.onRetire({ reason: 'observed', attachments: [] }); }
-              busy = false;
               return { ok: true, value: { accepted: true } };
             }).catch(function (error) {
-              update({ running: false, lastAgentError: error.message });
+              var message = error.code ? error.message + ' (' + error.code + ')' : error.message;
+              update({ running: false, remoteSubmissionError: message });
+              kickHost();
               if (pending && pending.input.onRetire) pending.input.onRetire({ reason: 'failed' });
               busy = false;
               return { ok: false, error: { code: 'rovewire/failed', message: error.message, details: {} } };
@@ -822,14 +832,19 @@ window.__ModuleLoader__.load({
           if (!prompt || !prompt.trim()) return Promise.reject(new Error('Enter an instruction'));
           if (busy) return Promise.reject(new Error('The previous turn must be resolved first'));
           busy = true;
-          update({ running: true });
+          update({ running: true, remoteSubmissionError: null });
           return sendPrompt(prompt).then(function (result) {
-            if (result.status !== 'ok') throw new Error(result.message || 'Remote submission failed');
-            project(result.view);
-            kickHost();
+            if (result.status !== 'ok') throw Object.assign(new Error(result.message || 'Remote submission failed'), { code: result.code });
             busy = false;
+            if (result.view) project(result.view);
+            kickHost();
             return result;
-          }).catch(function (error) { busy = false; update({ running: false }); throw error; }).finally(refreshSubmissions);
+          }).catch(function (error) {
+            busy = false;
+            update({ running: false, remoteSubmissionError: error.message });
+            kickHost();
+            throw error;
+          }).finally(refreshSubmissions);
         },
       };
       refreshSubmissions();
@@ -1318,7 +1333,7 @@ window.__ModuleLoader__.load({
                 letterSpacing: 0.2, borderRadius: 9, border: '0.5px solid var(--dsw-alias-border-l3)',
                 color: 'var(--dsw-alias-label-secondary)', background: 'var(--dsw-alias-bg-layer-1)' }) }, 'Remote')),
           ),
-          binding.retrySubmission ? h(DshPendingSubmissions, { binding: binding }) : null,
+          h(RemoteSubmissionNotice, { binding: binding }),
           snapshot.hostSessions && ((snapshot.hostDraft && snapshot.hostDraft.length) || (snapshot.hostRunningTools && snapshot.hostRunningTools.length))
             ? h('div', { 'data-host-live': '', style: tokenStyle({ display: 'flex', flexDirection: 'column', gap: 4,
                 padding: '8px 20px', borderBottom: '0.5px solid var(--dsw-alias-border-l3)',
@@ -1342,15 +1357,15 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function DshPendingSubmissions(props) {
+    function RemoteSubmissionNotice(props) {
       var binding = props.binding;
       var state = useSyncExternalStore(binding.session.subscribe, binding.session.getSnapshot, binding.session.getSnapshot);
-      var error = state.dshSubmissionError || state.dshRetryError;
+      var error = state.remoteSubmissionError || state.dshSubmissionError || state.dshRetryError || state.lastAgentError;
       var pending = state.savedDshSubmissions || [];
       if (!error && pending.length === 0) return null;
       return h('div', { 'data-rovewire-pending-submissions': '', style: tokenStyle({
         padding: '8px 20px', maxHeight: 160, overflowY: 'auto',
-      }) }, error ? h('div', { role: 'status' }, error) : null,
+      }) }, error ? h('div', { role: 'alert' }, error) : null,
       pending.map(function (entry) {
         return h('div', { key: entry.requestId, style: { display: 'flex', alignItems: 'center', gap: 8 } },
           h('span', { title: entry.prompt, style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, entry.prompt),

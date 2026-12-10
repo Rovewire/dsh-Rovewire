@@ -297,10 +297,13 @@ async function stateRoute(
   }
   const provider = hostUi ?? dsh;
   const budget = Math.max(1, STATE_BUDGET_MS - (Date.now() - started));
-  const projection = await bounded<Record<string, unknown>>(
-    (provider ? provider.state() : bridge.state()) as Promise<Record<string, unknown>>,
-    budget,
-  );
+  const projection = await bounded(
+    Promise.resolve().then(async () => provider ? await provider.state() : await bridge.state()).then(
+      (state) => ({ state }),
+      (error: unknown) => ({ failure: provider?.failure(error) ?? {
+        status: 'error', code: 'execution_failed', message: 'The session catalog is unavailable',
+      } }),
+    ), budget);
   if (projection === undefined) {
     json(response, 200, {
       status: 'ok',
@@ -309,7 +312,11 @@ async function stateRoute(
     });
     return;
   }
-  json(response, 200, { status: 'ok', ...(checked === undefined ? {} : statusFields(checked)), ...projection });
+  if ('failure' in projection) {
+    json(response, 502, projection.failure);
+    return;
+  }
+  json(response, 200, { status: 'ok', ...(checked === undefined ? {} : statusFields(checked)), ...projection.state });
 }
 
 async function handle(bridge: RemoteUiBridge, settings: RemoteUiSettingsController, body: Record<string, unknown>): Promise<unknown> {

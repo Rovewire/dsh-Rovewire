@@ -71,3 +71,23 @@ test('panel create in a workspace without the create grant creates nothing', asy
     await transport.close();
   }
 });
+
+test('panel preserves the unknown submission outcome and keeps the conversation open', async () => {
+  const gateway = new ScriptedHostGateway();
+  const { ui, transport } = harness(gateway);
+  try {
+    await ui.state();
+    const created = await ui.action({ type: 'create', selection: { workspaceId: 'pi-workspace' } }) as {
+      summary: { sessionId: string };
+    };
+    const sessionId = created.summary.sessionId;
+    gateway.failNextSubmit('outcome_unknown');
+    const result = await ui.action({ type: 'submit', sessionId, prompt: 'A lost receipt' }) as Record<string, unknown>;
+    assert.equal(result.status, 'error');
+    assert.equal(result.code, 'outcome_unknown');
+    const synced = await ui.action({ type: 'sync', sessionId }) as Record<string, unknown>;
+    assert.equal(synced.status, 'ok');
+  } finally {
+    await transport.close();
+  }
+});

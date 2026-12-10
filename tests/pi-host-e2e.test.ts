@@ -254,11 +254,19 @@ function seedSession(sessionDir: string, workspace: string, id: string, marker: 
   const header = { type: 'session', version: 3, id, timestamp: '2026-01-01T00:00:00.000Z', cwd: workspace };
   const user = {
     type: 'message', id: 'entry-user', parentId: null, timestamp: '2026-01-01T00:00:01.000Z',
-    message: { role: 'user', content: marker },
+    message: { role: 'user', content: marker, timestamp: Date.parse('2026-01-01T00:00:01.000Z') },
   };
   const assistant = {
     type: 'message', id: 'entry-assistant', parentId: 'entry-user', timestamp: '2026-01-01T00:00:02.000Z',
-    message: { role: 'assistant', content: [{ type: 'text', text: 'prior answer' }], stopReason: 'stop' },
+    message: {
+      role: 'assistant', content: [{ type: 'text', text: 'prior answer' }], stopReason: 'stop',
+      api: 'openai-completions', provider: PROVIDER, model: MODEL,
+      timestamp: Date.parse('2026-01-01T00:00:02.000Z'),
+      usage: {
+        input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+    },
   };
   mkdirSync(sessionDir, { recursive: true });
   writeFileSync(join(sessionDir, id + '.jsonl'), JSON.stringify(header) + '\n' + JSON.stringify(user) + '\n' + JSON.stringify(assistant) + '\n');
