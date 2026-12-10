@@ -1,17 +1,23 @@
 # dsh2pi real-chain acceptance (DSH → Rust Gateway → Pi)
 
-Status: real end-to-end acceptance, WSL-hosted, passed without a wire-compat
-shim. A Windows browser pass against the real stack was **not** run; see
-"Coverage boundary".
+Status: **WSL-hosted real-chain acceptance passed** without a wire-compat shim.
+A **Windows browser lab** pass against a scripted in-process gateway is a
+separate evidence set. A **Windows-native real-stack** run was not performed.
+The three scopes are kept separate below and must not be combined into one
+acceptance claim.
 
-## Pinned revisions
+## Run revisions
 
-| Component | Branch | Commit |
-| --- | --- | --- |
-| Rust Gateway | `feat/dsh2pi-pi-host-wiring` | `8dd22835e2b971052eb58ec56289d2429ef1be9c` |
-| Pi adapter (`pi-Rovewire`) | `feat/dsh2pi-pi-host-adapter` | `130a9d39410f9712298cbf4431940a679d2f53d7` |
-| DSH requester | `feat/dsh2pi-pi-host-requester` | `2a77823c85bbef9ca8649b6888d64e9cfe710940` |
-| Pi runtime | `@earendil-works/pi-coding-agent` | `1.8.0` |
+| Component | Branch used for the run | Commit used | Current main on 2026-12-10 |
+| --- | --- | --- | --- |
+| Rust Gateway | `feat/dsh2pi-pi-host-wiring` | `8dd22835e2b971052eb58ec56289d2429ef1be9c` | `7823797` |
+| Pi connector (`pi-Rovewire`) | `feat/dsh2pi-pi-host-adapter` | `130a9d39410f9712298cbf4431940a679d2f53d7` | `4b43384` |
+| DSH requester | `feat/dsh2pi-pi-host-requester` | `2a77823c85bbef9ca8649b6888d64e9cfe710940` | `a5bf996` |
+| Pi runtime | `@earendil-works/pi-coding-agent` | `1.8.0` | `1.8.0` |
+
+The result applies to the commits used for the run. Current main is listed for
+navigation only; rerun the chain before claiming acceptance on a different
+revision.
 
 ## Command
 
@@ -61,15 +67,18 @@ tests 1, pass 1, fail 0
 
 ## Coverage boundary
 
-- Verified: the real DSH requester transport (`GatewayTransport`) against the
-  real Rust Gateway, the real Node adapter, and isolated real Pi 1.8.0. This is
-  the same requester stack the Web UI uses.
-- Verified: the Web UI states and live rendering against a scripted in-process
-  Gateway on the real Windows browser (see `dsh2pi-windows-acceptance.md`).
-- Not verified: the Windows browser pointed at the real Rust stack. The Gateway
-  runs only inside WSL (no working MSVC toolchain on the Windows host), so this
-  is not a Windows-native Gateway acceptance.
-- Not verified: macOS; Linux coverage is WSL only.
+| Evidence set | Environment | Gateway and Pi | Result |
+| --- | --- | --- | --- |
+| Real chain | WSL2 Linux | Real Rust Gateway, real Node connector, isolated real Pi 1.8.0 | **Passed** at the run revisions |
+| Windows browser lab | Windows DSH Web UI | Scripted in-process `LabGateway`, scripted host adapter | **Passed** as separate UI evidence; not the real stack |
+| Windows-native real stack | Windows | Real Rust Gateway and real Pi | **Not run** |
+
+The WSL run exercises the real DSH requester transport (`GatewayTransport`).
+The Windows lab proves the real DSH Web UI states and live rendering against a
+scripted gateway (see `dsh2pi-windows-acceptance.md`). The Gateway has no
+working MSVC toolchain on the Windows host, so the Windows lab is not a
+Windows-native Gateway acceptance. macOS has not been run; Linux coverage is
+WSL only.
 
 ## Host-private content
 
