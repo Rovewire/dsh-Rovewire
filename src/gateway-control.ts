@@ -31,7 +31,10 @@ export interface GatewayControlStatus {
   readonly pi: PiLayerState;
 }
 
-const PROBE_TIMEOUT_MS = 400;
+// The Gateway answers `status` only after its own bounded Pi reachability
+// check (500 ms in the official binary). A shorter client bound turns a
+// running Gateway with an offline adapter into a false "stopped".
+const PROBE_TIMEOUT_MS = 700;
 
 /** Read `gateway.lock` from a data directory, or `undefined` when absent. */
 export async function readGatewayLock(dataDir: string): Promise<GatewayLockRecord | undefined> {
