@@ -1174,7 +1174,11 @@ window.__ModuleLoader__.load({
                 rows.length === 0
                   ? h('div', { style: tokenStyle({ padding: '3px 10px', fontSize: 12, color: 'var(--dsw-alias-label-dimmed, var(--dsw-alias-label-tertiary))' }) }, '暂无远端会话')
                   : rows.map(function (session) { return h(SessionRow, { key: session.sessionId, session: session }); }));
-            })) : h('div', { style: tokenStyle({ padding: 12, color: 'var(--dsw-alias-label-tertiary)' }) }, '未配置远端设备。请在设置中配置。'),
+            })) : h('div', { 'data-host-offline': snapshot.pi === 'unavailable' || snapshot.pi === 'disabled' ? snapshot.pi : '',
+              style: tokenStyle({ padding: 12, color: 'var(--dsw-alias-label-tertiary)' }) },
+              snapshot.pi === 'disabled' ? 'Pi 适配器已禁用。启用后点击「刷新」重新检查。'
+                : snapshot.pi === 'unavailable' ? 'Gateway 已就绪，但 Pi 适配器未连接。启动 Pi 适配器后点击「刷新」重新检查。'
+                  : '未配置远端设备。请在设置中配置。'),
         ),
         snapshot.notice ? h('div', { style: tokenStyle({ padding: '4px 12px', fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }) }, snapshot.notice) : null,
       );
