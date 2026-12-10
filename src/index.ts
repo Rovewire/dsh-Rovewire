@@ -540,13 +540,17 @@ function install(ctx: Context, config: Config | undefined, host?: RovewireHostAd
       // Read-only: this is a getter over the last gated host read, and it is
       // consulted only after the transport reports a live link.
       piProbe: () => piStatus.get(),
-      // Read-only control-endpoint probe: the Gateway itself answers with the
+      // read-only control probe: the Gateway itself answers with the
       // real Pi layer. It never starts or stops anything.
       ...(service.config.gatewayDataDir === undefined ? {} : {
         probe: async () => {
           const probed = await probeGatewayControl(service.config.gatewayDataDir!);
           return probed === undefined ? {} : { gateway: probed.gateway, pi: probed.pi };
         },
+        // A dead Gateway can leave the bundled bridge's stdio link open for a
+        // moment. Drop that stale link so the sidebar reports stopped and the
+        // next attach starts from a real connection, not a zombie.
+        detach: async () => { await gateway.disconnect('Gateway control probe reported a dead instance'); },
       }),
       // Only an attach-only bridge can open a link to a ready Gateway without
       // risking a new process; an owned bridge must stay store-only.

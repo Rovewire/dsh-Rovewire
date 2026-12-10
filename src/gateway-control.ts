@@ -26,7 +26,7 @@ export interface GatewayLockRecord {
 
 /** One probed control status, narrowed to the fields the sidebar uses. */
 export interface GatewayControlStatus {
-  readonly gateway: 'ready';
+  readonly gateway: 'ready' | 'stopped';
   readonly pid: number;
   readonly pi: PiLayerState;
 }
@@ -65,18 +65,36 @@ function piLayer(value: unknown): PiLayerState {
   return 'unavailable';
 }
 
+function processAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
 /**
  * Ask one running Gateway for its status.
  *
  * Returns `undefined` when the lock is missing or malformed, the endpoint does
- * not answer inside the bound, or the reply is not a status document. A stale
- * lock is therefore reported as "no answer", which the caller treats as
- * stopped.
+ * not answer inside the bound, or the reply is not a status document. A live
+ * lock whose recorded process is gone is different: the instance is provably
+ * dead, so this reports `gateway: 'stopped'` instead of "no answer".
  */
 export async function probeGatewayControl(dataDir: string, timeoutMs = PROBE_TIMEOUT_MS): Promise<GatewayControlStatus | undefined> {
   const lock = await readGatewayLock(dataDir);
-  const address = typeof lock?.control_address === 'string' ? parseAddress(lock.control_address) : undefined;
+  if (lock === undefined) return undefined;
+  const pid = typeof lock.pid === 'number' ? lock.pid : 0;
+  const address = typeof lock.control_address === 'string' ? parseAddress(lock.control_address) : undefined;
   if (address === undefined) return undefined;
+  if (pid > 0 && !processAlive(pid)) {
+    // The lock names a process that no longer exists. A bundled bridge may
+    // still hold a stale link, but the Gateway itself is gone: report the
+    // proven stopped state rather than leaving the sidebar on "ready".
+    return { gateway: 'stopped', pid, pi: 'unavailable' };
+  }
   return await new Promise<GatewayControlStatus | undefined>((resolve) => {
     let settled = false;
     const finish = (value: GatewayControlStatus | undefined): void => {

@@ -86,6 +86,13 @@ export interface GatewayStatusCheckerOptions {
    */
   readonly piProbe?: () => Promise<PiLayerState | undefined> | PiLayerState | undefined;
   /**
+   * Release a link that the control probe proved dead. A bundled bridge can
+   * outlive the Gateway for a moment, so a `running` transport getter alone is
+   * not proof of a live Gateway; dropping the stale link keeps the next status
+   * read and the next attach honest. Must not start or stop a process.
+   */
+  readonly detach?: () => Promise<void> | void;
+  /**
    * True when the configured transport entry only attaches to an existing
    * Gateway and can never start one. Only then may a status read open the
    * link; otherwise it must stay store-only so it cannot spawn.
@@ -258,18 +265,32 @@ export class GatewayStatusChecker implements GatewayStatusProvider {
     const linked = this.#options.transport?.running === true;
     const registryReady = registry?.gateway === 'ready';
     const probeReady = probed?.gateway === 'ready';
-    const gateway: GatewayLayerState = linked || registryReady || probeReady ? 'ready' : 'stopped';
+    // A positive "stopped" from the control probe is authoritative: the lock
+    // names a dead process. A bridge that has not noticed yet must not make
+    // the sidebar claim a ready Gateway or an attached adapter.
+    const probeStopped = probed?.gateway === 'stopped';
+    if (probeStopped && linked && this.#options.detach !== undefined) {
+      try {
+        await deadline(Promise.resolve(this.#options.detach()), 100);
+      } catch {
+        // Detaching is best effort; the layer state below is still "stopped".
+      }
+    }
+    const gateway: GatewayLayerState = probeStopped
+      ? 'stopped'
+      : linked || registryReady || probeReady ? 'ready' : 'stopped';
+    const liveLink = gateway === 'ready' && this.#options.transport?.running === true;
     // Only a live link can answer the adapter question without opening one.
-    const reportedPi = gateway === 'ready' && linked && this.#options.piProbe !== undefined
+    const reportedPi = liveLink && this.#options.piProbe !== undefined
       ? await deadline(Promise.resolve(this.#options.piProbe()), 100)
       : undefined;
-    const pi = this.#piState(gateway, probed?.pi ?? reportedPi ?? registry?.pi);
+    const pi = this.#piState(gateway, probeStopped ? undefined : probed?.pi ?? reportedPi ?? registry?.pi);
     const configured = this.#options.gatewayMode !== 'attached' && command !== null;
     return {
       gateway, pi, command,
       canStart: configured && gateway === 'stopped',
-      linked,
-      canAttach: gateway === 'ready' && !linked && this.#options.attachOnReady === true,
+      linked: liveLink,
+      canAttach: gateway === 'ready' && !liveLink && this.#options.attachOnReady === true,
     };
   }
 

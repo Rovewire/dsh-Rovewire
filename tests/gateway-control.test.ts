@@ -46,17 +46,17 @@ test('the probe sends exactly the status operation and maps the Gateway reply', 
     seen.push(line);
     return JSON.stringify({
       ok: true,
-      status: { gateway: 'running', pid: 4242, instance: 'abc', endpoint: null, config: 'c', pi: 'available', started_at_unix_ms: 1 },
+      status: { gateway: 'running', pid: process.pid, instance: 'abc', endpoint: null, config: 'c', pi: 'available', started_at_unix_ms: 1 },
     }) + '\n';
   });
   try {
     writeFileSync(join(directory, 'gateway.lock'), JSON.stringify({
-      version: 1, pid: 4242, control_address: '127.0.0.1:' + String(port), pi_address: '127.0.0.1:43999',
+      version: 1, pid: process.pid, control_address: '127.0.0.1:' + String(port), pi_address: '127.0.0.1:43999',
     }));
     const lock = await readGatewayLock(directory);
-    assert.equal(lock?.pid, 4242);
+    assert.equal(lock?.pid, process.pid);
     const status = await probeGatewayControl(directory);
-    assert.deepEqual(status, { gateway: 'ready', pid: 4242, pi: 'connected' });
+    assert.deepEqual(status, { gateway: 'ready', pid: process.pid, pi: 'connected' });
     assert.deepEqual(seen, ['{"op":"status"}']);
   } finally {
     server.close();
@@ -72,7 +72,7 @@ test('a disabled Pi layer stays disabled and an absent adapter stays unavailable
       status: { gateway: 'running', pid: 11, instance: 'a', endpoint: null, config: 'c', pi: layer, started_at_unix_ms: 1 },
     }) + '\n');
     try {
-      writeFileSync(join(directory, 'gateway.lock'), JSON.stringify({ version: 1, pid: 11, control_address: '127.0.0.1:' + String(port) }));
+      writeFileSync(join(directory, 'gateway.lock'), JSON.stringify({ version: 1, pid: process.pid, control_address: '127.0.0.1:' + String(port) }));
       const status = await probeGatewayControl(directory);
       assert.equal(status?.gateway, 'ready');
       assert.equal(status?.pi, expected);
@@ -94,7 +94,7 @@ test('a missing lock, a silent endpoint, and a malformed reply are all "no answe
   const silent = mkdtempSync(join(tmpdir(), 'rovewire-control-'));
   const { server, port } = await listen(() => undefined);
   try {
-    writeFileSync(join(silent, 'gateway.lock'), JSON.stringify({ version: 1, pid: 22, control_address: '127.0.0.1:' + String(port) }));
+    writeFileSync(join(silent, 'gateway.lock'), JSON.stringify({ version: 1, pid: process.pid, control_address: '127.0.0.1:' + String(port) }));
     const started = Date.now();
     assert.equal(await probeGatewayControl(silent, 200), undefined);
     assert.ok(Date.now() - started < 1_000, 'a silent endpoint is bounded');
@@ -106,10 +106,31 @@ test('a missing lock, a silent endpoint, and a malformed reply are all "no answe
   const malformed = mkdtempSync(join(tmpdir(), 'rovewire-control-'));
   const bad = await listen(() => 'not-json\n');
   try {
-    writeFileSync(join(malformed, 'gateway.lock'), JSON.stringify({ version: 1, pid: 33, control_address: '127.0.0.1:' + String(bad.port) }));
+    writeFileSync(join(malformed, 'gateway.lock'), JSON.stringify({ version: 1, pid: process.pid, control_address: '127.0.0.1:' + String(bad.port) }));
     assert.equal(await probeGatewayControl(malformed), undefined);
   } finally {
     bad.server.close();
     rmSync(malformed, { recursive: true, force: true });
+  }
+});
+
+test('a lock whose recorded process is gone reports stopped without touching the endpoint', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'rovewire-control-'));
+  const seen: string[] = [];
+  const { server, port } = await listen((line) => {
+    seen.push(line);
+    return JSON.stringify({ ok: true, status: { gateway: 'running', pid: 1, instance: 'a', endpoint: null, config: 'c', pi: 'available', started_at_unix_ms: 1 } }) + '\n';
+  });
+  try {
+    // A dead pid: unreachable by definition, and the endpoint is never asked.
+    writeFileSync(join(directory, 'gateway.lock'), JSON.stringify({
+      version: 1, pid: 0x7fffffff, control_address: '127.0.0.1:' + String(port),
+    }));
+    const status = await probeGatewayControl(directory);
+    assert.deepEqual(status, { gateway: 'stopped', pid: 0x7fffffff, pi: 'unavailable' });
+    assert.deepEqual(seen, [], 'a proven-dead instance does not query the control endpoint');
+  } finally {
+    server.close();
+    rmSync(directory, { recursive: true, force: true });
   }
 });
