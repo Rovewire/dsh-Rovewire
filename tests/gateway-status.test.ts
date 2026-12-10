@@ -345,3 +345,38 @@ test('concurrent attach requests share one bridge connect', async () => {
   release?.();
   await Promise.all([one, two]);
 });
+
+test('a control probe proving the instance dead overrides a stale live link', async () => {
+  const detaches: string[] = [];
+  let linkRunning = true;
+  const checker = new GatewayStatusChecker({
+    gatewayMode: 'owned',
+    gatewayCommand: 'gateway.exe',
+    gatewayArgs: ['bridge'],
+    hostSessions: true,
+    // The bundled bridge has not noticed yet: its stdio link is still "ready".
+    transport: { get running() { return linkRunning; }, state: 'ready' },
+    probe: async () => ({ gateway: 'stopped', pi: 'unavailable' }),
+    piProbe: () => 'connected',
+    detach: async () => { detaches.push('detach'); linkRunning = false; },
+  });
+  const status = await checker.check();
+  assert.equal(status.gateway, 'stopped');
+  assert.equal(status.pi, 'unavailable');
+  assert.equal(status.linked, false, 'a dead Gateway is not a live link');
+  assert.equal(status.canStart, true);
+  assert.deepEqual(detaches, ['detach'], 'the stale link is released once');
+});
+
+test('a control probe that cannot answer leaves a ready link alone', async () => {
+  let detaches = 0;
+  const checker = new GatewayStatusChecker({
+    gatewayMode: 'owned', gatewayCommand: 'gateway.exe', gatewayArgs: ['bridge'], hostSessions: true,
+    transport: { running: true, state: 'ready' },
+    probe: async () => ({}),
+    detach: async () => { detaches += 1; },
+  });
+  const status = await checker.check();
+  assert.equal(status.gateway, 'ready');
+  assert.equal(detaches, 0, 'an inconclusive probe never tears down a live link');
+});
