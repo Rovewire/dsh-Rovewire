@@ -10,6 +10,7 @@ window.__ModuleLoader__.load({
     var useSyncExternalStore = React.useSyncExternalStore;
     var createScope = require('@deepseek-ai/dsh-api-session-controller').createScope;
     var MutableSessionEventSource = require('@deepseek-ai/dsh-api-session-controller').MutableSessionEventSource;
+    var scopeOf = require('@deepseek-ai/dsh-api-session-controller').scopeOf;
     var createSnapshotStore = require('@deepseek-ai/dsh-client-store').createSnapshotStore;
     var reactDom = require('react-dom');
     var createPortal = reactDom && reactDom.createPortal;
@@ -109,6 +110,56 @@ window.__ModuleLoader__.load({
           },
         };
       };
+    }
+
+    /**
+     * Session binding adapter for the remote three-column UI.
+     *
+     * The pinned DSH rc.3 client has no public registration hook for a
+     * browser-only Session presentation; the isolated lab therefore patches
+     * the Session Controller at install time. A clean package install cannot
+     * patch host files, so when the hook is absent this function installs the
+     * same accessor contract on the live `sessions` service at runtime. It is
+     * a transitional bridge: a host that ships the supported hook is used
+     * as-is, and the added methods are inert while no binding is registered.
+     */
+    function installSessionBindingAdapter(ctx) {
+      var sessions = ctx.sessions;
+      if (sessions && typeof sessions.registerRovewireLabBinding === 'function') {
+        return { register: function (binding) { return sessions.registerRovewireLabBinding(binding); } };
+      }
+      if (!sessions || typeof sessions.binding !== 'function' || typeof sessions.scope !== 'function'
+          || typeof sessions.sessionOf !== 'function') return null;
+      var installed = sessions.__rovewireBindingAdapter;
+      if (installed) return installed;
+      var bindings = new Map();
+      var originalBinding = sessions.binding;
+      var originalScope = sessions.scope;
+      var originalSessionOf = sessions.sessionOf;
+      var adapter = {
+        register: function (binding) {
+          var id = binding.sessionId;
+          if (bindings.has(id)) throw new Error('A Rovewire Session binding is already registered for ' + id);
+          bindings.set(id, binding);
+          return function () { if (bindings.get(id) === binding) bindings.delete(id); };
+        },
+      };
+      sessions.binding = function (id) {
+        var local = bindings.get(id);
+        return local ? local : originalBinding.call(this, id);
+      };
+      sessions.scope = function (id) {
+        var local = bindings.get(id);
+        return local ? local.ctx : originalScope.call(this, id);
+      };
+      sessions.sessionOf = function (candidate) {
+        var id = scopeOf(candidate);
+        var local = id === undefined ? undefined : bindings.get(id);
+        return local !== undefined ? local.session : originalSessionOf.call(this, candidate);
+      };
+      sessions.registerRovewireLabBinding = adapter.register;
+      sessions.__rovewireBindingAdapter = adapter;
+      return adapter;
     }
 
     function createRemoteStore(ctx) {
@@ -783,7 +834,7 @@ window.__ModuleLoader__.load({
       };
       refreshSubmissions();
       var binding = { sessionId: sessionId, session: session, eventSource: eventSource, ctx: scoped.ctx };
-      var remove = ctx.sessions.registerRovewireLabBinding(binding);
+      var remove = sessionBindingAdapter.register(binding);
       function release() {
         if (disposed) return;
         disposed = true;
@@ -1345,15 +1396,16 @@ window.__ModuleLoader__.load({
     }
 
     var ctxRef = null;
+    var sessionBindingAdapter = null;
 
     return {
       inject: ['slots', 'sessions', 'sidebarRightTabs', 'sidebarRight', 'layout', 'uiWorkspace', 'uiSession'],
       apply: function (ctx) {
         ctxRef = ctx;
-        if (typeof ctx.sessions.registerRovewireLabBinding !== 'function') {
-          // Pinned rc.3 has no public foreign-binding API. Keep the ordinary
-          // local Session untouched and leave the panel unavailable until the
-          // host supplies the adapter described in docs/host-interface-requests.md.
+        sessionBindingAdapter = installSessionBindingAdapter(ctx);
+        if (sessionBindingAdapter === null) {
+          // No public hook and no compatible accessor surface: keep the
+          // ordinary local Session untouched and leave the panel unavailable.
           console.warn('[rovewire] external Session binding adapter unavailable; three-column UI disabled');
           return;
         }
