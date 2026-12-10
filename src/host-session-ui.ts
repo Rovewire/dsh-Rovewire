@@ -52,6 +52,19 @@ function uiKey(hostRef: string, nativeSessionId: string): string {
   return hostRef + '::' + nativeSessionId;
 }
 
+/**
+ * Minimal host profile for a new native session.
+ *
+ * Host sessions do not take a DSH permission preset: this is the Pi adapter's
+ * `rovewire.agent-profile.v1` schema (spelled differently from the DSH
+ * plugin's `roverire` preset schema, which must not leak here). Optional
+ * fields are omitted so the adapter applies its documented defaults, and
+ * `workspace_id` is included because the adapter re-validates it.
+ */
+function hostProfileJson(workspaceId: string): string {
+  return JSON.stringify({ schema: 'rovewire.agent-profile.v1', workspace_id: workspaceId });
+}
+
 function isRunning(tasks: ConversationView['tasks'], drafts: number, tools: number): boolean {
   if (drafts > 0 || tools > 0) return true;
   return tasks.some((task) => !['completed', 'failed', 'cancelled', 'outcome_unknown'].includes(task.state));
@@ -197,7 +210,7 @@ export class HostSessionRequesterUi {
       return { status: 'error', code: 'invalid_input', message: 'Select a workspace' };
     }
     const created = await this.#requester.create({
-      hostRef: this.#hostRef, workspaceId, profileJson: '{}',
+      hostRef: this.#hostRef, workspaceId, profileJson: hostProfileJson(workspaceId),
     });
     if (created.status.kind !== 'ready' || created.conversation === undefined || created.detail === undefined) {
       return statusResult(created.status);

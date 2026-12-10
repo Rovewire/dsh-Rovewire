@@ -18,6 +18,11 @@ import { ScriptedHostGateway } from './support/scripted-host-gateway.js';
 
 const HOST = 'instance-1:adapter';
 
+/** Minimal valid host profile; Core rejects an untyped `{}` before dispatch. */
+function profileFor(workspaceId: string): string {
+  return JSON.stringify({ schema: 'rovewire.agent-profile.v1', workspace_id: workspaceId });
+}
+
 function harness(gateway: ScriptedHostGateway, options: { hostSessions?: boolean; enabled?: boolean } = {}) {
   const transport = new GatewayTransport({
     attach: gateway.attach(),
@@ -128,7 +133,7 @@ test('continuing works when creation is denied; creation is refused when only co
   assert.equal(opened.status.kind, 'ready');
   assert.ok(opened.conversation);
 
-  const created = await requester.create({ hostRef: HOST, workspaceId: 'pi-continue-only', profileJson: '{}' });
+  const created = await requester.create({ hostRef: HOST, workspaceId: 'pi-continue-only', profileJson: profileFor('pi-continue-only') });
   assert.equal(created.status.kind, 'grant_denied');
 });
 
@@ -140,7 +145,7 @@ test('a read-only workspace denies continuation and creation', async () => {
   const opened = await requester.open({ hostRef: HOST, nativeSessionId: 'pi-ro', mode: 'continue', workspaceId: 'pi-read-only' });
   assert.equal(opened.status.kind, 'grant_denied');
 
-  const created = await requester.create({ hostRef: HOST, workspaceId: 'pi-read-only', profileJson: '{}' });
+  const created = await requester.create({ hostRef: HOST, workspaceId: 'pi-read-only', profileJson: profileFor('pi-read-only') });
   assert.equal(created.status.kind, 'grant_denied');
 });
 
@@ -148,10 +153,10 @@ test('create makes exactly one native session and is idempotent on request id', 
   const gateway = new ScriptedHostGateway();
   const { requester } = harness(gateway);
 
-  const first = await requester.create({ hostRef: HOST, workspaceId: 'pi-workspace', profileJson: '{}', requestId: 'create-1' });
+  const first = await requester.create({ hostRef: HOST, workspaceId: 'pi-workspace', profileJson: profileFor('pi-workspace'), requestId: 'create-1' });
   assert.equal(first.status.kind, 'ready');
   assert.ok(first.conversation);
-  const second = await requester.create({ hostRef: HOST, workspaceId: 'pi-workspace', profileJson: '{}', requestId: 'create-1' });
+  const second = await requester.create({ hostRef: HOST, workspaceId: 'pi-workspace', profileJson: profileFor('pi-workspace'), requestId: 'create-1' });
   assert.equal(second.detail?.sessionId, first.detail?.sessionId);
 });
 
@@ -259,7 +264,7 @@ test('distinct UI states: disabled host, unsupported operation, grant denied, se
 
   // Grant denied: creation in a workspace without the create grant.
   gateway.setHosts([{ hostRef: HOST, displayName: 'Pi host', operations: ['catalog', 'bind', 'create', 'live', 'cancel'] }]);
-  const denied = await requester.create({ hostRef: HOST, workspaceId: 'pi-continue-only', profileJson: '{}' });
+  const denied = await requester.create({ hostRef: HOST, workspaceId: 'pi-continue-only', profileJson: profileFor('pi-continue-only') });
   assert.equal(denied.status.kind, 'grant_denied');
 
   // outcome_unknown surfaces as its own state.
@@ -415,7 +420,7 @@ test('the requester never routes new Pi sessions through create_session', async 
   // called, so a successful create() here proves host_create_session routing.
   const gateway = new ScriptedHostGateway();
   const { requester } = harness(gateway);
-  const created = await requester.create({ hostRef: HOST, workspaceId: 'pi-workspace', profileJson: '{}' });
+  const created = await requester.create({ hostRef: HOST, workspaceId: 'pi-workspace', profileJson: profileFor('pi-workspace') });
   assert.equal(created.status.kind, 'ready');
   assert.ok(created.conversation);
   assert.ok(created.detail?.nativeSessionId);

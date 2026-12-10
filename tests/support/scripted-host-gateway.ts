@@ -404,6 +404,15 @@ export class ScriptedHostGateway {
     const workspace = this.#workspaces.find((entry) => entry.workspaceId === workspaceId);
     if (workspace === undefined) throw new GatewayError('not_found', 'Unknown workspace');
     if (!workspace.canCreate) throw new GatewayError('grant_denied', 'No create grant for this workspace');
+    // Core validates the profile before dispatching to the adapter; mirror
+    // that gate so the UI create path is tested against the real rule.
+    const profile = (() => {
+      try { return JSON.parse(String(input.profile_json)); } catch { throw new GatewayError('invalid_request', 'profile_json is not valid JSON'); }
+    })();
+    if (profile === null || typeof profile !== 'object' || Array.isArray(profile)
+        || (profile as Record<string, unknown>).schema !== 'rovewire.agent-profile.v1') {
+      throw new GatewayError('invalid_request', 'profile schema is not supported');
+    }
     const fingerprint = hostRef + '|' + workspaceId;
     const prior = this.#requests.get(requestId);
     if (prior !== undefined) {
