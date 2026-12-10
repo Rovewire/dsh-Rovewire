@@ -120,7 +120,10 @@ export interface GatewayStatusProvider {
   readonly canLaunch?: boolean;
 }
 
-const DEFAULT_STATUS_TIMEOUT_MS = 600;
+// Must exceed the control probe budget: the Gateway replies to `status` only
+// after its own 500 ms Pi reachability check, and a shorter deadline would
+// report a running Gateway as stopped exactly when the adapter is offline.
+const DEFAULT_STATUS_TIMEOUT_MS = 800;
 const PI_STATES: readonly PiLayerState[] = ['connected', 'unavailable', 'disabled'];
 
 /**

@@ -136,3 +136,35 @@ test('a lock whose recorded process is gone reports stopped without touching the
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('a control reply slower than the old 400 ms budget still proves the Gateway ready', async () => {
+  // The official Gateway answers status only after its own 500 ms adapter
+  // reachability probe. Missing that reply would report a running Gateway as
+  // stopped exactly when Pi is offline.
+  const directory = mkdtempSync(join(tmpdir(), 'rovewire-control-'));
+  const { createServer } = await import('node:net');
+  const server = createServer((socket) => {
+    setTimeout(() => {
+      socket.end(JSON.stringify({
+        ok: true,
+        status: { gateway: 'running', pid: process.pid, instance: 'a', endpoint: null, config: 'c', pi: 'unavailable', started_at_unix_ms: 1 },
+      }) + '\n');
+    }, 520);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  try {
+    const address = server.address();
+    if (address === null || typeof address === 'string') throw new Error('no address');
+    writeFileSync(join(directory, 'gateway.lock'), JSON.stringify({
+      version: 1, pid: process.pid, control_address: '127.0.0.1:' + String(address.port),
+    }));
+    const status = await probeGatewayControl(directory);
+    assert.deepEqual(status, { gateway: 'ready', pid: process.pid, pi: 'unavailable' });
+  } finally {
+    server.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
