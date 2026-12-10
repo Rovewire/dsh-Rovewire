@@ -83,10 +83,12 @@ test('a disabled Pi layer stays disabled and an absent adapter stays unavailable
   }
 });
 
-test('a missing lock, a silent endpoint, and a malformed reply are all "no answer"', async () => {
+test('a missing lock means stopped; a silent endpoint or malformed reply is "no answer"', async () => {
   const missing = mkdtempSync(join(tmpdir(), 'rovewire-control-'));
   try {
-    assert.equal(await probeGatewayControl(missing), undefined);
+    // A running Gateway publishes the lock before it is reachable and removes
+    // it on a graceful stop, so absence is a positive stopped state.
+    assert.deepEqual(await probeGatewayControl(missing), { gateway: 'stopped', pid: 0, pi: 'unavailable' });
   } finally {
     rmSync(missing, { recursive: true, force: true });
   }

@@ -78,14 +78,16 @@ function processAlive(pid: number): boolean {
 /**
  * Ask one running Gateway for its status.
  *
- * Returns `undefined` when the lock is missing or malformed, the endpoint does
- * not answer inside the bound, or the reply is not a status document. A live
- * lock whose recorded process is gone is different: the instance is provably
- * dead, so this reports `gateway: 'stopped'` instead of "no answer".
+ * A missing `gateway.lock` in the configured data directory is a positive
+ * `stopped`: a running Gateway publishes the lock before it is reachable and
+ * deletes it on a graceful stop. A live lock whose recorded process is gone is
+ * also `stopped`. Only an unreadable reply from a live-looking lock is treated
+ * as inconclusive (`undefined`), so an old or foreign lock can never fake
+ * readiness but also never tears down a healthy link.
  */
 export async function probeGatewayControl(dataDir: string, timeoutMs = PROBE_TIMEOUT_MS): Promise<GatewayControlStatus | undefined> {
   const lock = await readGatewayLock(dataDir);
-  if (lock === undefined) return undefined;
+  if (lock === undefined) return { gateway: 'stopped', pid: 0, pi: 'unavailable' };
   const pid = typeof lock.pid === 'number' ? lock.pid : 0;
   const address = typeof lock.control_address === 'string' ? parseAddress(lock.control_address) : undefined;
   if (address === undefined) return undefined;
