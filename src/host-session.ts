@@ -1,7 +1,9 @@
+import type { HostAttachmentRef } from './gateway-transport.js';
+import { dshSubmissionScope } from './gateway-transport.js';
 /**
  * Requester-side host sessions (optional `host_session_v1`, dsh2pi).
  *
- * This module turns the six gated Gateway operations into the three distinct
+ * This module turns gated Gateway operations into three distinct
  * authority classes the frozen wiring contract requires (read, continue,
  * create) and reconciles ephemeral `host_live` frames against the durable
  * Session Log. It owns no Gateway framing: it drives the real
@@ -41,9 +43,11 @@ export const MAX_IMPORT_PAGES = 4096;
 /** Hard stop for one live pull loop. */
 export const MAX_LIVE_PAGES = 64;
 
+import type { HostInputCandidate, HostInputKind } from './gateway-wire.js';
+
 /** The transport surface host sessions need; `GatewayTransport` satisfies it. */
 export interface HostSessionTransport {
-  connect(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<{ readonly capabilities: readonly string[] }>;
+  connect(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<{ readonly capabilities: readonly string[]; readonly identity?: string | undefined; readonly address?: string | undefined }>;
   hostDescribe(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<HostDescribeResult>;
   hostCatalog(
     input?: { hostRefs?: readonly string[]; workspaceIds?: readonly string[] },
@@ -60,6 +64,9 @@ export interface HostSessionTransport {
     input: { requestId: string; hostRef: string; workspaceId: string; profileJson: string },
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<HostCreatedSession>;
+  hostInputCandidates?(
+    sessionId: string, kind: HostInputKind, query: string,
+  ): Promise<HostInputCandidate[]>;
   hostLive(
     input: { sessionId: string; afterLiveCheckpoint?: string; maxFrames?: number },
     options?: { signal?: AbortSignal; timeoutMs?: number },
@@ -68,13 +75,17 @@ export interface HostSessionTransport {
     input: { sessionId: string; attemptId: string; requestId: string },
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<HostCancelResult>;
+  uploadAttachmentChunk?(
+    input: { sessionId: string; attachment: HostAttachmentRef; offset: number; data: string },
+    options?: { signal?: AbortSignal; timeoutMs?: number; submissionScope?: string },
+  ): Promise<number>;
   submitTurn(
-    input: { requestId: string; sessionId: string; prompt: string },
-    options?: { signal?: AbortSignal; timeoutMs?: number },
+    input: { requestId: string; sessionId: string; prompt: string; attachments?: readonly HostAttachmentRef[] },
+    options?: { signal?: AbortSignal; timeoutMs?: number; submissionScope?: string; admitOnly?: boolean },
   ): Promise<TurnOutcome>;
   lookup(
     input: { requestId: string },
-    options?: { signal?: AbortSignal; timeoutMs?: number },
+    options?: { signal?: AbortSignal; timeoutMs?: number; submissionScope?: string },
   ): Promise<LookupResult>;
 }
 
@@ -208,14 +219,14 @@ export class HostConversation {
   readonly canRead: boolean;
   readonly #transport: HostSessionTransport;
   readonly #replica: SessionReplica;
-  readonly #drafts = new Map<string, { kind: 'agent' | 'reasoning'; text: string }>();
+  readonly #drafts = new Map<string, Map<HostLiveDraft['kind'], string>>();
+  readonly #admissionSupported: boolean;
   readonly #tools = new Map<string, HostRunningTool>();
   readonly #settledAttempts = new Set<string>();
   readonly #durableToolCalls = new Set<string>();
-  readonly #durableToolAttempts = new Set<string>();
   #afterLiveCheckpoint: string | undefined;
   #liveSupported: boolean;
-  #pending: { requestId: string; prompt: string } | undefined;
+  #pending: { requestId: string } | undefined;
 
   constructor(init: {
     sessionId: string;
@@ -223,6 +234,7 @@ export class HostConversation {
     workspaceId: string;
     canRead: boolean;
     liveSupported: boolean;
+    admissionSupported?: boolean;
     transport: HostSessionTransport;
     replica: SessionReplica;
   }) {
@@ -231,6 +243,7 @@ export class HostConversation {
     this.workspaceId = init.workspaceId;
     this.canRead = init.canRead;
     this.#liveSupported = init.liveSupported;
+    this.#admissionSupported = init.admissionSupported === true;
     this.#transport = init.transport;
     this.#replica = init.replica;
   }
@@ -258,12 +271,13 @@ export class HostConversation {
    * the saved cursor with `events_after`. No duplicate final, no duplicate tool
    * result, and no request to replay transient frames.
    */
-  async refresh(): Promise<PullReport> {
-    this.#discardTransient();
+  async refresh({ reconnect = true } = {}): Promise<PullReport> {
+    if (reconnect) this.#discardTransient();
     try {
       return await this.#replica.pull(this.sessionId);
     } catch (error) {
       if (error instanceof ReplicaError && error.code === 'stale_cursor') {
+        this.#discardTransient();
         return await this.#replica.recoverSnapshot(this.sessionId);
       }
       throw error;
@@ -298,10 +312,12 @@ export class HostConversation {
         throw error;
       }
       this.#applyFrames(result.frames);
-      if (result.nextLiveCheckpoint !== undefined) after = result.nextLiveCheckpoint;
+      if (result.nextLiveCheckpoint !== undefined) {
+        after = result.nextLiveCheckpoint;
+        this.#afterLiveCheckpoint = after;
+      }
       if (!result.hasMore || result.nextLiveCheckpoint === undefined) break;
     }
-    this.#afterLiveCheckpoint = after;
     return {
       status: { kind: 'ready' }, sessionId: this.sessionId, durable,
       drafts: this.#draftsForView(), runningTools: [...this.#tools.values()].filter((t) => !this.#superseded(t)),
@@ -314,35 +330,70 @@ export class HostConversation {
    * reuses the same request id (`options.requestId`) so it resolves the original
    * admission; a deliberate second send omits it and gets a new id.
    */
-  async submit(prompt: string, options: { requestId?: string } = {}): Promise<TurnOutcome> {
+  async submissionScope(): Promise<string | undefined> {
+    return dshSubmissionScope(await this.#transport.connect());
+  }
+
+  inputCandidates(kind: HostInputKind, query: string): Promise<HostInputCandidate[]> {
+    if (this.mode !== 'continue' || !this.canRead) {
+      throw new GatewayError('grant_denied', 'Host input discovery requires read and continue access');
+    }
+    if (!this.#transport.hostInputCandidates) {
+      throw new GatewayError('unsupported_capability', 'Host input discovery is unavailable');
+    }
+    return this.#transport.hostInputCandidates(this.sessionId, kind, query);
+  }
+
+  async uploadAttachmentChunk(attachment: HostAttachmentRef, offset: number, data: string, submissionScope: string): Promise<number> {
+    if (this.mode !== 'continue' || !this.#transport.uploadAttachmentChunk) {
+      throw new GatewayError('unsupported_capability', 'This host session cannot receive attachments');
+    }
+    return this.#transport.uploadAttachmentChunk({ sessionId: this.sessionId, attachment, offset, data }, {
+      submissionScope, timeoutMs: 8_000, signal: AbortSignal.timeout(8_000),
+    });
+  }
+
+  async submit(prompt: string, options: { requestId?: string; submissionScope?: string; admitOnly?: boolean; attachments?: readonly HostAttachmentRef[] } = {}): Promise<TurnOutcome> {
     if (!prompt.trim()) throw new GatewayError('invalid_request', 'Enter an instruction');
     const requestId = options.requestId ?? randomUUID();
     const previous = this.#pending;
-    this.#pending = { requestId, prompt };
+    const pending = { requestId };
+    this.#pending = pending;
+    const wire = {
+      ...(options.submissionScope === undefined ? {} : { submissionScope: options.submissionScope }),
+      ...(options.admitOnly && this.#admissionSupported ? { admitOnly: true } : {}),
+    };
     try {
-      const outcome = await this.#transport.submitTurn({ requestId, sessionId: this.sessionId, prompt });
-      if (isTerminal(outcome.state)) this.#pending = undefined;
+      const outcome = await this.#transport.submitTurn({
+        requestId, sessionId: this.sessionId, prompt,
+        ...(options.attachments?.length ? { attachments: options.attachments } : {}),
+      }, wire);
+      if (this.#pending === pending && previous?.requestId !== requestId && outcome.state === 'running') {
+        // The adapter may have restarted since the last turn. Its checkpoint
+        // belongs to the live feed, while the durable attempt IDs survive.
+        this.#discardTransient();
+      }
+      if (this.#pending === pending && isTerminal(outcome.state)) this.#pending = undefined;
       return outcome;
     } catch (error) {
-      // A pre-admission rejection never dispatched, so restore the previous
-      // recoverable request rather than letting it shadow a lost-reply pending.
-      if (rejectedBeforeAdmission(error)) this.#pending = previous;
+      if (this.#pending === pending && rejectedBeforeAdmission(error)) this.#pending = previous;
       throw error;
     }
   }
 
   /** Resolve a lost submit reply by request id; never re-executes. */
-  async recoverTurn(): Promise<TurnOutcome | null> {
+  async recoverTurn(requestId = this.#pending?.requestId, submissionScope?: string): Promise<TurnOutcome | null> {
+    if (requestId === undefined) return null;
     const pending = this.#pending;
-    if (pending === undefined) return null;
-    const result = await this.#transport.lookup({ requestId: pending.requestId });
+    const wire = submissionScope === undefined ? undefined : { submissionScope };
+    const result = await this.#transport.lookup({ requestId }, wire);
     if (result.kind === 'not_found') return null;
-    if (result.kind !== 'task' || result.record?.session_id !== this.sessionId) {
+    if (result.kind !== 'task' || result.record?.session_id !== this.sessionId || result.record.request_id !== requestId) {
       throw new GatewayError('invalid_request', 'Turn lookup did not match the pending request');
     }
     const record = result.record;
     const state = String(record.state ?? record.outcome ?? '');
-    if (isTerminal(state)) this.#pending = undefined;
+    if (this.#pending === pending && pending?.requestId === requestId && isTerminal(state)) this.#pending = undefined;
     return {
       task_id: String(record.task_id ?? ''),
       attempt_id: typeof record.attempt_id === 'string' ? record.attempt_id : null,
@@ -380,7 +431,6 @@ export class HostConversation {
     this.#tools.clear();
     this.#settledAttempts.clear();
     this.#durableToolCalls.clear();
-    this.#durableToolAttempts.clear();
     this.#afterLiveCheckpoint = undefined;
   }
 
@@ -389,21 +439,20 @@ export class HostConversation {
     void durable;
     const state = await this.#replica.read(this.sessionId);
     for (const entry of state?.entries ?? []) {
-      if (entry.attempt_id !== undefined && entry.event_kind === 'agent_output') {
-        this.#settledAttempts.add(entry.attempt_id);
-        this.#drafts.delete(entry.attempt_id);
+      if (entry.attempt_id !== undefined && (entry.event_kind === 'agent_output'
+          || (entry.event_kind === 'attempt_state' && isRecordLike(entry.payload)
+            && typeof entry.payload.outcome === 'string' && isTerminal(entry.payload.outcome)))) {
+        this.#clearAttempt(entry.attempt_id);
       }
       if (entry.event_kind === 'tool_call') {
         const payload = entry.payload;
         const toolCallId = isRecordLike(payload) && typeof payload.tool_call_id === 'string'
           ? payload.tool_call_id : undefined;
-        const status = isRecordLike(payload) && typeof payload.status === 'string' ? payload.status : undefined;
-        if (toolCallId !== undefined) {
-          this.#durableToolCalls.add(toolCallId);
-          this.#tools.delete(toolCallId);
-        }
-        if (entry.attempt_id !== undefined && status === 'completed') {
-          this.#durableToolAttempts.add(entry.attempt_id);
+        if (entry.attempt_id !== undefined && toolCallId !== undefined
+            && isRecordLike(payload) && payload.status !== 'running') {
+          const key = JSON.stringify([entry.attempt_id, toolCallId]);
+          this.#durableToolCalls.add(key);
+          this.#tools.delete(key);
         }
       }
     }
@@ -411,22 +460,24 @@ export class HostConversation {
 
   #applyFrames(frames: readonly HostLiveFrame[]): void {
     for (const frame of frames) {
-      if (this.#settledAttempts.has(frame.attemptId)) continue; // durable final already won
-      if (frame.toolCallId !== undefined && this.#durableToolCalls.has(frame.toolCallId)) continue;
+      if (!frame.attemptId || this.#settledAttempts.has(frame.attemptId)) continue; // durable final already won
+      const toolKey = frame.toolCallId === undefined ? undefined : JSON.stringify([frame.attemptId, frame.toolCallId]);
+      if (toolKey !== undefined && this.#durableToolCalls.has(toolKey)) continue;
       switch (frame.kind) {
         case 'text_delta':
         case 'thinking_delta': {
           if (typeof frame.text !== 'string' || frame.text.length === 0) break;
           const kind: 'agent' | 'reasoning' = frame.kind === 'thinking_delta' ? 'reasoning' : 'agent';
-          const current = this.#drafts.get(frame.attemptId);
-          this.#drafts.set(frame.attemptId, { kind, text: (current?.text ?? '') + frame.text });
+          const draft = this.#drafts.get(frame.attemptId) ?? new Map<HostLiveDraft['kind'], string>();
+          draft.set(kind, (draft.get(kind) ?? '') + frame.text);
+          this.#drafts.set(frame.attemptId, draft);
           break;
         }
         case 'tool_started':
         case 'tool_updated': {
-          if (frame.toolCallId === undefined) break;
-          const existing = this.#tools.get(frame.toolCallId);
-          this.#tools.set(frame.toolCallId, {
+          if (toolKey === undefined || frame.toolCallId === undefined) break;
+          const existing = this.#tools.get(toolKey);
+          this.#tools.set(toolKey, {
             toolCallId: frame.toolCallId,
             attemptId: frame.attemptId,
             status: 'running',
@@ -435,10 +486,10 @@ export class HostConversation {
           break;
         }
         case 'tool_finished':
-          // Still unproven until the durable tool_call arrives; keep it running.
+          if (toolKey !== undefined) this.#tools.delete(toolKey);
           break;
         case 'run_settled':
-          // Settlement is proven by the durable final, not by a transient frame.
+          this.#clearAttempt(frame.attemptId);
           break;
         default:
           break;
@@ -449,14 +500,21 @@ export class HostConversation {
   #draftsForView(): readonly HostLiveDraft[] {
     const drafts: HostLiveDraft[] = [];
     for (const [attemptId, draft] of this.#drafts) {
-      if (draft.text.length === 0) continue;
-      drafts.push({ attemptId, kind: draft.kind, text: draft.text });
+      for (const [kind, text] of draft) drafts.push({ attemptId, kind, text });
     }
     return drafts;
   }
 
   #superseded(tool: HostRunningTool): boolean {
-    return this.#durableToolCalls.has(tool.toolCallId) || this.#durableToolAttempts.has(tool.attemptId);
+    return this.#settledAttempts.has(tool.attemptId);
+  }
+
+  #clearAttempt(attemptId: string): void {
+    this.#settledAttempts.add(attemptId);
+    this.#drafts.delete(attemptId);
+    for (const [id, tool] of this.#tools) {
+      if (tool.attemptId === attemptId) this.#tools.delete(id);
+    }
   }
 }
 
@@ -464,12 +522,12 @@ function isRecordLike(value: unknown): value is Record<string, JsonValue> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isTerminal(state: string): boolean {
+export function isTerminal(state: string): boolean {
   return state === 'completed' || state === 'failed' || state === 'cancelled' || state === 'outcome_unknown';
 }
 
 /** Failures that prove the submit never dispatched, so no reply is owed. */
-function rejectedBeforeAdmission(error: unknown): boolean {
+export function rejectedBeforeAdmission(error: unknown): boolean {
   const code = hostFailureCode(error);
   return code === 'session_busy' || code === 'busy' || code === 'grant_denied' || code === 'revoked'
     || code === 'authentication' || code === 'unsupported_capability' || code === 'ingress_rejected'
@@ -559,7 +617,7 @@ export class HostSessionRequester {
     importAfter?: string;
   }): Promise<HostOperationResult<HostBindResult>> {
     const gate = await this.#gateHost(input.hostRef);
-    if (gate !== undefined) return { status: gate };
+    if (gate.status.kind !== 'ready') return { status: gate.status };
     const requestId = input.requestId ?? randomUUID();
     let importAfter = input.importAfter;
     let last: HostBindResult | undefined;
@@ -596,6 +654,7 @@ export class HostSessionRequester {
       workspaceId: input.workspaceId,
       canRead,
       liveSupported: true,
+      admissionSupported: gate.admissionSupported,
       transport: this.#transport,
       replica: this.#replica,
     });
@@ -610,7 +669,7 @@ export class HostSessionRequester {
     requestId?: string;
   }): Promise<HostOperationResult<HostCreatedSession>> {
     const gate = await this.#gateHost(input.hostRef);
-    if (gate !== undefined) return { status: gate };
+    if (gate.status.kind !== 'ready') return { status: gate.status };
     const requestId = input.requestId ?? randomUUID();
     let created: HostCreatedSession;
     try {
@@ -629,6 +688,7 @@ export class HostSessionRequester {
       workspaceId: input.workspaceId,
       canRead: true,
       liveSupported: true,
+      admissionSupported: gate.admissionSupported,
       transport: this.#transport,
       replica: this.#replica,
     });
@@ -636,17 +696,15 @@ export class HostSessionRequester {
   }
 
   /**
-   * Gate a host before a bind/create: no capability means unavailable, a host
-   * that is gone is disabled, and a host that does not advertise the operation
-   * is unsupported. Nothing falls through to a guessed operation.
+   * Resolve the host and its advertised admission support before bind/create.
    */
-  async #gateHost(hostRef: string): Promise<HostUiStatus | undefined> {
-    const described = await this.describe();
-    if (described.status.kind === 'unavailable') return described.status;
-    if (described.status.kind === 'no_hosts') return { kind: 'disabled', hostRef };
-    if (described.status.kind !== 'ready') return described.status;
-    if (!described.hosts.some((host) => host.hostRef === hostRef)) return { kind: 'disabled', hostRef };
-    return undefined;
+  async #gateHost(hostRef: string): Promise<{ status: HostUiStatus; admissionSupported: boolean }> {
+    const { status, hosts } = await this.describe();
+    const host = hosts.find((candidate) => candidate.hostRef === hostRef);
+    if (status.kind === 'no_hosts' || (status.kind === 'ready' && host === undefined)) {
+      return { status: { kind: 'disabled', hostRef }, admissionSupported: false };
+    }
+    return { status, admissionSupported: host?.operations.includes('submit_admission') === true };
   }
 }
 

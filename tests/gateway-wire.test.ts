@@ -26,6 +26,7 @@ import {
   isSha256,
   mapWireError,
   parseEventBatch,
+  parseHostBind,
   parseLogEntry,
   parseLookup,
   parseSnapshotPage,
@@ -34,6 +35,20 @@ import {
 
 const SESSION = '00000000-0000-4000-8000-000000000010';
 const TASK = '00000000-0000-4000-8000-000000000011';
+
+test('a complete empty Pi import remains readable with either adapter encoding', () => {
+  const bind = { session_id: SESSION, binding_id: 'pi-binding', mode: 'continue',
+    cursor: 0, adaptation_complete: true, gaps: [] };
+  for (const cut of ['', undefined]) {
+    const progress = parseHostBind({ ...bind, import: {
+      cut_native_entry_id: cut, imported_through: 'pos-0', has_more: false,
+    } }).import;
+    assert.deepEqual(progress, { importedThrough: 'pos-0', hasMore: false });
+  }
+  assert.throws(() => parseHostBind({ ...bind, import: {
+    has_more: true, next_import_after: 'page-2',
+  } }), /Incomplete host import page/);
+});
 
 function entry(cursor: number, sessionId = SESSION): Record<string, unknown> {
   return {

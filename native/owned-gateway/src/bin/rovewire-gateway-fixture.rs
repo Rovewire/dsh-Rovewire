@@ -20,7 +20,7 @@ use rovewire_core::executor::Executor;
 use rovewire_core::host::AttemptContext;
 use rovewire_gateway::{
     CoreConfig, DirectMode, EndpointId, Gateway, GatewayConfig, HostRuntime, PiHostConfiguration,
-    PiHostSettings, PiHostSupervisor, RelayMode,
+    PiHostSettings, PiHostSupervisor, RelayMode, SecretKey,
 };
 use rovewire_host_adapter::{
     FakeHost, HostAdapter, NativeEntry, NativeEvent, NativeHost, NativeOutcome, NativeToolCall,
@@ -34,6 +34,7 @@ use tokio::task::JoinSet;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Configuration {
+    secret_key: Option<SecretKey>,
     allowed_peers: Vec<EndpointId>,
     bind_addr: SocketAddr,
     database: PathBuf,
@@ -127,6 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let gateway = Gateway::bind_with_core(
         GatewayConfig {
+            secret_key: config.secret_key,
             allowed_peers: config.allowed_peers.iter().copied().collect(),
             relay_mode: RelayMode::Disabled,
             direct: DirectMode::Bind(config.bind_addr),

@@ -291,6 +291,7 @@ test('live text is an attempt-scoped draft and tool_started is a running row', a
   assert.ok(attemptId && toolCallId);
   gateway.pushLive('pi-live', [
     { kind: 'text_delta', attemptId, text: 'partial draft ' },
+    { kind: 'thinking_delta', attemptId, text: 'thinking separately' },
     { kind: 'text_delta', attemptId, text: 'continues' },
     { kind: 'tool_started', attemptId, toolCallId, status: 'running', text: 'Reading the workspace' },
   ]);
@@ -299,8 +300,23 @@ test('live text is an attempt-scoped draft and tool_started is a running row', a
   const draft = view.drafts.find((entry) => entry.attemptId === attemptId);
   assert.equal(draft?.kind, 'agent');
   assert.equal(draft?.text, 'partial draft continues');
+  assert.equal(view.drafts.find((entry) => entry.kind === 'reasoning')?.text, 'thinking separately');
   const running = view.runningTools.find((entry) => entry.toolCallId === toolCallId);
   assert.equal(running?.status, 'running');
+
+  gateway.pushLive('pi-live', [{ kind: 'tool_finished', attemptId, toolCallId, status: 'completed' }]);
+  await conversation.refresh({ reconnect: false });
+  const between = await conversation.pollLive();
+  assert.equal(between.drafts[0]?.text, 'partial draft continues');
+  assert.deepEqual(between.runningTools, []);
+
+  gateway.pushLive('pi-live', [
+    { kind: 'run_settled', attemptId },
+    { kind: 'tool_started', attemptId, toolCallId, status: 'running' },
+  ]);
+  const settled = await conversation.pollLive();
+  assert.deepEqual(settled.drafts, []);
+  assert.deepEqual(settled.runningTools, []);
 });
 
 test('durable final replaces the draft; a late transient after the durable final is dropped', async () => {

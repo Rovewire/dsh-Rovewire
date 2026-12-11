@@ -13,9 +13,12 @@
  * @module
  */
 
+import type { HostAttachmentRef } from './gateway-transport.js';
 import { GatewayError } from './gateway-wire.js';
 import {
   HostSessionRequester,
+  isTerminal,
+  rejectedBeforeAdmission,
   type HostConversation,
   type HostConversationView,
   type HostUiStatus,
@@ -46,6 +49,17 @@ export interface HostUiView {
   readonly drafts: HostConversationView['drafts'];
   readonly runningTools: HostConversationView['runningTools'];
   readonly status: HostUiStatus;
+}
+
+function attachmentRef(value: unknown): HostAttachmentRef {
+  if (typeof value !== 'object' || value === null) throw new GatewayError('invalid_request', 'Invalid attachment reference');
+  const { sha256, bytes, media_type, name } = value as Partial<HostAttachmentRef>;
+  if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256) || typeof bytes !== 'number'
+    || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > 8 * 1024 * 1024
+    || typeof media_type !== 'string' || typeof name !== 'string' || name.length > 240) {
+    throw new GatewayError('invalid_request', 'Invalid attachment reference');
+  }
+  return { sha256, bytes, media_type, name };
 }
 
 function uiKey(hostRef: string, nativeSessionId: string): string {
@@ -79,6 +93,7 @@ export class HostSessionRequesterUi {
   readonly #piStatus: PiStatusRegistry | undefined;
   readonly #conversations = new Map<string, { conversation: HostConversation; target: HostTarget }>();
   readonly #targets = new Map<string, HostTarget>();
+  readonly #reads = new WeakMap<HostConversation, Promise<HostUiView>>();
   #hostRef = 'host';
 
   constructor(requester: HostSessionRequester, settings: RemoteUiSettingsController, piStatus?: PiStatusRegistry) {
@@ -106,6 +121,7 @@ export class HostSessionRequesterUi {
       });
       for (const session of group.sessions) {
         const key = uiKey(session.hostRef, session.nativeSessionId);
+        if (this.#targets.has(key)) continue;
         const mode = group.canContinue ? 'continue' : 'read';
         this.#targets.set(key, {
           hostRef: session.hostRef, nativeSessionId: session.nativeSessionId, workspaceId: session.workspaceId,
@@ -113,7 +129,7 @@ export class HostSessionRequesterUi {
         });
         sessions.push({
           sessionId: key, deviceId: session.hostRef, workspaceId: session.workspaceId,
-          title: session.title || '未命名 Pi 会话', pending: session.busy, confirmedCursor: 0,
+          title: session.title || '未命名 Pi 会话', pending: session.busy, messageCount: session.messageCount,
         });
       }
     }
@@ -127,7 +143,31 @@ export class HostSessionRequesterUi {
     switch (body.type) {
       case 'open': return this.#open(text(body.sessionId, 'sessionId'));
       case 'sync': return this.#sync(text(body.sessionId, 'sessionId'));
-      case 'submit': return this.#submit(text(body.sessionId, 'sessionId'), text(body.prompt, 'prompt'));
+      case 'inputCandidates': {
+        const entry = this.#conversations.get(text(body.sessionId, 'sessionId'));
+        if (!entry) throw new GatewayError('not_found', 'Open the host session first');
+        const kind = body.kind;
+        if ((kind !== 'command' && kind !== 'file' && kind !== 'session') || typeof body.query !== 'string') {
+          throw new GatewayError('invalid_request', 'Invalid host input search');
+        }
+        return { status: 'ok', candidates: await entry.conversation.inputCandidates(kind, body.query) };
+      }
+      case 'attachmentChunk': {
+        const entry = this.#conversations.get(text(body.sessionId, 'sessionId'));
+        if (!entry) return { status: 'error', code: 'not_found', message: 'Open the host session first' };
+        const item = attachmentRef(body.attachment);
+        const offset = body.offset;
+        const data = body.data;
+        if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || offset >= item.bytes
+          || typeof data !== 'string' || !data || data.length > 21848) {
+          return { status: 'error', code: 'invalid_request', message: 'Invalid attachment chunk' };
+        }
+        const nextOffset = await entry.conversation.uploadAttachmentChunk(item, offset, data, text(body.submissionScope, 'submissionScope'));
+        return { status: 'ok', nextOffset };
+      }
+      case 'submit':
+      case 'recoverTurn':
+        return this.#turn(body, body.type === 'recoverTurn');
       case 'detail': return this.#detail(text(body.sessionId, 'sessionId'), number(body.cursor));
       case 'create': return this.#create(body.selection);
       default: throw new GatewayError('invalid_request', 'Operation is unavailable for host sessions');
@@ -155,7 +195,7 @@ export class HostSessionRequesterUi {
     const conversation = opened.conversation;
     this.#conversations.set(key, { conversation, target: { ...target } });
     const view = await this.#read(conversation, key);
-    return { status: 'ok', summary: this.#summary(key, target, view), view };
+    return { status: 'ok', summary: this.#summary(key, target, view), view, submissionScope: await conversation.submissionScope() };
   }
 
   async #sync(key: string): Promise<object> {
@@ -169,31 +209,44 @@ export class HostSessionRequesterUi {
     }
   }
 
-  async #submit(key: string, prompt: string): Promise<object> {
+  async #turn(body: Record<string, unknown>, recover: boolean): Promise<object> {
+    const key = text(body.sessionId, 'sessionId');
+    const requestId = text(body.requestId, 'requestId');
+    const submissionScope = text(body.submissionScope, 'submissionScope');
     const entry = this.#conversations.get(key);
     if (entry === undefined) return { status: 'error', code: 'not_found', message: 'Open the host session first' };
-    if (entry.conversation.mode !== 'continue') {
-      return { status: 'error', code: 'grant_denied', message: 'This host session is read-only.' };
+    if (!recover && entry.conversation.mode !== 'continue') {
+      return { status: 'error', code: 'grant_denied', message: 'This host session is read-only.', settled: true };
     }
-    let state: string;
+    let outcome;
     try {
-      state = (await entry.conversation.submit(prompt)).state;
+      outcome = recover
+        ? await entry.conversation.recoverTurn(requestId, submissionScope)
+        : await entry.conversation.submit(text(body.prompt, 'prompt'), {
+          requestId, submissionScope, admitOnly: true,
+          ...(body.attachments === undefined ? {} : { attachments: this.#attachmentManifest(body.attachments) }),
+        });
     } catch (error) {
-      return this.#failureFor(error);
+      return { ...this.#failureFor(error), settled: !recover && rejectedBeforeAdmission(error) };
     }
-    if (state === 'outcome_unknown') {
-      return { status: 'error', code: state, message: 'The outcome is unknown. Check the session before sending again.' };
+    if (outcome === null) {
+      return { status: 'error', code: 'not_found', receiptMissing: true, message: 'The Gateway has no receipt for this request yet.' };
     }
-    if (state === 'failed' || state === 'cancelled') {
-      return { status: 'error', code: state, message: `The host turn ${state}.` };
+    const { state, task_id: taskId } = outcome;
+    const settled = isTerminal(state);
+    if (state === 'outcome_unknown' || state === 'failed' || state === 'cancelled') {
+      return { status: 'error', code: state, message: 'Host turn status: ' + state, settled };
     }
-    // The turn receipt is authoritative. A failed history read must not make
-    // the browser present an admitted turn as a failed submission.
-    try {
-      return { status: 'ok', view: await this.#read(entry.conversation, key) };
-    } catch {
-      return { status: 'ok' };
+    // A failed projection must not hide the authoritative turn receipt.
+    const view = settled ? await this.#read(entry.conversation, key).catch(() => undefined) : undefined;
+    return { status: 'ok', view, settled, taskId, turnState: state };
+  }
+
+  #attachmentManifest(value: unknown): HostAttachmentRef[] {
+    if (!Array.isArray(value) || value.length === 0 || value.length > 8) {
+      throw new GatewayError('invalid_request', 'Invalid attachment manifest');
     }
+    return value.map(attachmentRef);
   }
 
   async #detail(key: string, cursor: number): Promise<object> {
@@ -229,12 +282,23 @@ export class HostSessionRequesterUi {
     this.#targets.set(key, target);
     this.#conversations.set(key, { conversation: created.conversation, target });
     const view = await this.#read(created.conversation, key);
-    return { status: 'ok', summary: this.#summary(key, target, view), view };
+    return { status: 'ok', summary: this.#summary(key, target, view), view, submissionScope: await created.conversation.submissionScope() };
   }
 
   async #read(conversation: HostConversation, key: string): Promise<HostUiView> {
-    // Pull the durable suffix, then rebuild the ephemeral overlay from host_live.
-    await conversation.refresh();
+    const pending = this.#reads.get(conversation);
+    if (pending !== undefined) return pending;
+    const reading = this.#readView(conversation, key);
+    this.#reads.set(conversation, reading);
+    try {
+      return await reading;
+    } finally {
+      this.#reads.delete(conversation);
+    }
+  }
+
+  async #readView(conversation: HostConversation, key: string): Promise<HostUiView> {
+    await conversation.refresh({ reconnect: false });
     const view = await conversation.pollLive();
     return {
       kind: 'host',
@@ -242,7 +306,16 @@ export class HostSessionRequesterUi {
       workspaceId: conversation.workspaceId,
       confirmedCursor: view.durable.confirmedCursor,
       running: isRunning(view.durable.tasks, view.drafts.length, view.runningTools.length),
-      rows: view.durable.rows,
+      rows: view.durable.rows.map((row) => row.kind === 'user' ? {
+        ...row,
+        text: row.text.replace(/\[rovewire-ref:(?:file|session):([^\]\s]+)\]/g, (token, id: string) => {
+          try {
+            return '@' + decodeURIComponent(id);
+          } catch {
+            return token;
+          }
+        }),
+      } : row),
       tasks: view.durable.tasks,
       drafts: view.drafts,
       runningTools: view.runningTools,
@@ -253,7 +326,8 @@ export class HostSessionRequesterUi {
   #summary(key: string, target: HostTarget, view: HostUiView): Record<string, unknown> {
     return {
       sessionId: key, deviceId: target.hostRef, workspaceId: target.workspaceId,
-      title: target.title || 'Pi 会话', pending: view.running, confirmedCursor: view.confirmedCursor,
+      title: target.title || 'Pi 会话', pending: view.running,
+      messageCount: view.rows.filter((row) => row.kind === 'user' || row.kind === 'agent').length,
     };
   }
 

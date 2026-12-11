@@ -3,7 +3,7 @@
  *
  * This drives the *actual* chain end to end:
  *
- *   DSH GatewayTransport -> real Rust Gateway (wiring branch fixture)
+ *   DSH GatewayTransport -> real Rust Gateway (owned fixture)
  *     -> real pi-rovewire adapter (this Node build) -> real Pi 1.8.0
  *
  * It is gated so the ordinary `npm test` never needs the Rust binaries, the
@@ -20,7 +20,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
+  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { connect, createServer as createNetServer } from 'node:net';
@@ -31,6 +31,10 @@ import test from 'node:test';
 import { detailId } from '../src/conversation-view.js';
 import { GatewayTransport } from '../src/gateway-transport.js';
 import { HostSessionRequester, type HostConversation } from '../src/host-session.js';
+import { HostSessionRequesterUi } from '../src/host-session-ui.js';
+import { resolveConfig } from '../src/index.js';
+import { RemoteUiSettingsController } from '../src/remote-ui.js';
+import { MemoryRemoteUiSettingsStore } from '../src/remote-ui-settings.js';
 import { MemoryReplicaStore, SessionReplica } from '../src/session-replica.js';
 import { repositoryRoot } from './support/paths.js';
 
@@ -39,9 +43,11 @@ const PROVIDER = 'dsh2pi-e2e';
 const MODEL = 'dsh2pi-e2e-model';
 const WS = 'ws';
 const NATIVE = 'native-e2e';
-const CACHE = '/tmp/dsh2pi-e2e-cache';
+const STRICT = process.env.ROVEWIRE_PI_HOST_STRICT_ARTIFACT === '1';
+const TEMP_ROOT = process.env.ROVEWIRE_PI_HOST_TEMP_ROOT ?? process.env.ROVEWIRE_PI_HOST_SCRATCH ?? process.env.TMPDIR ?? '/tmp';
+const CACHE = join(TEMP_ROOT, 'dsh2pi-e2e-cache');
 
-const target = join(repositoryRoot(), '.test-dist', 'rust-gateway-target', 'debug');
+const target = process.env.ROVEWIRE_PI_HOST_GATEWAY_TARGET ?? join(repositoryRoot(), '.test-dist', 'rust-gateway-target', 'debug');
 const bridge = join(target, 'rovewire-gateway-bridge');
 const fixture = join(target, 'rovewire-gateway-fixture');
 
@@ -58,13 +64,7 @@ function adapterSource(): string | undefined {
 }
 
 const source = adapterSource();
-const skip = !RUN
-  ? 'set ROVEWIRE_RUN_PI_HOST_E2E=1 (Linux/WSL) to run the real Pi host stack'
-  : source === undefined
-    ? 'pi-Rovewire adapter build is not present (set PI_ROVEWIRE_DIR)'
-    : process.platform !== 'linux'
-      ? 'the real Pi host stack only runs on Linux/WSL'
-      : false;
+const skip = !RUN && !STRICT && 'set ROVEWIRE_RUN_PI_HOST_E2E=1 (Linux/WSL) to run the real Pi host stack';
 
 /**
  * Wire-compat shim (ephemeral /tmp copy only; the pi-RoveWire repo and its dist
@@ -78,7 +78,7 @@ const skip = !RUN
  * deserialization failure ("adapter returned an unusable live frame").
  */
 function applyCheckpointShim(hostJs: string): void {
-  if (process.env.ROVEWIRE_PI_HOST_STRICT_ARTIFACT === '1') return;
+  if (STRICT) return;
   if (!existsSync(hostJs)) return;
   const before = readFileSync(hostJs, 'utf8');
   const patched = before
@@ -89,33 +89,68 @@ function applyCheckpointShim(hostJs: string): void {
 }
 
 /** Copy the adapter build and Pi package to a native Linux path, cached. */
-function ensureCache(from: string): { adapterCli: string; piCli: string; piPackage: string } {
+function ensureCache(from: string, t: { diagnostic(message: string): void; after(fn: () => void): void }) {
+  // Include the executed adapter build, requester build, and Gateway binaries
+  // in the identity. Strict runs always copy fresh, even for identical inputs.
+  const digest = createHash('sha256');
+  function hash(path: string) {
+    if (statSync(path).isDirectory()) {
+      for (const name of readdirSync(path).sort()) {
+        digest.update(name + '\0');
+        hash(join(path, name));
+      }
+    } else {
+      digest.update(createHash('sha256').update(readFileSync(path)).digest());
+    }
+  }
+  let directory = CACHE;
+  if (STRICT) {
+    for (const artifact of [bridge, fixture, join(repositoryRoot(), '.test-dist', 'src'), join(from, 'dist'),
+      join(from, 'package-lock.json'), join(from, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist')]) {
+      hash(artifact);
+    }
+    const artifactDigest = digest.digest('hex');
+    directory = mkdtempSync(join(TEMP_ROOT, 'dsh2pi-strict-' + artifactDigest + '-'));
+    const cleanup = directory;
+    t.after(() => rmSync(cleanup, { recursive: true, force: true }));
+    cpSync(bridge, join(directory, 'rovewire-gateway-bridge'));
+    cpSync(fixture, join(directory, 'rovewire-gateway-fixture'));
+    t.diagnostic('strict artifact sha256=' + artifactDigest + ' directory=' + directory);
+  }
   const piVersion = JSON.parse(
     readFileSync(join(from, 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json'), 'utf8'),
   ).version as string;
-  const marker = join(CACHE, 'marker');
+  const marker = join(directory, 'marker');
   const stamp = String(statSync(join(from, 'dist', 'cli.js')).mtimeMs) + ':' + piVersion;
   if (!existsSync(marker) || readFileSync(marker, 'utf8') !== stamp) {
-    rmSync(CACHE, { recursive: true, force: true });
-    const adapter = join(CACHE, 'adapter');
+    if (!STRICT) rmSync(directory, { recursive: true, force: true });
+    const adapter = join(directory, 'adapter');
     mkdirSync(join(adapter, 'dist'), { recursive: true });
     cpSync(join(from, 'dist'), join(adapter, 'dist'), { recursive: true });
     cpSync(join(from, 'package.json'), join(adapter, 'package.json'));
-    const pirun = join(CACHE, 'pirun', 'node_modules');
-    mkdirSync(pirun, { recursive: true });
-    cpSync(join(from, 'node_modules'), pirun, { recursive: true });
+    const pirun = join(directory, 'pirun', 'node_modules');
+    if (STRICT) {
+      mkdirSync(join(directory, 'pirun'), { recursive: true });
+      symlinkSync(join(from, 'node_modules'), pirun, 'dir');
+    } else {
+      mkdirSync(pirun, { recursive: true });
+      cpSync(join(from, 'node_modules'), pirun, { recursive: true });
+    }
     writeFileSync(marker, stamp);
   }
-  applyCheckpointShim(join(CACHE, 'adapter', 'dist', 'host.js'));
+  applyCheckpointShim(join(directory, 'adapter', 'dist', 'host.js'));
   return {
-    adapterCli: join(CACHE, 'adapter', 'dist', 'cli.js'),
-    piCli: join(CACHE, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js'),
-    piPackage: join(CACHE, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js'),
+    directory,
+    bridge: STRICT ? join(directory, 'rovewire-gateway-bridge') : bridge,
+    fixture: STRICT ? join(directory, 'rovewire-gateway-fixture') : fixture,
+    adapterCli: join(directory, 'adapter', 'dist', 'cli.js'),
+    piCli: join(directory, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js'),
+    piPackage: join(directory, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js'),
   };
 }
 
 /** A local OpenAI-compatible server that streams a slow text draft then a bash tool call. */
-async function startMock(): Promise<{ baseUrl: string; requests: () => number; close: () => Promise<void> }> {
+async function startMock(): Promise<{ baseUrl: string; requests: () => number; lastUser: () => string; close: () => Promise<void> }> {
   const requests: Record_[] = [];
   const sse = (payload: unknown): string => 'data: ' + JSON.stringify(payload) + '\n\n';
   const chunk = (delta: Record_, finish: string | null = null): Record_ => ({
@@ -157,13 +192,15 @@ async function startMock(): Promise<{ baseUrl: string; requests: () => number; c
       res.end();
     };
     if (text.includes('E2E_TOOL') && !hasTool(parsed)) {
-      res.write(sse(chunk({ role: 'assistant', content: 'Draft: reading ' })));
+      res.write(sse(chunk({ role: 'assistant', reasoning_content: 'Planning the inspection.' })));
+      await delay(300);
+      res.write(sse(chunk({ content: 'Draft: reading ' })));
       await delay(300);
       res.write(sse(chunk({ content: 'the workspace. ' })));
       await delay(1600);
       res.write(sse(chunk({
         role: 'assistant',
-        tool_calls: [{ index: 0, id: 'call_e2e_bash', type: 'function', function: { name: 'bash', arguments: '{"command":"echo e2e-tool-ok"}' } }],
+        tool_calls: [{ index: 0, id: 'call_e2e_bash', type: 'function', function: { name: 'bash', arguments: '{"command":"sleep 1 && echo e2e-tool-ok"}' } }],
       })));
       res.write(sse(chunk({}, 'tool_calls')));
       res.write('data: [DONE]\n\n');
@@ -186,6 +223,7 @@ async function startMock(): Promise<{ baseUrl: string; requests: () => number; c
   return {
     baseUrl: 'http://127.0.0.1:' + address.port + '/v1',
     requests: () => requests.length,
+    lastUser: () => lastUser(requests.at(-1) ?? {}),
     close: async () => {
       for (const s of sockets) s.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -278,7 +316,7 @@ function writeModels(agentDir: string, baseUrl: string): void {
       [PROVIDER]: {
         baseUrl, api: 'openai-completions', apiKey: 'dsh2pi-e2e-key',
         models: [{
-          id: MODEL, name: 'DSH2PI E2E Mock', reasoning: false, input: ['text'],
+          id: MODEL, name: 'DSH2PI E2E Mock', reasoning: false, input: ['text', 'image'],
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096,
         }],
       },
@@ -317,25 +355,34 @@ interface Stack {
   requester: HostSessionRequester;
   adapter?: ChildProcess;
   hostRef?: string;
+  gatewayPids: string[];
 }
 
 async function createStackOptions(
-  ctx: { mockBaseUrl: string; cache: { adapterCli: string; piCli: string; piPackage: string }; marker: string },
+  ctx: { mockBaseUrl: string; cache: ReturnType<typeof ensureCache>; marker: string },
   grants: 'enabled' | 'continue-only' | 'disabled',
 ): Promise<Stack> {
-  const state = mkdtempSync('/tmp/dsh2pi-stack-');
+  const state = mkdtempSync(join(TEMP_ROOT, 'dsh2pi-stack-'));
   const workspace = join(state, 'workspace');
   mkdirSync(workspace, { recursive: true });
   const sessionDir = join(state, 'sessions');
   const agentDir = join(state, 'agent');
   mkdirSync(sessionDir, { recursive: true });
   mkdirSync(join(state, 'pdata'), { recursive: true });
-  mkdirSync(join(state, 'gwdata'), { recursive: true });
   const token = 'a'.repeat(64);
   writeFileSync(join(state, 'token'), token);
-  const identity = execFileSync(bridge, ['prepare', state, WS], { encoding: 'utf8' }).trim();
+  const identity = execFileSync(ctx.cache.bridge, ['prepare', state, WS], { encoding: 'utf8' }).trim();
   seedSession(sessionDir, workspace, NATIVE, ctx.marker);
   writeModels(agentDir, ctx.mockBaseUrl);
+  if (grants === 'enabled') {
+    mkdirSync(join(agentDir, 'extensions'), { recursive: true });
+    writeFileSync(join(agentDir, 'extensions', 'remote-check.ts'), [
+      'export default function(pi) {',
+      '  pi.registerCommand("remote-check", { description: "Verify remote slash arguments",',
+      '    handler: async (args, ctx) => ctx.ui.notify("PI-COMMAND-OUTPUT " + args, "info") });',
+      '}',
+    ].join('\n'));
+  }
 
   let adapter: ChildProcess | undefined;
   let adapterAddress = '127.0.0.1:1';
@@ -346,8 +393,10 @@ async function createStackOptions(
       id: WS, title: 'E2E workspace', path: workspace,
       read_peers: [identity], continue_peers: [identity], create_peers: [identity],
     }];
+    // Load Pi's public package before opening the adapter listener so cold
+    // module evaluation on a mounted workspace does not consume the RPC budget.
     adapter = spawn('node', [
-      ctx.cache.adapterCli, 'serve',
+      '--import', ctx.cache.piPackage, ctx.cache.adapterCli, 'serve',
       '--address', adapterAddress,
       '--token-file', join(state, 'token'),
       '--instance-id', 'pi-e2e',
@@ -360,8 +409,9 @@ async function createStackOptions(
       '--provider', PROVIDER,
       '--model', MODEL,
       '--tools', 'bash',
-    ], { cwd: CACHE, env: { ...process.env, ...isolatedEnv(state) }, stdio: ['ignore', 'ignore', 'inherit'] });
-    if (!(await waitTcp(adapterAddress, 15000))) throw new Error('adapter did not become reachable');
+      ...(grants === 'enabled' ? ['--extensions-json', JSON.stringify([join(agentDir, 'extensions', 'remote-check.ts')])] : []),
+    ], { cwd: ctx.cache.directory, env: { ...process.env, ...isolatedEnv(state) }, stdio: ['ignore', 'ignore', 'inherit'] });
+    if (!(await waitTcp(adapterAddress, 120000))) throw new Error('adapter did not become reachable');
   }
 
   const piHostFile = join(state, 'pi-host.json');
@@ -371,7 +421,7 @@ async function createStackOptions(
     mode: 'attach',
     address: adapterAddress,
     token_file: join(state, 'token'),
-    data_dir: join(state, 'gwdata'),
+    data_dir: join(state, 'pdata'),
     agent_dir: agentDir,
     session_dir: sessionDir,
   }));
@@ -381,21 +431,25 @@ async function createStackOptions(
     env.ROVEWIRE_PI_HOST = piHostFile;
     env.ROVEWIRE_PI_HOST_GRANTS = grants === 'continue-only' ? 'continue-only' : 'enabled';
   }
+  const gatewayPids: string[] = [];
   const transport = new GatewayTransport({
-    gatewayCommand: bridge,
-    gatewayArgs: [fixture, join(state, 'gateway.json'), join(state, 'requester.json')],
+    gatewayCommand: ctx.cache.bridge,
+    gatewayArgs: [ctx.cache.fixture, join(state, 'gateway.json'), join(state, 'requester.json')],
     env,
     identity,
     hostSessions: true,
     requestTimeoutMs: 120000,
     connectTimeoutMs: 60000,
     shutdownTimeoutMs: 8000,
-    onDiagnostic: (line: string) => { if (/Error|panic/.test(line)) process.stderr.write('[gw] ' + line + '\n'); },
+    onDiagnostic: (line: string) => {
+      if (/^Owned Gateway pid=\d+$/.test(line)) gatewayPids.push(line.split('=')[1]!);
+      if (/Error|panic/.test(line)) process.stderr.write('[gw] ' + line + '\n');
+    },
   });
   const replica = new SessionReplica({ store: new MemoryReplicaStore(), transport });
   const requester = new HostSessionRequester(transport, replica);
   return {
-    state, workspace, identity, adapterAddress, token,
+    state, workspace, identity, adapterAddress, token, gatewayPids,
     gatewayJson: join(state, 'gateway.json'), requesterJson: join(state, 'requester.json'), piHostFile,
     grants, transport, replica, requester, ...(adapter === undefined ? {} : { adapter }),
   };
@@ -426,10 +480,71 @@ async function stopChild(child: ChildProcess | undefined): Promise<void> {
   await exited;
 }
 
+async function openSidebar(requester: HostSessionRequester, settings: RemoteUiSettingsController) {
+  const ui = new HostSessionRequesterUi(requester, settings);
+  const state = await ui.state() as Record_;
+  const sessionId = state.sessions.find((session: Record_) => session.sessionId.includes(NATIVE))?.sessionId;
+  assert.ok(sessionId, 'native session is visible in the Pi sidebar');
+  const opened = await ui.action({ type: 'open', sessionId }) as Record_;
+  assert.equal(opened.status, 'ok', JSON.stringify(opened));
+  assert.ok(opened.submissionScope, 'both authenticated endpoint IDs are available');
+  return { ui, sessionId, scope: opened.submissionScope };
+}
+
+test('real attachment chain: DSH requester -> Rust Gateway -> Pi 1.8.0', { skip, timeout: 300_000 }, async (t) => {
+  assert.equal(process.platform, 'linux');
+  assert.ok(source && existsSync(bridge) && existsSync(fixture), 'build the Pi adapter and Gateway first');
+  const cache = ensureCache(source, t);
+  const mock = await startMock();
+  const stack = await createStackOptions({ mockBaseUrl: mock.baseUrl, cache, marker: 'ATTACHMENT_HISTORY' }, 'enabled');
+  try {
+    const settings = new RemoteUiSettingsController(resolveConfig({}), new MemoryRemoteUiSettingsStore());
+    const sidebar = await openSidebar(stack.requester, settings);
+    const nativeFile = join(stack.state, 'sessions', NATIVE + '.jsonl');
+    const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwqLgEAAJWAXtCQbGjAAAAAElFTkSuQmCC', 'base64');
+    const attachment = { sha256: createHash('sha256').update(image).digest('hex'), bytes: image.length, media_type: 'image/png', name: 'pixel.png' };
+    const scoped = { sessionId: sidebar.sessionId, submissionScope: sidebar.scope };
+    const note = Buffer.from('E2E_VERIFIED_FILE_CONTENT');
+    const noteRef = { sha256: createHash('sha256').update(note).digest('hex'), bytes: note.length,
+      media_type: 'application/octet-stream', name: 'note.txt' };
+    const attachedTurn = { type: 'submit', ...scoped, prompt: 'E2E_ATTACHED_IMAGE', requestId: randomUUID(), attachments: [attachment, noteRef] };
+    const beforeAttachment = mock.requests();
+    const firstChunk = { type: 'attachmentChunk', ...scoped, attachment, offset: 0, data: image.subarray(0, 16).toString('base64') };
+    assert.deepEqual(await sidebar.ui.action(firstChunk), { status: 'ok', nextOffset: 16 });
+    const incomplete = await sidebar.ui.action(attachedTurn) as Record_;
+    assert.equal(incomplete.code, 'invalid_request', JSON.stringify(incomplete));
+    assert.equal(mock.requests(), beforeAttachment, 'partial attachment never starts a turn');
+    assert.deepEqual(await sidebar.ui.action(firstChunk), { status: 'ok', nextOffset: 16 });
+    assert.deepEqual(await sidebar.ui.action({ ...firstChunk, offset: 16, data: image.subarray(16).toString('base64') }),
+      { status: 'ok', nextOffset: image.length });
+    assert.deepEqual(await sidebar.ui.action({ ...firstChunk, attachment: noteRef, offset: 0, data: note.toString('base64') }),
+      { status: 'ok', nextOffset: note.length });
+    const attached = await sidebar.ui.action(attachedTurn) as Record_;
+    assert.equal(attached.turnState, 'completed', JSON.stringify(attached));
+    assert.match(readFileSync(nativeFile, 'utf8'), /E2E_ATTACHED_IMAGE/);
+    const attachedUser = readFileSync(nativeFile, 'utf8').split('\n').filter(line => line.includes('E2E_ATTACHED_IMAGE'))
+      .map(line => JSON.parse(line) as Record_).find(entry => entry.message?.role === 'user');
+    assert.ok(attachedUser?.message.content.some((part: Record_) => part.type === 'image' && part.data),
+      'Pi persisted its native image content');
+    assert.match(JSON.stringify(attachedUser?.message.content), /E2E_VERIFIED_FILE_CONTENT/);
+    assert.doesNotMatch(JSON.stringify(attached.view), /E2E_VERIFIED_FILE_CONTENT/);
+    const attachedReplay = await sidebar.ui.action(attachedTurn) as Record_;
+    assert.equal(attachedReplay.turnState, 'completed', JSON.stringify(attachedReplay));
+    assert.equal(mock.requests(), beforeAttachment + 1, 'a replay did not call the provider twice');
+    t.diagnostic('Attachments: partial refused, chunk replay stable, Pi wrote native image once');
+  } finally {
+    await stack.transport.close();
+    await stopChild(stack.adapter);
+    await mock.close();
+  }
+});
+
 test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { skip, timeout: 600_000 }, async (t) => {
-  assert.ok(source, 'adapter source required');
-  const cache = ensureCache(source);
-  t.diagnostic('cache ready at ' + CACHE);
+  assert.equal(process.platform, 'linux', 'the real Pi host stack requires Linux/WSL');
+  assert.ok(source, 'build the adapter and install Pi in PI_ROVEWIRE_DIR before running');
+  assert.ok(existsSync(bridge) && existsSync(fixture), 'build the Gateway bridge and fixture before running');
+  const cache = ensureCache(source, t);
+  t.diagnostic('Gateway bridge=' + cache.bridge + ' fixture=' + cache.fixture + ' adapter=' + cache.adapterCli + ' Pi=' + cache.piCli);
   const mock = await startMock();
   const marker = 'HISTORY-MARKER-' + randomUUID().slice(0, 8);
   const ctx = { mockBaseUrl: mock.baseUrl, cache, marker };
@@ -452,7 +567,7 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
       return host.hostRef;
     })();
     assert.equal(await enabled.requester.capabilityNegotiated(), true);
-    t.diagnostic('1) discovery: capability negotiated, host ' + enabled.hostRef);
+    t.diagnostic('1) discovery: host=' + enabled.hostRef + ' adapter PID=' + enabled.adapter?.pid + ' native session=' + NATIVE);
 
     const catalog = await enabled.requester.catalog();
     t.diagnostic('2a) catalog status=' + JSON.stringify(catalog.status));
@@ -485,63 +600,40 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
 
     // ---- slow reply: live draft + tool row before settlement; durable final once
     const runPrompt = 'E2E_TOOL please inspect';
-    let settled = false;
-    const submitP = conversation.submit(runPrompt).finally(() => { settled = true; });
-    const liveViewP = conversation.pollLive().then(
-      (v) => ({ ok: true as const, v }), (e) => ({ ok: false as const, e }));
-    // Concurrent raw host_live + a second submit straight to the real adapter.
-    const seen = { text: false, tool: false };
+    const requestId = randomUUID();
+    const receipt = await conversation.submit(runPrompt, { requestId, admitOnly: true });
+    assert.equal(receipt.state, 'running', 'the stdio submit reply precedes Pi settlement');
+    const replayedAdmission = await conversation.submit(runPrompt, { requestId, admitOnly: true });
+    assert.deepEqual(replayedAdmission, receipt, 'an admission retry returns the same task and attempt');
+    await assert.rejects(
+      conversation.submit('E2E_BUSY second submit', { admitOnly: true }),
+      { code: 'session_busy' },
+    );
+
+    const seen = { text: false, thinking: false, tool: false };
     const liveTexts: string[] = [];
-    let polling = true;
-    const liveLoop = (async () => {
-      while (polling) {
-        try {
-          const reply = await adapterRequest(enabled.adapterAddress, enabled.token, enabled.identity,
-            { op: 'live', session_id: bindingId, max_frames: 64 });
-          if (reply.ok === true && reply.data?.frames) {
-            for (const frame of reply.data.frames) {
-              if (typeof frame.text === 'string') liveTexts.push(frame.text);
-              if (!settled && frame.kind === 'text_delta') seen.text = true;
-              if (!settled && frame.kind === 'tool_started') seen.tool = true;
-            }
-          }
-        } catch { /* adapter busy / closed */ }
-        await delay(120);
+    const deadline = Date.now() + 120_000;
+    let outcome = await conversation.recoverTurn(requestId);
+    while (outcome?.state === 'running' && Date.now() < deadline) {
+      await conversation.refresh({ reconnect: false });
+      const view = await conversation.pollLive();
+      const hasFinal = view.durable.rows.some((row) => row.kind === 'agent' && row.text.includes('Final answer'));
+      if (!hasFinal) {
+        seen.text ||= view.drafts.some((draft) => draft.kind === 'agent' && draft.attemptId === receipt.attempt_id);
+        seen.thinking ||= view.drafts.some((draft) => draft.kind === 'reasoning'
+          && draft.attemptId === receipt.attempt_id && draft.text.includes('Planning the inspection.'));
+        seen.tool ||= view.runningTools.some((tool) => tool.attemptId === receipt.attempt_id);
       }
-    })();
-    await delay(1300);
-    const busyReply = await adapterRequest(enabled.adapterAddress, enabled.token, enabled.identity,
-      { op: 'submit', session_id: bindingId, request_id: 'busy-' + randomUUID().slice(0, 8), prompt: 'E2E_BUSY second submit' });
-    const outcome = await submitP;
-    polling = false;
-    await liveLoop;
-    const liveRes = await liveViewP;
-
-    assert.equal(outcome.state, 'completed');
-    assert.equal(seen.text, true, 'a text draft was observed live before settlement');
-    assert.equal(seen.tool, true, 'a tool_started row was observed live before settlement');
-    assert.equal(busyReply.ok, false, 'a second submit while running must be refused');
-    assert.ok(['busy', 'session_busy'].includes(String(busyReply.error?.code)),
-      'busy refusal code: ' + String(busyReply.error?.code));
-    t.diagnostic('4) live-before-settle: draft=' + seen.text + ' tool=' + seen.tool + ' busyCode=' + String(busyReply.error?.code));
-
-    // DSH-side overlay: the pre-settlement durable snapshot plus buffered live frames.
-    let liveOverlayOk = false;
-    if (!liveRes.ok) {
-      const rawLive = await adapterRequest(enabled.adapterAddress, enabled.token, enabled.identity,
-        { op: 'live', session_id: bindingId, max_frames: 8 }).catch((e) => ({ err: String(e) }));
-      t.diagnostic('4b) DSH pollLive failed: ' + String((liveRes.e as any)?.message) +
-        ' rawAdapterLive=' + JSON.stringify(rawLive).slice(0, 800));
-    } else {
-      const liveView = liveRes.v;
-      assert.ok(liveView.drafts.length > 0, 'HostConversation surfaces a live text draft');
-      assert.ok(liveView.runningTools.length > 0, 'HostConversation surfaces a running tool row');
-      assert.equal(liveView.durable.rows.some((r) => r.kind === 'agent' && (r as any).text.includes('Final answer')),
-        false, 'durable view at poll time still lacks the final');
-      liveOverlayOk = true;
+      liveTexts.push(...view.drafts.map((draft) => draft.text), ...view.runningTools.map((tool) => tool.summary));
+      await delay(120);
+      outcome = await conversation.recoverTurn(requestId);
     }
-    t.diagnostic('4c) DSH live overlay verified=' + liveOverlayOk);
-    assert.equal(liveOverlayOk, true, 'DSH host_live overlay must be visible before settlement');
+    assert.equal(outcome?.state, 'completed');
+    assert.equal(outcome?.task_id, receipt.task_id);
+    assert.equal(seen.text, true, 'the same stdio link renders text before durable settlement');
+    assert.equal(seen.thinking, true, 'the same stdio link renders thinking without an opt-in');
+    assert.equal(seen.tool, true, 'the same stdio link renders a tool before durable settlement');
+    t.diagnostic('4) early receipt, idempotent replay, live thinking, draft and tool on the same stdio link');
 
     await conversation.refresh();
     const settledView = await conversation.read();
@@ -581,8 +673,8 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
         'credential/private path leaked into history/live/detail: ' + secret.slice(0, 10) + '…');
     }
     assert.equal(settledView.durable.rows.some((r) => r.kind === 'reasoning'), false,
-      'private reasoning must not be published');
-    t.diagnostic('6b) no credential, private path, or reasoning in history/live/detail');
+      'transient thinking stays out of the default durable projection');
+    t.diagnostic('6b) no credential or private path in history/live/detail; thinking was transient');
 
     // ---- reconnect after settlement: no duplicate final/tool
     const beforeReconnect = (await conversation.read()).durable;
@@ -608,6 +700,34 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
     t.diagnostic('8) lost receipt: replay stable, new id ran again, native user rows=' + fixedCount);
 
     // ---- durability across separate adapter + gateway restarts (no re-run)
+    const nativeFile = join(enabled.state, 'sessions', NATIVE + '.jsonl');
+    const executedBeforeRestart = countUserText(nativeFile, runPrompt);
+    assert.equal(executedBeforeRestart, 1, 'the native tool turn ran once');
+    const settings = new RemoteUiSettingsController(resolveConfig({}), new MemoryRemoteUiSettingsStore());
+    const sidebar = await openSidebar(enabled.requester, settings);
+    const lostRequestId = randomUUID();
+    const lostPrompt = 'e2e Pi sidebar lost reply ' + lostRequestId;
+    const lost = await sidebar.ui.action({
+      type: 'submit', sessionId: sidebar.sessionId, submissionScope: sidebar.scope,
+      requestId: lostRequestId, prompt: lostPrompt,
+    }) as Record_;
+    // Drop the admission reply and wait for settlement without replaying the submit.
+    assert.equal(lost.turnState, 'running', JSON.stringify(lost));
+    const lostDeadline = Date.now() + 30_000;
+    let lostOutcome = await conversation.recoverTurn(lostRequestId);
+    while (lostOutcome?.state === 'running' && Date.now() < lostDeadline) {
+      await delay(120);
+      lostOutcome = await conversation.recoverTurn(lostRequestId);
+    }
+    assert.equal(lostOutcome?.state, 'completed');
+    assert.equal(lostOutcome?.task_id, lost.taskId);
+    assert.equal(countUserText(nativeFile, lostPrompt), 1);
+    const originalProc = execFileSync('ps', ['--ppid', String(enabled.adapter?.pid), '-o', 'pid=,args='],
+      { encoding: 'utf8' }).trim();
+    // Pi may replace its argv display with its process title after startup.
+    assert.match(originalProc, /^\d+\s+(?:pi$|.*--mode rpc)/m);
+    t.diagnostic('bridge PID=' + enabled.transport.pid + ' Gateway PID=' + enabled.gatewayPids.join(',')
+      + ' Pi process=' + originalProc);
     const providerCallsBefore = mock.requests();
     const finalAgents = afterReconnect.rows.filter((r) => r.kind === 'agent' && (r as any).text.includes('Final answer')).length;
     const finalTools = afterReconnect.rows.filter((r) => r.kind === 'tool' && (r as any).status === 'completed').length;
@@ -616,23 +736,37 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
     const workspaces = [{ id: WS, title: 'E2E workspace', path: enabled.workspace,
       read_peers: [enabled.identity], continue_peers: [enabled.identity], create_peers: [enabled.identity] }];
     const restartedAdapter = spawn('node', [
-      cache.adapterCli, 'serve', '--address', enabled.adapterAddress, '--token-file', join(enabled.state, 'token'),
+      '--import', cache.piPackage, cache.adapterCli, 'serve', '--address', enabled.adapterAddress, '--token-file', join(enabled.state, 'token'),
       '--instance-id', 'pi-e2e', '--data-dir', join(enabled.state, 'pdata'), '--agent-dir', join(enabled.state, 'agent'),
       '--session-dir', join(enabled.state, 'sessions'), '--workspaces-json', JSON.stringify(workspaces),
       '--pi-cli', cache.piCli, '--pi-package', cache.piPackage, '--provider', PROVIDER, '--model', MODEL, '--tools', 'bash',
-    ], { cwd: CACHE, env: { ...process.env, ...isolatedEnv(enabled.state) }, stdio: ['ignore', 'ignore', 'inherit'] });
+    ], { cwd: cache.directory, env: { ...process.env, ...isolatedEnv(enabled.state) }, stdio: ['ignore', 'ignore', 'inherit'] });
     enabled.adapter = restartedAdapter;
-    assert.ok(await waitTcp(enabled.adapterAddress, 15000), 'restarted adapter reachable');
+    assert.ok(await waitTcp(enabled.adapterAddress, 120000), 'restarted adapter reachable');
     // Restart the Gateway with the same state/database.
     await enabled.transport.close();
     const restarted = new GatewayTransport({
-      gatewayCommand: bridge,
-      gatewayArgs: [fixture, enabled.gatewayJson, enabled.requesterJson],
+      gatewayCommand: cache.bridge,
+      gatewayArgs: [cache.fixture, enabled.gatewayJson, enabled.requesterJson],
       env: { ROVEWIRE_PI_HOST: enabled.piHostFile, ROVEWIRE_PI_HOST_GRANTS: 'enabled' },
       identity: enabled.identity, hostSessions: true,
+      onDiagnostic: (line) => { if (/^Owned Gateway pid=\d+$/.test(line)) t.diagnostic('restarted ' + line); },
       requestTimeoutMs: 120000, connectTimeoutMs: 60000, shutdownTimeoutMs: 8000,
     });
+    t.after(() => restarted.close());
     await restarted.connect();
+    const reopened = await openSidebar(new HostSessionRequester(restarted,
+      new SessionReplica({ store: new MemoryReplicaStore(), transport: restarted })), settings);
+    assert.equal(reopened.scope, sidebar.scope);
+    assert.equal(reopened.sessionId, sidebar.sessionId);
+    const restored = await reopened.ui.action({
+      type: 'recoverTurn', sessionId: reopened.sessionId, submissionScope: reopened.scope, requestId: lostRequestId,
+    }) as Record_;
+    assert.equal(restored.status, 'ok', JSON.stringify(restored));
+    assert.equal(restored.turnState, 'completed');
+    assert.equal(restored.settled, true);
+    assert.equal(countUserText(nativeFile, runPrompt), executedBeforeRestart);
+    assert.equal(countUserText(nativeFile, lostPrompt), 1, 'lost-reply turn executed exactly once after restart');
     const snapshot = await restarted.getSessionSnapshot({ sessionId: coreSessionId, afterCursor: 0, maxEntries: 256 });
     const snapAgents = snapshot.log.filter((e) => e.event_kind === 'agent_output' && (e.payload as any).text?.includes('Final answer')).length;
     const snapTools = snapshot.log.filter((e) => e.event_kind === 'tool_call').length;
@@ -640,7 +774,9 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
     assert.equal(snapTools >= finalTools, true, 'durable tool result reconciled after restart');
     assert.equal(mock.requests(), providerCallsBefore, 'restart reconciliation made no new provider calls');
     await restarted.close();
-    t.diagnostic('9) durability: adapter+gateway restarted, events reconciled without re-running');
+    t.diagnostic('9) restarted adapter PID=' + restartedAdapter.pid + ' native session=' + NATIVE
+      + ' receipt=' + restored.turnState + ' lost-reply executions=' + countUserText(nativeFile, lostPrompt)
+      + ' provider requests before/after=' + providerCallsBefore + '/' + mock.requests());
 
     await enabled.transport.close();
 
@@ -688,4 +824,76 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
     }
     await mock.close();
   }
+});
+
+test('remote Pi input: slash and references run through the real stack', { skip, timeout: 180_000 }, async (t) => {
+  assert.ok(source, 'build the adapter and install Pi in PI_ROVEWIRE_DIR before running');
+  assert.ok(existsSync(bridge) && existsSync(fixture), 'build the Gateway bridge and fixture before running');
+  const cache = ensureCache(source, t);
+  const mock = await startMock();
+  t.after(() => mock.close());
+  const enabled = await createStackOptions({ mockBaseUrl: mock.baseUrl, cache, marker: 'composer target' }, 'enabled');
+  t.after(async () => {
+    try { await enabled.transport.close(); } finally { await stopChild(enabled.adapter); }
+  });
+  const workspace = join(enabled.state, 'workspace');
+  const fileMarker = 'FILE-CONTEXT-' + randomUUID();
+  const sessionMarker = 'SESSION-CONTEXT-' + randomUUID();
+  writeFileSync(join(workspace, 'reference with spaces.txt'), fileMarker);
+  seedSession(join(enabled.state, 'sessions'), workspace, 'native-reference', sessionMarker);
+
+  const inputUi = new HostSessionRequesterUi(
+    enabled.requester, new RemoteUiSettingsController(resolveConfig({}), new MemoryRemoteUiSettingsStore()),
+  );
+  const state = await inputUi.state() as Record_;
+  const sessionId = state.sessions.find((session: Record_) => session.sessionId.endsWith('::' + NATIVE))?.sessionId;
+  assert.ok(sessionId);
+  const opened = await inputUi.action({ type: 'open', sessionId }) as Record_;
+  assert.equal(opened.status, 'ok', JSON.stringify(opened));
+  const scope = opened.submissionScope;
+  const query = async (kind: string, query: string): Promise<Record_[]> => {
+    const result = await inputUi.action({ type: 'inputCandidates', sessionId, kind, query }) as Record_;
+    assert.equal(result.status, 'ok');
+    return result.candidates;
+  };
+  // The host UI admits a turn immediately and reports it as running; poll the
+  // durable receipt until the turn settles before reading its view.
+  const send = async (prompt: string, requestId = randomUUID()): Promise<Record_> => {
+    let result = await inputUi.action({
+      type: 'submit', sessionId, requestId, submissionScope: scope, prompt,
+    }) as Record_;
+    const deadline = Date.now() + 90_000;
+    while (result.turnState === 'running' && Date.now() < deadline) {
+      await delay(120);
+      result = await inputUi.action({
+        type: 'recoverTurn', sessionId, requestId, submissionScope: scope,
+      }) as Record_;
+    }
+    return result;
+  };
+  const command = (await query('command', 'remote-ch'))[0];
+  assert.equal(command?.id, 'remote-check');
+  assert.deepEqual(await query('command', 'unknown-command'), []);
+  const beforeCommand = mock.requests();
+  const commandRequest = randomUUID();
+  const commandPrompt = '/' + command!.id + ' argument with spaces';
+  const commandResult = await send(commandPrompt, commandRequest);
+  assert.equal(commandResult.turnState, 'completed', JSON.stringify(commandResult));
+  assert.match(JSON.stringify(commandResult.view), /PI-COMMAND-OUTPUT argument with spaces/);
+  assert.equal((await send(commandPrompt, commandRequest)).turnState, 'completed');
+  assert.equal(mock.requests(), beforeCommand, 'Pi handled the command without a model call');
+
+  const file = (await query('file', 'reference with'))[0];
+  const reference = (await query('session', 'native-reference'))[0];
+  assert.equal(file?.id, 'reference with spaces.txt');
+  assert.equal(reference?.id, 'native-reference');
+  assert.deepEqual(await query('session', NATIVE), []);
+  const referenceToken = (kind: string, id: string) => '[rovewire-ref:' + kind + ':' + encodeURIComponent(id) + ']';
+  const referenceResult = await send('Use ' + referenceToken('file', file!.id) + ' and ' + referenceToken('session', reference!.id));
+  assert.equal(referenceResult.turnState, 'completed', JSON.stringify(referenceResult));
+  assert.ok(mock.lastUser().includes(fileMarker), 'the Pi provider received the selected file content');
+  assert.ok(mock.lastUser().includes(sessionMarker), 'the Pi provider received the selected session text');
+  assert.match(JSON.stringify(referenceResult.view), /@reference with spaces\.txt/);
+  assert.doesNotMatch(JSON.stringify(referenceResult.view), /\[rovewire-ref:/);
+  t.diagnostic('remote input: Pi command directory, handled result and replay, file and session snapshots reached Pi');
 });

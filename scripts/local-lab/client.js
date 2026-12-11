@@ -23,9 +23,10 @@ window.__ModuleLoader__.load({
     var device = null;
     var store = null;
 
-    function action(type, fields) {
+    function action(type, fields, signal) {
       return fetch(ROUTE + '/action', {
         method: 'POST',
+        signal: signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(Object.assign({ type: type }, fields || {})),
       }).then(function (reply) {
@@ -54,21 +55,67 @@ window.__ModuleLoader__.load({
       };
     }
 
+    var ATTACHMENT_FILE_LIMIT = 8 * 1024 * 1024;
+    var ATTACHMENT_TOTAL_LIMIT = 16 * 1024 * 1024;
+    var ATTACHMENT_CHUNK = 16 * 1024;
+    var piFileStagers = new Map();
+
+    // The native composer delegates draft file staging to fileUpload. Remote
+    // Pi bindings own their receipts and keep the Blob until Gateway admission.
+    function installPiFileStaging(ctx) {
+      var service = ctx.get('fileUpload');
+      if (!service || typeof service.upload !== 'function' || typeof service.uploadImage !== 'function') return function () {};
+      var overrides = ['upload', 'uploadImage'].map(function (method) {
+        var original = service[method];
+        var override = function (sessionId, data, mediaOrName, nameOrSignal, signal) {
+          var stage = piFileStagers.get(sessionId);
+          if (!stage) return original.apply(this, arguments);
+          return method === 'uploadImage'
+            ? stage(data, mediaOrName, nameOrSignal, signal)
+            : stage(data, 'application/octet-stream', mediaOrName, nameOrSignal);
+        };
+        service[method] = override;
+        return function () { if (service[method] === override) service[method] = original; };
+      });
+      return function () { overrides.forEach(function (restore) { restore(); }); };
+    }
+
+    function encodeChunk(bytes) {
+      return btoa(String.fromCharCode.apply(null, bytes));
+    }
+
+    function bytesOfImage(data) {
+      if (typeof data !== 'string' || data.length > Math.ceil(ATTACHMENT_FILE_LIMIT / 3) * 4) {
+        throw new Error('图片超过 8 MiB，或图片数据不可用');
+      }
+      return Uint8Array.from(atob(data), function (byte) { return byte.charCodeAt(0); });
+    }
+
     function createDshMutationSender(send, getStorage) {
-      return function (scope, sessionId) {
-        var prefix = 'rovewire.dsh.pending.v1/' + JSON.stringify([scope, sessionId]) + '/';
+      return function (scope, sessionId, host) {
+        var prefix = (host ? 'rovewire.pi.pending.v1/' : 'rovewire.dsh.pending.v1/') + JSON.stringify([scope, sessionId]) + '/';
+
+        var attachedPrefix = 'rovewire.pi.attached.v1/' + JSON.stringify([scope, sessionId]) + '/';
 
         function storage() {
-          if (!scope) throw new Error('The Gateway must identify both devices before sending a DSH instruction.');
+          if (!scope) throw new Error('The Gateway must identify both devices before sending a remote instruction.');
           return getStorage();
         }
 
-        async function dispatch(saved, key, requestId, prompt) {
+        async function dispatch(saved, key, requestId, prompt, recover, resendMissing, attachments) {
           var result;
           try {
-            result = await send('submit', { sessionId: sessionId, submissionScope: scope, requestId: requestId, prompt: prompt });
+            var body = { sessionId: sessionId, submissionScope: scope, requestId: requestId, prompt: prompt };
+            if (attachments) body.attachments = attachments;
+            result = await send(recover ? 'recoverTurn' : 'submit', body);
+            if (recover && resendMissing && result.receiptMissing === true) result = await send('submit', body);
           } catch (error) {
-            throw new Error('Remote outcome is unknown. Retry the saved submission. ' + error.message);
+            throw new Error((host ? 'Remote outcome is unknown. Check the saved submission. ' : 'Remote outcome is unknown. Retry the saved submission. ') + error.message);
+          }
+          if (host) {
+            if (result.settled === true) saved.removeItem(key);
+            if (result.status !== 'ok') throw new Error(result.message || 'Host turn status unavailable');
+            return result;
           }
           if (result.status === 'error' && result.admission === 'rejected') {
             saved.removeItem(key);
@@ -87,26 +134,44 @@ window.__ModuleLoader__.load({
             var records = [];
             for (var i = 0; i < saved.length; i++) {
               var key = saved.key(i);
-              if (!key || !key.startsWith(prefix)) continue;
-              var prompt = saved.getItem(key);
-              if (prompt !== null) records.push({ requestId: key.slice(prefix.length), prompt: prompt });
+              if (!key) continue;
+              var attached = host && key.startsWith(attachedPrefix);
+              var root = attached ? attachedPrefix : prefix;
+              if (!key.startsWith(root)) continue;
+              var value = saved.getItem(key);
+              if (value !== null) records.push({ requestId: key.slice(root.length), prompt: attached ? JSON.parse(value).prompt : value });
             }
             return records;
           },
-          submit: async function (prompt) {
+          uploadChunk: function (attachment, offset, data, signal) {
+            return send('attachmentChunk', { sessionId: sessionId, submissionScope: scope, attachment: attachment, offset: offset, data: data }, signal);
+          },
+          submit: async function (prompt, requestId, attachments) {
             var saved = storage();
-            var id = crypto.randomUUID();
+            if (host && this.pending().length > 0) throw new Error('Check the pending Pi turn before sending again.');
+            var id = requestId || crypto.randomUUID();
+            var key = (attachments ? attachedPrefix : prefix) + id;
+            // Persist only the intent and verified attachment references.
+            saved.setItem(key, attachments ? JSON.stringify({ prompt: prompt, attachments: attachments }) : prompt);
+            return dispatch(saved, key, id, prompt, false, false, attachments);
+          },
+          check: async function (id) {
+            var saved = storage();
             var key = prefix + id;
-            // Store each intent under its own ID before issuing any request.
-            saved.setItem(key, prompt);
-            return dispatch(saved, key, id, prompt);
+            var prompt = saved.getItem(key);
+            if (prompt === null) return { settled: true };
+            return dispatch(saved, key, id, prompt, true);
           },
           retry: async function (id) {
             var saved = storage();
             var key = prefix + id;
             var prompt = saved.getItem(key);
-            if (prompt === null) throw new Error('This submission is no longer pending.');
-            return dispatch(saved, key, id, prompt);
+            if (prompt !== null) return dispatch(saved, key, id, prompt, host, true);
+            key = attachedPrefix + id;
+            var value = host ? saved.getItem(key) : null;
+            if (value === null) throw new Error('This submission is no longer pending.');
+            var intent = JSON.parse(value);
+            return dispatch(saved, key, id, intent.prompt, host, true, intent.attachments);
           },
         };
       };
@@ -160,6 +225,60 @@ window.__ModuleLoader__.load({
       sessions.registerRovewireLabBinding = adapter.register;
       sessions.__rovewireBindingAdapter = adapter;
       return adapter;
+    }
+
+    function registerPiInputSources(triggers, activeBinding) {
+      function bindingFor(session) {
+        var binding = activeBinding();
+        return binding && binding.isHostBinding && binding.sessionId === session.sessionId ? binding : null;
+      }
+
+      return ['command', 'file', 'session'].map(function (kind) {
+        var name = { command: 'Pi commands', file: 'Pi files', session: 'Pi conversations' }[kind];
+        return triggers.registerSource({
+          trigger: kind === 'command' ? '/' : '@',
+          name: name,
+          order: -10,
+          candidates: async function (session, request) {
+            var binding = bindingFor(session);
+            if (!binding || (kind === 'command' && request.position !== 'leading')) return [];
+            var result = await action('inputCandidates', {
+              sessionId: binding.serverId, kind: kind, query: request.query,
+            }, request.signal);
+            if (request.signal.aborted || bindingFor(session) !== binding) return [];
+            if (result.status !== 'ok') throw new Error(result.message || 'Pi input discovery failed');
+            return result.candidates.map(function (candidate) {
+              return { name: candidate.label, description: candidate.description, id: candidate.id };
+            });
+          },
+          onPick: function (pick) {
+            var binding = bindingFor(pick.session);
+            if (!binding) return;
+            var id = pick.candidate.id;
+            if (kind !== 'command') {
+              return { insert: { source: name, ref: id, label: '@' + pick.candidate.name, clipboardText: '@' + id } };
+            }
+            var command = '/' + id;
+            return { claim: {
+              token: command + ' ',
+              hint: pick.candidate.description,
+              submit: async function (args) {
+                if (bindingFor(pick.session) !== binding) return { kind: 'error', text: 'Pi session changed' };
+                try {
+                  await binding.submit(args ? command + ' ' + args : command);
+                  return { kind: 'success' };
+                } catch (error) {
+                  return { kind: 'error', text: error.message };
+                }
+              },
+            } };
+          },
+          codec: kind === 'command' ? undefined : {
+            clipboardText: function (id) { return '@' + id; },
+            serialize: async function (id) { return '[rovewire-ref:' + kind + ':' + encodeURIComponent(id) + ']'; },
+          },
+        });
+      });
     }
 
     function createRemoteStore(ctx) {
@@ -379,7 +498,7 @@ window.__ModuleLoader__.load({
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot open this session');
           releaseBinding();
           activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess,
-            result.view && result.view.kind === 'dsh' ? dshMutation(result.submissionScope, result.summary.sessionId) : null, update);
+            result.view && ['dsh', 'host'].includes(result.view.kind) ? dshMutation(result.submissionScope, result.summary.sessionId, result.view.kind === 'host') : null, update);
           update({ binding: activeBinding, sessions: mergeSummary(state.sessions, result.summary) });
           project(activeBinding, result, false);
           installShadows();
@@ -399,7 +518,7 @@ window.__ModuleLoader__.load({
           if (result.status !== 'ok') throw new Error(result.message || 'Cannot create the remote session');
           releaseBinding();
           activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess,
-            result.view && result.view.kind === 'dsh' ? dshMutation(result.submissionScope, result.summary.sessionId) : null, update);
+            result.view && ['dsh', 'host'].includes(result.view.kind) ? dshMutation(result.submissionScope, result.summary.sessionId, result.view.kind === 'host') : null, update);
           update({ binding: activeBinding, activeSessionId: result.summary.sessionId,
             sessions: mergeSummary(state.sessions, result.summary), creating: false });
           project(activeBinding, result, false);
@@ -510,9 +629,113 @@ window.__ModuleLoader__.load({
       var dshCursor = -1;
       var hostWatch;
       var hostSyncing = false;
+      var hostSnapshot = view;
+      var optimistic;
+      var admittedRequest;
+      var renderedHostCursor;
+      var renderedHostRunning;
+      var renderedEcho;
 
-      function sendPrompt(prompt) {
-        return sender ? sender.submit(prompt) : action('submit', { sessionId: serverId, prompt: prompt });
+      function beginHostSend(prompt, requestId) {
+        if (!isHostBinding) return requestId;
+        var id = requestId || crypto.randomUUID();
+        optimistic = { text: prompt, occurredAt: Math.floor(Date.now() / 1000) };
+        projectHost(hostSnapshot);
+        return id;
+      }
+
+      function applySubmitResult(result, requestId) {
+        if (disposed) return;
+        if (isHostBinding) {
+          admittedRequest = result.settled === false ? requestId : undefined;
+          if (optimistic) optimistic.taskId = result.taskId;
+          if (!admittedRequest) optimistic = undefined;
+          projectHost(result.view || hostSnapshot);
+        } else if (result.view) {
+          project(result.view);
+        }
+        kickHost();
+      }
+
+      function discardOptimistic() {
+        optimistic = undefined;
+        if (isHostBinding && !disposed) projectHost(hostSnapshot);
+      }
+
+      var stagedFiles = new Map();
+      var activeUpload;
+      var reservationTimer;
+      if (isHostBinding) piFileStagers.set(sessionId, stageFile);
+
+      async function stageFile(data, mediaType, name, signal) {
+        if (signal && signal.aborted) throw signal.reason;
+        if (data instanceof Uint8Array) data = new Blob([data]);
+        if (!(data instanceof Blob) || data.size < 1 || data.size > ATTACHMENT_FILE_LIMIT) {
+          return { ok: false, error: { code: 'rovewire/attachment-size', message: '附件须为 1 字节至 8 MiB', details: {} } };
+        }
+        var total = data.size;
+        for (var [id, item] of stagedFiles) {
+          if (item.expires <= Date.now()) stagedFiles.delete(id);
+          else total += item.data.size;
+        }
+        if (total > 2 * ATTACHMENT_TOTAL_LIMIT || stagedFiles.size >= 32) {
+          return { ok: false, error: { code: 'rovewire/attachment-size', message: '暂存附件已达上限', details: {} } };
+        }
+        var receiptId = crypto.randomUUID();
+        name = name || 'attachment';
+        stagedFiles.set(receiptId, { data: data, mediaType: mediaType, name: name, expires: Date.now() + 3600000 });
+        var file = { attachmentId: receiptId, name: name, bytes: data.size };
+        return { ok: true, value: mediaType.startsWith('image/')
+          ? { receiptId: receiptId, image: Object.assign(file, { mediaType: mediaType }) }
+          : { receiptId: receiptId, file: file } };
+      }
+
+      async function uploadAttachments(parts, signal) {
+        if (parts.length > 8) throw new Error('每轮最多发送 8 个附件');
+        var items = parts.map(function (part) {
+          if (part.type === 'image') {
+            return { data: new Blob([bytesOfImage(part.data)]), mediaType: part.mediaType, name: part.name };
+          }
+          var item = part.type === 'file' && stagedFiles.get(part.receiptId);
+          if (!item || item.expires <= Date.now()) throw new Error('附件草稿已失效，请重新添加');
+          return item;
+        });
+        if (items.some(function (item) { return item.data.size === 0; })) throw new Error('附件内容为空');
+        if (items.reduce(function (total, item) { return total + item.data.size; }, 0) > ATTACHMENT_TOTAL_LIMIT) {
+          throw new Error('每轮附件总大小不得超过 16 MiB');
+        }
+        var refs = [];
+        for (var item of items) {
+          signal.throwIfAborted();
+          var bytes = new Uint8Array(await item.data.arrayBuffer());
+          var digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+          var name = (item.name || 'attachment').split(/[\\\\/]/).pop().replace(/[\x00-\x1f\x7f]/g, '').slice(0, 60) || 'attachment';
+          var ref = { sha256: Array.from(digest, function (byte) { return byte.toString(16).padStart(2, '0'); }).join(''),
+            bytes: bytes.length, media_type: item.mediaType, name: name };
+          for (var offset = 0; offset < bytes.length; offset += ATTACHMENT_CHUNK) {
+            var chunk = bytes.subarray(offset, offset + ATTACHMENT_CHUNK);
+            var encoded = encodeChunk(chunk);
+            for (var attempt = 0; ; attempt++) {
+              signal.throwIfAborted();
+              try {
+                var reply = await sender.uploadChunk(ref, offset, encoded, signal);
+                if (reply.status !== 'ok') throw Object.assign(new Error(reply.message), { code: reply.code });
+                if (reply.nextOffset !== offset + chunk.length) throw Object.assign(new Error('附件上传回执偏移无效'), { code: 'invalid_request' });
+                break;
+              } catch (error) {
+                var transient = !error.code || ['disconnected', 'timeout', 'unavailable', 'gateway_unavailable', 'backpressure'].includes(error.code);
+                if (!transient || attempt >= 2) throw error;
+              }
+            }
+          }
+          refs.push(ref);
+        }
+        signal.throwIfAborted();
+        return refs;
+      }
+
+      function sendPrompt(prompt, requestId, attachments) {
+        return sender ? sender.submit(prompt, requestId, attachments) : action('submit', { sessionId: serverId, prompt: prompt });
       }
 
       function update(delta) { sessionState.set(Object.assign({}, sessionState.getSnapshot(), delta)); }
@@ -527,11 +750,15 @@ window.__ModuleLoader__.load({
       }
 
       async function retrySubmission(id) {
-        if (busy) return;
+        if (busy || (isHostBinding && submission)) return;
         busy = true;
         update({ retryingDshSubmission: true, dshRetryError: null });
         try {
-          project((await sender.retry(id)).view);
+          var result = await sender.retry(id);
+          applySubmitResult(result, id);
+          if (isHostBinding) {
+            update({ remoteSubmissionError: null });
+          }
         } catch (error) {
           update({ dshRetryError: error.message });
         } finally {
@@ -624,16 +851,14 @@ window.__ModuleLoader__.load({
         update({ running: snapshot.running, lastAgentError: null });
       }
 
-      // Rebuild the whole host transcript from durable rows plus the ephemeral
-      // draft / running-tool overlay. A full rebuild (replace) makes the draft
-      // vanish the moment the durable final arrives and keeps a reload free of
-      // duplicates: there is never a second message or a second tool result.
-      function buildHostEntries(snapshot) {
+      // Reuse the native transcript projection for the local user echo.
+      function buildHostEntries(snapshot, pending) {
         var entries = [];
-        var sequence = 0, turn = 0, step = 0, reasoning = '', stepOpen = false, toolId;
+        var sequence = 0, turn = 0, step = 0, reasoning = '', stepOpen = false, turnOpen = false, toolId;
+        var eventTime = 0;
         function appendType(type, data, surface) {
           var seq = sequence++;
-          entries.push({ type: 'event', event: Object.assign({ seq: seq, time: 1700000000 + seq, type: type, data: data }, surface ? { surfaceOp: 'append' } : {}) });
+          entries.push({ type: 'event', event: Object.assign({ seq: seq, time: eventTime, type: type, data: data }, surface ? { surfaceOp: 'append' } : {}) });
         }
         function boundary() { return { turn: turn, step: step }; }
         function text(value) { return { type: 'text', text: value }; }
@@ -644,10 +869,20 @@ window.__ModuleLoader__.load({
               source: { kind: 'model', provider: 'rovewire', model: 'remote' }, content: parts }, stream: [],
           }), true);
         }
-        (snapshot.rows || []).forEach(function (row) {
+        function endTurn(status) {
+          if (!turnOpen) return;
+          if (stepOpen) { appendType('step/end', boundary()); stepOpen = false; }
+          appendType('turn/end', { turn: turn, reason: { kind: status === 'completed' ? 'completed' : 'interrupted' } });
+          turnOpen = false;
+        }
+        var rows = snapshot.rows || [];
+        if (pending) rows = rows.concat(Object.assign({ kind: 'user' }, pending));
+        rows.forEach(function (row) {
+          if (Number.isSafeInteger(row.occurredAt)) eventTime = row.occurredAt * 1000;
           switch (row.kind) {
             case 'user':
-              turn += 1; step = 0; toolId = undefined; reasoning = '';
+              endTurn('completed');
+              turn += 1; step = 0; toolId = undefined; reasoning = ''; turnOpen = true;
               appendType('turn/start', { turn: turn });
               appendType('user/message', { id: sessionId + '/user/' + turn, role: 'user', source: { kind: 'user' }, content: [text(row.text)] }, true);
               break;
@@ -655,7 +890,7 @@ window.__ModuleLoader__.load({
               reasoning += row.text;
               break;
             case 'step':
-              if (row.status === 'running') { step += 1; stepOpen = true; appendType('step/start', boundary()); }
+              if (row.status === 'running' || row.status === 'started') { step += 1; stepOpen = true; appendType('step/start', boundary()); }
               else if (stepOpen) { appendType('step/end', boundary()); stepOpen = false; }
               break;
             case 'tool':
@@ -683,23 +918,31 @@ window.__ModuleLoader__.load({
               break;
             case 'task':
               if (['completed', 'failed', 'cancelled', 'outcome_unknown'].indexOf(row.status) >= 0) {
-                appendType('turn/end', { turn: turn, reason: { kind: row.status === 'completed' ? 'completed' : 'interrupted' } });
+                endTurn(row.status);
               }
               break;
           }
         });
-        // The durable transcript renders durable rows only. Transient drafts and
-        // running tool rows are shown by the live strip in RemoteMain, so a
-        // reload never duplicates a draft, a tool result, or a final.
+        if (!snapshot.running && !pending) endTurn('completed');
         return entries;
       }
 
       function projectHost(snapshot) {
-        eventSource.replace(buildHostEntries(snapshot), false);
-        update({ running: busy || snapshot.running === true, lastAgentError: null });
-        // Surface the ephemeral overlay (draft text + running tool rows) to the
-        // main pane through the store, since the durable transcript stays
-        // durable-only and must not repeat these transient rows.
+        if (disposed || snapshot.confirmedCursor < hostSnapshot.confirmedCursor) return;
+        // Wait for the receipt to identify any durable replacement for the echo.
+        if (snapshot !== hostSnapshot && optimistic && !optimistic.taskId) return;
+        hostSnapshot = snapshot;
+        if (optimistic && optimistic.taskId && snapshot.rows.some(function (row) {
+          return row.kind === 'user' && row.taskId === optimistic.taskId;
+        })) optimistic = undefined;
+        if (renderedHostCursor !== snapshot.confirmedCursor || renderedEcho !== optimistic
+            || renderedHostRunning !== snapshot.running) {
+          eventSource.replace(buildHostEntries(snapshot, optimistic), false);
+          renderedHostCursor = snapshot.confirmedCursor;
+          renderedHostRunning = snapshot.running;
+          renderedEcho = optimistic;
+        }
+        update({ running: busy || !!admittedRequest || snapshot.running === true, lastAgentError: null });
         if (storeUpdate) storeUpdate({
           hostDraft: snapshot.drafts || [],
           hostRunningTools: snapshot.runningTools || [],
@@ -732,22 +975,36 @@ window.__ModuleLoader__.load({
         if (hostSyncing) { hostWatch = setTimeout(followHost, 200); return; }
         if (followFailures.host >= FOLLOW_LIMIT) { update({ lastAgentError: '同步已暂停，请手动刷新或重新打开会话' }); return; }
         hostSyncing = true;
-        action('sync', { sessionId: serverId }).then(function (result) {
-          hostSyncing = false;
+        action('sync', { sessionId: serverId }).then(async function (result) {
           if (disposed) return;
           if (result.status !== 'ok') throw Object.assign(new Error(result.message), { code: result.code });
           followFailures.host = 0;
           project(result.view);
-          // Live tail only while the host reports running; idle stops.
-          if (result.view && result.view.running) hostWatch = setTimeout(followHost, 400);
+          if (admittedRequest && !result.view.running) {
+            try {
+              var receipt = await sender.check(admittedRequest);
+              if (disposed) return;
+              if (receipt.settled) {
+                admittedRequest = undefined;
+                discardOptimistic();
+              }
+              if (receipt.view) project(receipt.view);
+            } catch (error) {
+              if (disposed) return;
+              admittedRequest = undefined;
+              discardOptimistic();
+              update({ remoteSubmissionError: error.message });
+            }
+            refreshSubmissions();
+          }
+          if (busy || admittedRequest || hostSnapshot.running) hostWatch = setTimeout(followHost, 250);
         }).catch(function (error) {
-          hostSyncing = false;
           if (disposed) return;
           if (isAccessFailure(error)) { loseAccess(error); return; }
           followFailures.host += 1;
           update({ lastAgentError: error.message });
           if (followFailures.host < FOLLOW_LIMIT) hostWatch = setTimeout(followHost, 1500);
-        });
+        }).finally(function () { hostSyncing = false; });
       }
 
       function followDsh() {
@@ -802,30 +1059,77 @@ window.__ModuleLoader__.load({
         projections: { faceOf: function (name) { return empty; } },
         beginSubmission: function (input) {
           var requestId = crypto.randomUUID();
-          submission = { input: input, requestId: requestId };
-          return { requestId: requestId, abandon: function () { if (submission && submission.requestId === requestId) submission = undefined; } };
+          if (!isHostBinding || (!busy && !submission && !sessionState.getSnapshot().running)) {
+            submission = { input: input, requestId: requestId };
+            if (isHostBinding) reservationTimer = setTimeout(function () {
+              if (submission && submission.requestId === requestId) {
+                submission = undefined;
+                update({ remoteSubmissionError: '附件准备超时，请重试' });
+                input.onRetire && input.onRetire({ reason: 'failed' });
+              }
+            }, 60000);
+          }
+          return { requestId: requestId, abandon: function () {
+            if (submission && submission.requestId === requestId) {
+              clearTimeout(reservationTimer);
+              submission = undefined;
+            }
+          } };
         },
         prompt: function (content, mode, signal, requestId) {
-          if (busy || sessionState.getSnapshot().running || (signal && signal.aborted)) return Promise.resolve(unsupported());
-          if (content.some(function (part) { return part.type !== 'text'; })) return Promise.resolve(unsupported());
+          if (busy || sessionState.getSnapshot().running || (isHostBinding && requestId && (!submission || submission.requestId !== requestId))) {
+            return Promise.resolve({ ok: false, error: { code: 'rovewire/busy', message: '当前发送尚未完成，请稍后重试', details: {} } });
+          }
+          var parts = content.filter(function (part) { return part.type !== 'text'; });
+          if (parts.length && (!isHostBinding || !sender)) return Promise.resolve(unsupported());
+          clearTimeout(reservationTimer);
           var pending = submission && submission.requestId === requestId ? submission : undefined;
           submission = undefined;
           busy = true;
           update({ running: true, promptAttempted: true, lastAgentError: null, remoteSubmissionError: null });
-          return sendPrompt(content.map(function (part) { return part.text; }).join('\n'))
+          var prompt = content.filter(function (part) { return part.type === 'text'; }).map(function (part) { return part.text; }).join('\n');
+          var id = beginHostSend(prompt, pending && pending.requestId);
+          var prepare = Promise.resolve(undefined);
+          if (parts.length) {
+            activeUpload = new AbortController();
+            var upload = activeUpload;
+            var uploadSignal = upload.signal;
+            var deadline = AbortSignal.timeout(60000);
+            var abortUpload = function () { upload.abort(); };
+            deadline.addEventListener('abort', abortUpload, { once: true });
+            if (signal) {
+              if (signal.aborted) abortUpload();
+              else signal.addEventListener('abort', abortUpload, { once: true });
+            }
+            prepare = uploadAttachments(parts, uploadSignal).catch(function (error) {
+              throw new Error(uploadSignal.aborted ? '附件上传超时或已取消，请重试' : '附件上传失败：' + error.message);
+            }).finally(function () {
+              deadline.removeEventListener('abort', abortUpload);
+              if (signal) signal.removeEventListener('abort', abortUpload);
+            });
+          } else if (signal && signal.aborted) {
+            prepare = Promise.reject(new Error('发送已取消'));
+          }
+          return prepare.then(function (refs) {
+            activeUpload = undefined;
+            if (disposed || (signal && signal.aborted)) throw new Error('远端发送已取消');
+            return sendPrompt(prompt || (refs ? 'Please review the attached files.' : ''), id, refs);
+          })
             .then(function (result) {
               if (result.status !== 'ok') throw Object.assign(new Error(result.message || 'Remote submission failed'), { code: result.code });
               busy = false;
-              if (result.view) project(result.view);
-              kickHost();
+              applySubmitResult(result, id);
+              parts.forEach(function (part) { if (part.type === 'file') stagedFiles.delete(part.receiptId); });
               if (pending) { pending.input.onAccept && pending.input.onAccept(); pending.input.onRetire && pending.input.onRetire({ reason: 'observed', attachments: [] }); }
               return { ok: true, value: { accepted: true } };
             }).catch(function (error) {
+              activeUpload = undefined;
               var message = error.code ? error.message + ' (' + error.code + ')' : error.message;
-              update({ running: false, remoteSubmissionError: message });
+              busy = false;
+              discardOptimistic();
+              update({ running: isHostBinding && hostSnapshot.running, remoteSubmissionError: message });
               kickHost();
               if (pending && pending.input.onRetire) pending.input.onRetire({ reason: 'failed' });
-              busy = false;
               return { ok: false, error: { code: 'rovewire/failed', message: error.message, details: {} } };
             }).finally(refreshSubmissions);
         },
@@ -834,18 +1138,19 @@ window.__ModuleLoader__.load({
         loadThrough: function () { return Promise.resolve(); }, consumeOlder: function () { return false; },
         submit: function (prompt) {
           if (!prompt || !prompt.trim()) return Promise.reject(new Error('Enter an instruction'));
-          if (busy) return Promise.reject(new Error('The previous turn must be resolved first'));
+          if (busy || (isHostBinding && (submission || sessionState.getSnapshot().running))) return Promise.reject(new Error('The previous turn must be resolved first'));
           busy = true;
           update({ running: true, remoteSubmissionError: null });
-          return sendPrompt(prompt).then(function (result) {
+          var id = beginHostSend(prompt);
+          return sendPrompt(prompt, id).then(function (result) {
             if (result.status !== 'ok') throw Object.assign(new Error(result.message || 'Remote submission failed'), { code: result.code });
             busy = false;
-            if (result.view) project(result.view);
-            kickHost();
+            applySubmitResult(result, id);
             return result;
           }).catch(function (error) {
             busy = false;
-            update({ running: false, remoteSubmissionError: error.message });
+            discardOptimistic();
+            update({ running: isHostBinding && hostSnapshot.running, remoteSubmissionError: error.message });
             kickHost();
             throw error;
           }).finally(refreshSubmissions);
@@ -857,6 +1162,10 @@ window.__ModuleLoader__.load({
       function release() {
         if (disposed) return;
         disposed = true;
+        activeUpload && activeUpload.abort();
+        clearTimeout(reservationTimer);
+        if (piFileStagers.get(sessionId) === stageFile) piFileStagers.delete(sessionId);
+        stagedFiles.clear();
         clearTimeout(dshWatch);
         clearTimeout(hostWatch);
         try { remove(); } catch (error) { console.error('[rovewire] binding release failed:', error); }
@@ -868,8 +1177,8 @@ window.__ModuleLoader__.load({
       return {
         sessionId: sessionId, serverId: serverId, binding: binding, session: session,
         ready: Promise.resolve(binding), release: release, expandTool: expandTool, project: project,
-        submit: session.submit, retrySubmission: sender ? retrySubmission : undefined,
-        get canSubmit() { return !sessionState.getSnapshot().running; },
+        submit: session.submit, isHostBinding: isHostBinding, retrySubmission: sender ? retrySubmission : undefined,
+        get canSubmit() { return !busy && !sessionState.getSnapshot().running; },
       };
     }
 
@@ -1059,7 +1368,7 @@ window.__ModuleLoader__.load({
         onMouseLeave: function (event) { if (!active) event.currentTarget.style.background = 'transparent'; } },
         h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, props.session.title || '未命名远端会话'),
         props.session.pending ? h('span', { title: '远端正在执行', style: { width: 6, height: 6, borderRadius: 3, background: 'var(--dsw-alias-state-business-primary)' } }) : null,
-        h('span', { style: tokenStyle({ fontSize: 12, color: 'var(--dsw-alias-label-caption)' }) }, '#' + String(props.session.confirmedCursor)));
+        h('span', { style: tokenStyle({ fontSize: 12, color: 'var(--dsw-alias-label-caption)' }) }, props.session.confirmedCursor === undefined ? String(props.session.messageCount) + ' 条' : '#' + String(props.session.confirmedCursor)));
     }
 
     function NewSessionForm(props) {
@@ -1319,17 +1628,17 @@ window.__ModuleLoader__.load({
         borderLeft: '0.5px solid var(--dsw-alias-border-l3)',
       } }, h(RemotePanel, { embedded: true }));
       if (!binding) {
-        return h('div', { style: { display: 'flex', height: '100%', minWidth: 0, background: 'var(--dsw-alias-bg-base)' } },
+        return h('div', { style: { display: 'flex', height: '100%', minHeight: 0, minWidth: 0, overflow: 'hidden', background: 'var(--dsw-alias-bg-base)' } },
           h('div', { style: tokenStyle({ flex: 1, padding: 24, color: 'var(--dsw-alias-label-tertiary)' }) },
             '从右侧 Rovewire 面板选择一个远端会话。'),
           management);
       }
       var summary = snapshot.sessions.filter(function (row) { return row.sessionId === snapshot.activeSessionId; })[0];
       var title = summary ? summary.title : '远端会话';
-      return h('div', { style: { display: 'flex', height: '100%', minWidth: 0, background: 'var(--dsw-alias-bg-base)' } },
+      return h('div', { style: { display: 'flex', height: '100%', minHeight: 0, minWidth: 0, overflow: 'hidden', background: 'var(--dsw-alias-bg-base)' } },
         h('div', { style: { display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, minHeight: 0 } },
           h('header', { 'data-window-drag': '', style: { display: 'flex', alignItems: 'center', gap: 10,
-            minHeight: 76, padding: '10px 20px 0 20px', borderBottom: '0.5px solid var(--dsw-alias-border-l3)', boxSizing: 'border-box' } },
+            minHeight: 76, flexShrink: 0, padding: '10px 20px 0 20px', borderBottom: '0.5px solid var(--dsw-alias-border-l3)', boxSizing: 'border-box' } },
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 } },
               h('span', { style: tokenStyle({ fontWeight: 500, fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }) }, title),
               h('span', { title: 'This conversation is a replica of a remote Session', style: tokenStyle({
@@ -1340,14 +1649,14 @@ window.__ModuleLoader__.load({
           h(RemoteSubmissionNotice, { binding: binding }),
           snapshot.hostSessions && ((snapshot.hostDraft && snapshot.hostDraft.length) || (snapshot.hostRunningTools && snapshot.hostRunningTools.length))
             ? h('div', { 'data-host-live': '', style: tokenStyle({ display: 'flex', flexDirection: 'column', gap: 4,
-                padding: '8px 20px', borderBottom: '0.5px solid var(--dsw-alias-border-l3)',
+                padding: '8px 20px', flexShrink: 0, maxHeight: '25%', overflowY: 'auto', borderBottom: '0.5px solid var(--dsw-alias-border-l3)',
                 background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-secondary)', fontSize: 13 }) },
-                (snapshot.hostDraft || []).map(function (draft, i) {
-                  return h('div', { key: 'draft' + i, 'data-host-draft': '', 'data-attempt': draft.attemptId,
-                    style: tokenStyle({ whiteSpace: 'pre-wrap' }) }, draft.text);
+                (snapshot.hostDraft || []).map(function (draft) {
+                  return h('div', { key: draft.attemptId + '/' + draft.kind, 'data-host-draft': '', 'data-attempt': draft.attemptId, 'data-kind': draft.kind,
+                    style: tokenStyle({ whiteSpace: 'pre-wrap' }) }, draft.kind === 'reasoning' ? '思考：' + draft.text : draft.text);
                 }),
-                (snapshot.hostRunningTools || []).map(function (tool, i) {
-                  return h('div', { key: 'tool' + i, 'data-host-running-tool': '', 'data-status': tool.status || 'running',
+                (snapshot.hostRunningTools || []).map(function (tool) {
+                  return h('div', { key: tool.attemptId + '/' + tool.toolCallId, 'data-host-running-tool': '', 'data-status': tool.status || 'running',
                     'data-tool-call-id': tool.toolCallId, style: tokenStyle({ display: 'flex', alignItems: 'center', gap: 6 }) },
                     h('span', { style: tokenStyle({ display: 'inline-block', width: 8, height: 8, borderRadius: 4,
                       background: 'var(--dsw-alias-state-business-primary)' }) }),
@@ -1374,7 +1683,7 @@ window.__ModuleLoader__.load({
         return h('div', { key: entry.requestId, style: { display: 'flex', alignItems: 'center', gap: 8 } },
           h('span', { title: entry.prompt, style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, entry.prompt),
           h('button', { type: 'button', disabled: state.retryingDshSubmission === true,
-            onClick: function () { void binding.retrySubmission(entry.requestId); } }, '重试待确认提交'));
+            onClick: function () { void binding.retrySubmission(entry.requestId); } }, binding.isHostBinding ? '恢复 Pi 提交' : '重试待确认提交'));
       }));
     }
 
@@ -1406,7 +1715,7 @@ window.__ModuleLoader__.load({
         }
       });
       return h('div', { ref: seatFrame, 'data-rovewire-native-chat': '', style: { display: 'flex', flexDirection: 'column', minHeight: 0, height: '100%', overflow: 'hidden' } },
-        h('style', {}, '[data-rovewire-native-chat] [data-composer-card] button[aria-haspopup="menu"][aria-busy] { display: none !important; }'),
+        h('style', {}, '[data-rovewire-native-chat] [data-composer-card] button[class*="_trigger"][aria-haspopup="menu"][aria-busy] { display: none !important; }'),
         h('style', { 'data-rovewire-native-seat': '' }, nativeSeatCss),
         props.renderFactorySlot('conversation.content', { variant: 'main', phase: 'active', hero: false }, {
           slots: { views: function (localProps) { return localProps.renderSlot('conversation.session', { view: 'chat' }); } },
@@ -1418,7 +1727,7 @@ window.__ModuleLoader__.load({
     var sessionBindingAdapter = null;
 
     return {
-      inject: ['slots', 'sessions', 'sidebarRightTabs', 'sidebarRight', 'layout', 'uiWorkspace', 'uiSession'],
+      inject: ['slots', 'sessions', 'sidebarRightTabs', 'sidebarRight', 'layout', 'uiWorkspace', 'uiSession', 'inputTriggers'],
       apply: function (ctx) {
         ctxRef = ctx;
         sessionBindingAdapter = installSessionBindingAdapter(ctx);
@@ -1429,6 +1738,16 @@ window.__ModuleLoader__.load({
           return;
         }
         store = createRemoteStore(ctx);
+        var inputTriggers = ctx.get('inputTriggers');
+        if (inputTriggers) {
+          ctx.effect(function () {
+            var dispose = registerPiInputSources(inputTriggers, function () { return store.binding; });
+            return function () { dispose.forEach(function (release) { release(); }); };
+          });
+        }
+        ctx.inject(['fileUpload'], function (scope) {
+          scope.effect(function () { return installPiFileStaging(scope); }, 'rovewire: Pi draft file staging');
+        });
         ctx.effect(function () {
           return function () { try { store.dispose(); } catch (error) { console.error('[rovewire] dispose failed:', error); } };
         }, 'rovewire: remote store');

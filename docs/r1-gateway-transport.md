@@ -80,8 +80,13 @@ database after restart.
 
 ### Native Iroh bridge
 
-`native/owned-gateway/build.sh` stages the pinned upstream source
-(`a5d2853`) inside `.test-dist` and builds three Linux/WSL executables there.
+`native/owned-gateway/build.sh` fetches Rovewire's `main` branch, prints the
+resolved commit, and builds three Linux/WSL executables in
+`.test-dist/rust-gateway-target`. Set `ROVEWIRE_OWNED_BRANCH` for another
+branch or `ROVEWIRE_OWNED_REVISION` for an exact commit. Set
+`ROVEWIRE_OWNED_UPSTREAM` to build a local Rovewire checkout. A local checkout
+uses its `HEAD` unless a branch or revision is specified.
+`CARGO_TARGET_DIR` can override the default build output.
 
 - `rovewire-gateway-bridge` exposes the existing stdio contract to TypeScript.
   It starts the selected Gateway executable with `CONFIG --owned`, reads the
@@ -104,7 +109,7 @@ processes use separate stdin/stdout pipes. Gateway stdout carries readiness
 only, and Gateway stdin carries the shutdown EOF.
 
 For a disposable loopback configuration, run the following from the plugin
-worktree in WSL. The optional build argument is the upstream checkout path.
+worktree in WSL.
 
 ```sh
 bash native/owned-gateway/build.sh
@@ -342,3 +347,16 @@ build and environment flag above.
 For Android packaging, the archive must be built with Linux npm (WSL
 included) so the packaged probe keeps mode 0755; a Windows `npm pack` output
 is not a deliverable.
+## Pi composer attachment uploads
+
+The remote Pi composer stages file receipts in its browser binding and accepts
+DSH inline image parts. At submission it uploads attachment chunks through the
+Gateway and waits for the final verified acknowledgement before sending the
+prompt and manifest. The submission barrier also covers subsequent composer
+prompts and steering attempts. A 60-second upload deadline, cancellation or
+an upload error releases it and leaves the draft available for retry.
+
+A transient chunk failure retries the same bytes and offset up to twice.
+Persisted pending submissions contain the prompt and attachment references.
+After a lost submit reply, recovery checks the original Gateway receipt
+before retrying the same request ID and manifest.

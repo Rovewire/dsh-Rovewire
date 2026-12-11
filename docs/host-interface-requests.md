@@ -123,3 +123,15 @@ title, updated time) and an explicit profile-update operation, or document
 that a permission change requires a new Session. Until then, cross-device
 session discovery, workspace group chats, and generic-agent collaboration
 remain extension seams on `SessionCatalog` and `RemoteUiBridge`.
+
+## 5. Remote slash, `@`, and attachment input
+
+The DSH plugin implements host-backed slash commands and file/session reference
+candidates using the composer input-trigger extensions. The plugin uploads
+files through the Gateway attachment channel before submitting their verified
+references. The pending user message and live thinking, text, and tool state are
+rendered by the plugin's host Session view.
+
+See [interactive Pi Sessions](https://github.com/Rovewire/Rovewire/blob/main/docs/design/dsh2pi-interaction-and-streaming.md)
+for the wire contract and [real-chain acceptance](dsh2pi-real-chain-acceptance.md)
+for verification scope.

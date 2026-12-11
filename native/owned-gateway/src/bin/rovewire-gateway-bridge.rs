@@ -60,6 +60,7 @@ fn prepare_loopback(state: &Path, workspace: &str) -> Result<()> {
             &config,
             &json!({
                 "allowed_peers": [id],
+                "secret_key": SecretKey::generate(),
                 "bind_addr": "127.0.0.1:0",
                 "database": state.join("core.sqlite"),
                 "workspaces": [{ "id": workspace, "root": root, "peers": [id] }],
