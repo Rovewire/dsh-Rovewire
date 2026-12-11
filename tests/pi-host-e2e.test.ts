@@ -187,7 +187,9 @@ async function startMock(): Promise<{ baseUrl: string; requests: () => number; c
       res.end();
     };
     if (text.includes('E2E_TOOL') && !hasTool(parsed)) {
-      res.write(sse(chunk({ role: 'assistant', content: 'Draft: reading ' })));
+      res.write(sse(chunk({ role: 'assistant', reasoning_content: 'Planning the inspection.' })));
+      await delay(300);
+      res.write(sse(chunk({ content: 'Draft: reading ' })));
       await delay(300);
       res.write(sse(chunk({ content: 'the workspace. ' })));
       await delay(1600);
@@ -532,7 +534,7 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
       { code: 'session_busy' },
     );
 
-    const seen = { text: false, tool: false };
+    const seen = { text: false, thinking: false, tool: false };
     const liveTexts: string[] = [];
     const deadline = Date.now() + 120_000;
     let outcome = await conversation.recoverTurn(requestId);
@@ -542,6 +544,8 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
       const hasFinal = view.durable.rows.some((row) => row.kind === 'agent' && row.text.includes('Final answer'));
       if (!hasFinal) {
         seen.text ||= view.drafts.some((draft) => draft.kind === 'agent' && draft.attemptId === receipt.attempt_id);
+        seen.thinking ||= view.drafts.some((draft) => draft.kind === 'reasoning'
+          && draft.attemptId === receipt.attempt_id && draft.text.includes('Planning the inspection.'));
         seen.tool ||= view.runningTools.some((tool) => tool.attemptId === receipt.attempt_id);
       }
       liveTexts.push(...view.drafts.map((draft) => draft.text), ...view.runningTools.map((tool) => tool.summary));
@@ -551,8 +555,9 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
     assert.equal(outcome?.state, 'completed');
     assert.equal(outcome?.task_id, receipt.task_id);
     assert.equal(seen.text, true, 'the same stdio link renders text before durable settlement');
+    assert.equal(seen.thinking, true, 'the same stdio link renders thinking without an opt-in');
     assert.equal(seen.tool, true, 'the same stdio link renders a tool before durable settlement');
-    t.diagnostic('4) early receipt, idempotent replay, live draft and live tool on the same stdio link');
+    t.diagnostic('4) early receipt, idempotent replay, live thinking, draft and tool on the same stdio link');
 
     await conversation.refresh();
     const settledView = await conversation.read();
@@ -592,8 +597,8 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
         'credential/private path leaked into history/live/detail: ' + secret.slice(0, 10) + '…');
     }
     assert.equal(settledView.durable.rows.some((r) => r.kind === 'reasoning'), false,
-      'private reasoning must not be published');
-    t.diagnostic('6b) no credential, private path, or reasoning in history/live/detail');
+      'transient thinking stays out of the default durable projection');
+    t.diagnostic('6b) no credential or private path in history/live/detail; thinking was transient');
 
     // ---- reconnect after settlement: no duplicate final/tool
     const beforeReconnect = (await conversation.read()).durable;
