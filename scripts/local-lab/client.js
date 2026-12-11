@@ -66,7 +66,9 @@ window.__ModuleLoader__.load({
         async function dispatch(saved, key, requestId, prompt, recover) {
           var result;
           try {
-            result = await send(recover ? 'recoverTurn' : 'submit', { sessionId: sessionId, submissionScope: scope, requestId: requestId, prompt: prompt });
+            var body = { sessionId: sessionId, submissionScope: scope, requestId: requestId, prompt: prompt };
+            result = await send(recover ? 'recoverTurn' : 'submit', body);
+            if (recover && result.receiptMissing === true) result = await send('submit', body);
           } catch (error) {
             throw new Error((host ? 'Remote outcome is unknown. Check the saved submission. ' : 'Remote outcome is unknown. Retry the saved submission. ') + error.message);
           }
@@ -98,10 +100,10 @@ window.__ModuleLoader__.load({
             }
             return records;
           },
-          submit: async function (prompt) {
+          submit: async function (prompt, requestId) {
             var saved = storage();
             if (host && this.pending().length > 0) throw new Error('Check the pending Pi turn before sending again.');
-            var id = crypto.randomUUID();
+            var id = requestId || crypto.randomUUID();
             var key = prefix + id;
             // Store each intent under its own ID before issuing any request.
             saved.setItem(key, prompt);
@@ -517,8 +519,8 @@ window.__ModuleLoader__.load({
       var hostWatch;
       var hostSyncing = false;
 
-      function sendPrompt(prompt) {
-        return sender ? sender.submit(prompt) : action('submit', { sessionId: serverId, prompt: prompt });
+      function sendPrompt(prompt, requestId) {
+        return sender ? sender.submit(prompt, requestId) : action('submit', { sessionId: serverId, prompt: prompt });
       }
 
       function update(delta) { sessionState.set(Object.assign({}, sessionState.getSnapshot(), delta)); }
@@ -540,7 +542,8 @@ window.__ModuleLoader__.load({
           var result = await sender.retry(id);
           if (result.view) project(result.view);
           if (isHostBinding) {
-            update({ remoteSubmissionError: result.turnState ? 'Pi turn status: ' + result.turnState : null });
+            update({ remoteSubmissionError: null });
+            kickHost();
           }
         } catch (error) {
           update({ dshRetryError: error.message });
@@ -640,10 +643,11 @@ window.__ModuleLoader__.load({
       // duplicates: there is never a second message or a second tool result.
       function buildHostEntries(snapshot) {
         var entries = [];
-        var sequence = 0, turn = 0, step = 0, reasoning = '', stepOpen = false, toolId;
+        var sequence = 0, turn = 0, step = 0, reasoning = '', stepOpen = false, turnOpen = false, toolId;
+        var eventTime = 0;
         function appendType(type, data, surface) {
           var seq = sequence++;
-          entries.push({ type: 'event', event: Object.assign({ seq: seq, time: 1700000000 + seq, type: type, data: data }, surface ? { surfaceOp: 'append' } : {}) });
+          entries.push({ type: 'event', event: Object.assign({ seq: seq, time: eventTime, type: type, data: data }, surface ? { surfaceOp: 'append' } : {}) });
         }
         function boundary() { return { turn: turn, step: step }; }
         function text(value) { return { type: 'text', text: value }; }
@@ -654,10 +658,18 @@ window.__ModuleLoader__.load({
               source: { kind: 'model', provider: 'rovewire', model: 'remote' }, content: parts }, stream: [],
           }), true);
         }
+        function endTurn(status) {
+          if (!turnOpen) return;
+          if (stepOpen) { appendType('step/end', boundary()); stepOpen = false; }
+          appendType('turn/end', { turn: turn, reason: { kind: status === 'completed' ? 'completed' : 'interrupted' } });
+          turnOpen = false;
+        }
         (snapshot.rows || []).forEach(function (row) {
+          if (Number.isSafeInteger(row.occurredAt)) eventTime = row.occurredAt * 1000;
           switch (row.kind) {
             case 'user':
-              turn += 1; step = 0; toolId = undefined; reasoning = '';
+              endTurn('completed');
+              turn += 1; step = 0; toolId = undefined; reasoning = ''; turnOpen = true;
               appendType('turn/start', { turn: turn });
               appendType('user/message', { id: sessionId + '/user/' + turn, role: 'user', source: { kind: 'user' }, content: [text(row.text)] }, true);
               break;
@@ -665,7 +677,7 @@ window.__ModuleLoader__.load({
               reasoning += row.text;
               break;
             case 'step':
-              if (row.status === 'running') { step += 1; stepOpen = true; appendType('step/start', boundary()); }
+              if (row.status === 'running' || row.status === 'started') { step += 1; stepOpen = true; appendType('step/start', boundary()); }
               else if (stepOpen) { appendType('step/end', boundary()); stepOpen = false; }
               break;
             case 'tool':
@@ -693,11 +705,12 @@ window.__ModuleLoader__.load({
               break;
             case 'task':
               if (['completed', 'failed', 'cancelled', 'outcome_unknown'].indexOf(row.status) >= 0) {
-                appendType('turn/end', { turn: turn, reason: { kind: row.status === 'completed' ? 'completed' : 'interrupted' } });
+                endTurn(row.status);
               }
               break;
           }
         });
+        if (!snapshot.running) endTurn('completed');
         // The durable transcript renders durable rows only. Transient drafts and
         // running tool rows are shown by the live strip in RemoteMain, so a
         // reload never duplicates a draft, a tool result, or a final.
@@ -822,7 +835,7 @@ window.__ModuleLoader__.load({
           submission = undefined;
           busy = true;
           update({ running: true, promptAttempted: true, lastAgentError: null, remoteSubmissionError: null });
-          return sendPrompt(content.map(function (part) { return part.text; }).join('\n'))
+          return sendPrompt(content.map(function (part) { return part.text; }).join('\n'), pending && pending.requestId)
             .then(function (result) {
               if (result.status !== 'ok') throw Object.assign(new Error(result.message || 'Remote submission failed'), { code: result.code });
               busy = false;
@@ -1069,7 +1082,7 @@ window.__ModuleLoader__.load({
         onMouseLeave: function (event) { if (!active) event.currentTarget.style.background = 'transparent'; } },
         h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, props.session.title || '未命名远端会话'),
         props.session.pending ? h('span', { title: '远端正在执行', style: { width: 6, height: 6, borderRadius: 3, background: 'var(--dsw-alias-state-business-primary)' } }) : null,
-        h('span', { style: tokenStyle({ fontSize: 12, color: 'var(--dsw-alias-label-caption)' }) }, '#' + String(props.session.confirmedCursor)));
+        h('span', { style: tokenStyle({ fontSize: 12, color: 'var(--dsw-alias-label-caption)' }) }, props.session.confirmedCursor === undefined ? String(props.session.messageCount) + ' 条' : '#' + String(props.session.confirmedCursor)));
     }
 
     function NewSessionForm(props) {
@@ -1329,17 +1342,17 @@ window.__ModuleLoader__.load({
         borderLeft: '0.5px solid var(--dsw-alias-border-l3)',
       } }, h(RemotePanel, { embedded: true }));
       if (!binding) {
-        return h('div', { style: { display: 'flex', height: '100%', minWidth: 0, background: 'var(--dsw-alias-bg-base)' } },
+        return h('div', { style: { display: 'flex', height: '100%', minHeight: 0, minWidth: 0, overflow: 'hidden', background: 'var(--dsw-alias-bg-base)' } },
           h('div', { style: tokenStyle({ flex: 1, padding: 24, color: 'var(--dsw-alias-label-tertiary)' }) },
             '从右侧 Rovewire 面板选择一个远端会话。'),
           management);
       }
       var summary = snapshot.sessions.filter(function (row) { return row.sessionId === snapshot.activeSessionId; })[0];
       var title = summary ? summary.title : '远端会话';
-      return h('div', { style: { display: 'flex', height: '100%', minWidth: 0, background: 'var(--dsw-alias-bg-base)' } },
+      return h('div', { style: { display: 'flex', height: '100%', minHeight: 0, minWidth: 0, overflow: 'hidden', background: 'var(--dsw-alias-bg-base)' } },
         h('div', { style: { display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, minHeight: 0 } },
           h('header', { 'data-window-drag': '', style: { display: 'flex', alignItems: 'center', gap: 10,
-            minHeight: 76, padding: '10px 20px 0 20px', borderBottom: '0.5px solid var(--dsw-alias-border-l3)', boxSizing: 'border-box' } },
+            minHeight: 76, flexShrink: 0, padding: '10px 20px 0 20px', borderBottom: '0.5px solid var(--dsw-alias-border-l3)', boxSizing: 'border-box' } },
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 } },
               h('span', { style: tokenStyle({ fontWeight: 500, fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }) }, title),
               h('span', { title: 'This conversation is a replica of a remote Session', style: tokenStyle({
@@ -1350,7 +1363,7 @@ window.__ModuleLoader__.load({
           h(RemoteSubmissionNotice, { binding: binding }),
           snapshot.hostSessions && ((snapshot.hostDraft && snapshot.hostDraft.length) || (snapshot.hostRunningTools && snapshot.hostRunningTools.length))
             ? h('div', { 'data-host-live': '', style: tokenStyle({ display: 'flex', flexDirection: 'column', gap: 4,
-                padding: '8px 20px', borderBottom: '0.5px solid var(--dsw-alias-border-l3)',
+                padding: '8px 20px', flexShrink: 0, maxHeight: '25%', overflowY: 'auto', borderBottom: '0.5px solid var(--dsw-alias-border-l3)',
                 background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-secondary)', fontSize: 13 }) },
                 (snapshot.hostDraft || []).map(function (draft, i) {
                   return h('div', { key: 'draft' + i, 'data-host-draft': '', 'data-attempt': draft.attemptId,
@@ -1384,7 +1397,7 @@ window.__ModuleLoader__.load({
         return h('div', { key: entry.requestId, style: { display: 'flex', alignItems: 'center', gap: 8 } },
           h('span', { title: entry.prompt, style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, entry.prompt),
           h('button', { type: 'button', disabled: state.retryingDshSubmission === true,
-            onClick: function () { void binding.retrySubmission(entry.requestId); } }, binding.isHostBinding ? '查询 Pi 提交状态' : '重试待确认提交'));
+            onClick: function () { void binding.retrySubmission(entry.requestId); } }, binding.isHostBinding ? '恢复 Pi 提交' : '重试待确认提交'));
       }));
     }
 
@@ -1416,7 +1429,7 @@ window.__ModuleLoader__.load({
         }
       });
       return h('div', { ref: seatFrame, 'data-rovewire-native-chat': '', style: { display: 'flex', flexDirection: 'column', minHeight: 0, height: '100%', overflow: 'hidden' } },
-        h('style', {}, '[data-rovewire-native-chat] [data-composer-card] button[aria-haspopup="menu"][aria-busy] { display: none !important; }'),
+        h('style', {}, '[data-rovewire-native-chat] [data-composer-card] button[class*="_trigger"][aria-haspopup="menu"][aria-busy] { display: none !important; }'),
         h('style', { 'data-rovewire-native-seat': '' }, nativeSeatCss),
         props.renderFactorySlot('conversation.content', { variant: 'main', phase: 'active', hero: false }, {
           slots: { views: function (localProps) { return localProps.renderSlot('conversation.session', { view: 'chat' }); } },

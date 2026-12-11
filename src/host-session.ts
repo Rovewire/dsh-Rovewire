@@ -213,7 +213,6 @@ export class HostConversation {
   readonly #tools = new Map<string, HostRunningTool>();
   readonly #settledAttempts = new Set<string>();
   readonly #durableToolCalls = new Set<string>();
-  readonly #durableToolAttempts = new Set<string>();
   #afterLiveCheckpoint: string | undefined;
   #liveSupported: boolean;
   #pending: { requestId: string } | undefined;
@@ -259,12 +258,13 @@ export class HostConversation {
    * the saved cursor with `events_after`. No duplicate final, no duplicate tool
    * result, and no request to replay transient frames.
    */
-  async refresh(): Promise<PullReport> {
-    this.#discardTransient();
+  async refresh({ reconnect = true } = {}): Promise<PullReport> {
+    if (reconnect) this.#discardTransient();
     try {
       return await this.#replica.pull(this.sessionId);
     } catch (error) {
       if (error instanceof ReplicaError && error.code === 'stale_cursor') {
+        this.#discardTransient();
         return await this.#replica.recoverSnapshot(this.sessionId);
       }
       throw error;
@@ -386,7 +386,6 @@ export class HostConversation {
     this.#tools.clear();
     this.#settledAttempts.clear();
     this.#durableToolCalls.clear();
-    this.#durableToolAttempts.clear();
     this.#afterLiveCheckpoint = undefined;
   }
 
@@ -395,21 +394,18 @@ export class HostConversation {
     void durable;
     const state = await this.#replica.read(this.sessionId);
     for (const entry of state?.entries ?? []) {
-      if (entry.attempt_id !== undefined && entry.event_kind === 'agent_output') {
-        this.#settledAttempts.add(entry.attempt_id);
-        this.#drafts.delete(entry.attempt_id);
+      if (entry.attempt_id !== undefined && (entry.event_kind === 'agent_output'
+          || (entry.event_kind === 'attempt_state' && isRecordLike(entry.payload)
+            && typeof entry.payload.outcome === 'string' && isTerminal(entry.payload.outcome)))) {
+        this.#clearAttempt(entry.attempt_id);
       }
       if (entry.event_kind === 'tool_call') {
         const payload = entry.payload;
         const toolCallId = isRecordLike(payload) && typeof payload.tool_call_id === 'string'
           ? payload.tool_call_id : undefined;
-        const status = isRecordLike(payload) && typeof payload.status === 'string' ? payload.status : undefined;
-        if (toolCallId !== undefined) {
+        if (toolCallId !== undefined && isRecordLike(payload) && payload.status !== 'running') {
           this.#durableToolCalls.add(toolCallId);
           this.#tools.delete(toolCallId);
-        }
-        if (entry.attempt_id !== undefined && status === 'completed') {
-          this.#durableToolAttempts.add(entry.attempt_id);
         }
       }
     }
@@ -441,10 +437,10 @@ export class HostConversation {
           break;
         }
         case 'tool_finished':
-          // Still unproven until the durable tool_call arrives; keep it running.
+          if (frame.toolCallId !== undefined) this.#tools.delete(frame.toolCallId);
           break;
         case 'run_settled':
-          // Settlement is proven by the durable final, not by a transient frame.
+          this.#clearAttempt(frame.attemptId);
           break;
         default:
           break;
@@ -462,7 +458,15 @@ export class HostConversation {
   }
 
   #superseded(tool: HostRunningTool): boolean {
-    return this.#durableToolCalls.has(tool.toolCallId) || this.#durableToolAttempts.has(tool.attemptId);
+    return this.#durableToolCalls.has(tool.toolCallId) || this.#settledAttempts.has(tool.attemptId);
+  }
+
+  #clearAttempt(attemptId: string): void {
+    this.#settledAttempts.add(attemptId);
+    this.#drafts.delete(attemptId);
+    for (const [id, tool] of this.#tools) {
+      if (tool.attemptId === attemptId) this.#tools.delete(id);
+    }
   }
 }
 

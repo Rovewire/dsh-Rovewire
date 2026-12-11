@@ -939,8 +939,8 @@ export interface HostCatalogResult {
 
 /** Bounded-import progress returned by host_bind. */
 export interface HostImportProgress {
-  readonly cutNativeEntryId: string;
-  readonly importedThrough: string;
+  readonly cutNativeEntryId?: string;
+  readonly importedThrough?: string;
   readonly hasMore: boolean;
   readonly nextImportAfter?: string;
 }
@@ -1126,13 +1126,14 @@ export function parseHostCatalog(value: unknown, method = 'host_catalog'): HostC
 
 function parseHostImport(value: unknown, method?: string): HostImportProgress {
   if (!isRecord(value)) invalid("host_bind 'import' must be a JSON object", method);
-  if (!isNonEmptyString(value.cut_native_entry_id)) invalid("'import.cut_native_entry_id' must be a non-empty string", method);
-  if (!isNonEmptyString(value.imported_through)) invalid("'import.imported_through' must be a non-empty string", method);
   if (typeof value.has_more !== 'boolean') invalid("'import.has_more' must be a boolean", method);
+  const cut = readOptionalString(value.cut_native_entry_id === '' && !value.has_more ? undefined : value.cut_native_entry_id, 'import.cut_native_entry_id', method);
+  const through = readOptionalString(value.imported_through, 'import.imported_through', method);
   const next = readOptionalString(value.next_import_after, 'import.next_import_after', method);
+  if (value.has_more && (cut === undefined || next === undefined)) invalid('Incomplete host import page', method);
   return {
-    cutNativeEntryId: value.cut_native_entry_id,
-    importedThrough: value.imported_through,
+    ...(cut === undefined ? {} : { cutNativeEntryId: cut }),
+    ...(through === undefined ? {} : { importedThrough: through }),
     hasMore: value.has_more,
     ...(next === undefined ? {} : { nextImportAfter: next }),
   };

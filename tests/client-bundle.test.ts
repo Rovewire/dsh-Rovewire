@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -70,4 +71,25 @@ test('follow loops are bounded and do not loop forever after a failure', async (
   assert.match(packaged, /if \(followFailures\.dsh < FOLLOW_LIMIT\) dshWatch = setTimeout\(followDsh, 1000\)/);
   assert.equal(packaged.split('setTimeout(followHost, 1500)').length - 1, 1, 'no unguarded host retry remains');
   assert.equal(packaged.split('setTimeout(followDsh, 1000)').length - 1, 1, 'no unguarded DSH retry remains');
+});
+
+test('Pi history projects real millisecond dates and closes imported turns after reload', async () => {
+  const bundle = await text('client.js');
+  const projector = bundle.slice(bundle.indexOf('function buildHostEntries('), bundle.indexOf('function projectHost('));
+  const build = runInNewContext('(' + projector.trim() + ')', { sessionId: 'pi-remote', detailRefs: new Map() }) as (
+    snapshot: object,
+  ) => { event: { type: string; time: number; data: Record<string, unknown> } }[];
+  const entries = build({
+    running: false,
+    rows: [
+      { kind: 'user', text: 'hello', occurredAt: 1_797_000_000 },
+      { kind: 'agent', text: '## A heading\n\n**strong**', occurredAt: 1_797_000_002 },
+    ],
+  }).map(({ event }) => event);
+  assert.equal(entries.find((event) => event.type === 'user/message')?.time, 1_797_000_000_000);
+  const answer = entries.find((event) => event.type === 'assistant/message');
+  assert.equal(answer?.time, 1_797_000_002_000);
+  assert.match(JSON.stringify(answer?.data), /## A heading/);
+  assert.equal(entries.at(-1)?.type, 'turn/end');
+  assert.equal(entries.at(-1)?.time, answer?.time);
 });

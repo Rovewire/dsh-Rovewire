@@ -92,7 +92,7 @@ test('the requester rejects invalid native events and cannot recover a catalog f
 type BrowserAction = (type: string, fields: Record<string, unknown>) => Promise<object>;
 type Sender = {
   pending(): { requestId: string; prompt: string }[];
-  submit(prompt: string): Promise<object>;
+  submit(prompt: string, requestId?: string): Promise<object>;
   retry(id: string): Promise<object>;
 };
 type Bind = (scope: string | undefined, session: string, host?: boolean) => Sender;
@@ -235,4 +235,24 @@ test('Pi sidebar keeps a lost-reply ID across reload and checks the receipt with
   await reloaded.retry(reloaded.pending()[0]!.requestId);
   assert.equal(reloaded.pending().length, 0);
   assert.equal(executions, 1);
+});
+
+test('Pi sidebar retries a missing receipt with the original composer request ID', async () => {
+  const saved = storage();
+  const ids: string[] = [];
+  let dispatches = 0;
+  const bind = await browserMutation('client.js', async (type, fields) => {
+    ids.push(String(fields.requestId));
+    if (type === 'recoverTurn') return { status: 'error', code: 'not_found', receiptMissing: true };
+    dispatches += 1;
+    if (dispatches === 1) throw new Error('disconnected before admission');
+    return { status: 'ok', settled: true };
+  }, saved);
+  const sender = bind(scope, 'Pi session', true);
+  await assert.rejects(sender.submit('retry me', 'composer-request'), /disconnected/);
+  await sender.retry('composer-request');
+  assert.deepEqual(ids, ['composer-request', 'composer-request', 'composer-request']);
+  assert.equal(sender.pending().length, 0);
+  await sender.submit('another turn');
+  assert.notEqual(ids.at(-1), 'composer-request');
 });

@@ -72,6 +72,27 @@ test('panel create in a workspace without the create grant creates nothing', asy
   }
 });
 
+test('panel lists each Pi identity once while keeping distinct sessions with the same title', async () => {
+  const gateway = new ScriptedHostGateway();
+  for (const nativeSessionId of ['pi-one', 'pi-two']) {
+    gateway.seed({ nativeSessionId, workspaceId: 'pi-workspace', title: 'Same title', history: [] });
+  }
+  const { ui, transport } = harness(gateway);
+  const catalog = transport.hostCatalog.bind(transport);
+  transport.hostCatalog = async (...args) => {
+    const result = await catalog(...args);
+    return { ...result, sessions: [...result.sessions, result.sessions[0]!] };
+  };
+  try {
+    const { sessions } = await ui.state() as { sessions: { sessionId: string; messageCount: number }[] };
+    assert.equal(sessions.length, 2);
+    assert.equal(new Set(sessions.map((session) => session.sessionId)).size, 2);
+    assert.deepEqual(sessions.map((session) => session.messageCount), [0, 0]);
+  } finally {
+    await transport.close();
+  }
+});
+
 test('panel preserves the unknown submission outcome and keeps the conversation open', async () => {
   const gateway = new ScriptedHostGateway();
   const { ui, transport } = harness(gateway);

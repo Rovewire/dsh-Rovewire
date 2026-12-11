@@ -301,6 +301,20 @@ test('live text is an attempt-scoped draft and tool_started is a running row', a
   assert.equal(draft?.text, 'partial draft continues');
   const running = view.runningTools.find((entry) => entry.toolCallId === toolCallId);
   assert.equal(running?.status, 'running');
+
+  gateway.pushLive('pi-live', [{ kind: 'tool_finished', attemptId, toolCallId, status: 'completed' }]);
+  await conversation.refresh({ reconnect: false });
+  const between = await conversation.pollLive();
+  assert.equal(between.drafts[0]?.text, 'partial draft continues');
+  assert.deepEqual(between.runningTools, []);
+
+  gateway.pushLive('pi-live', [
+    { kind: 'run_settled', attemptId },
+    { kind: 'tool_started', attemptId, toolCallId, status: 'running' },
+  ]);
+  const settled = await conversation.pollLive();
+  assert.deepEqual(settled.drafts, []);
+  assert.deepEqual(settled.runningTools, []);
 });
 
 test('durable final replaces the draft; a late transient after the durable final is dropped', async () => {

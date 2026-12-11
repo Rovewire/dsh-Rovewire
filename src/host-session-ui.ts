@@ -81,6 +81,7 @@ export class HostSessionRequesterUi {
   readonly #piStatus: PiStatusRegistry | undefined;
   readonly #conversations = new Map<string, { conversation: HostConversation; target: HostTarget }>();
   readonly #targets = new Map<string, HostTarget>();
+  readonly #reads = new WeakMap<HostConversation, Promise<HostUiView>>();
   #hostRef = 'host';
 
   constructor(requester: HostSessionRequester, settings: RemoteUiSettingsController, piStatus?: PiStatusRegistry) {
@@ -108,6 +109,7 @@ export class HostSessionRequesterUi {
       });
       for (const session of group.sessions) {
         const key = uiKey(session.hostRef, session.nativeSessionId);
+        if (this.#targets.has(key)) continue;
         const mode = group.canContinue ? 'continue' : 'read';
         this.#targets.set(key, {
           hostRef: session.hostRef, nativeSessionId: session.nativeSessionId, workspaceId: session.workspaceId,
@@ -115,7 +117,7 @@ export class HostSessionRequesterUi {
         });
         sessions.push({
           sessionId: key, deviceId: session.hostRef, workspaceId: session.workspaceId,
-          title: session.title || '未命名 Pi 会话', pending: session.busy, confirmedCursor: 0,
+          title: session.title || '未命名 Pi 会话', pending: session.busy, messageCount: session.messageCount,
         });
       }
     }
@@ -191,7 +193,7 @@ export class HostSessionRequesterUi {
       return { ...this.#failureFor(error), settled: !recover && rejectedBeforeAdmission(error) };
     }
     if (outcome === null) {
-      return { status: 'error', code: 'not_found', message: 'The Gateway has no receipt for this request yet.' };
+      return { status: 'error', code: 'not_found', receiptMissing: true, message: 'The Gateway has no receipt for this request yet.' };
     }
     const { state } = outcome;
     const settled = isTerminal(state);
@@ -240,8 +242,19 @@ export class HostSessionRequesterUi {
   }
 
   async #read(conversation: HostConversation, key: string): Promise<HostUiView> {
-    // Pull the durable suffix, then rebuild the ephemeral overlay from host_live.
-    await conversation.refresh();
+    const pending = this.#reads.get(conversation);
+    if (pending !== undefined) return pending;
+    const reading = this.#readView(conversation, key);
+    this.#reads.set(conversation, reading);
+    try {
+      return await reading;
+    } finally {
+      this.#reads.delete(conversation);
+    }
+  }
+
+  async #readView(conversation: HostConversation, key: string): Promise<HostUiView> {
+    await conversation.refresh({ reconnect: false });
     const view = await conversation.pollLive();
     return {
       kind: 'host',
@@ -260,7 +273,8 @@ export class HostSessionRequesterUi {
   #summary(key: string, target: HostTarget, view: HostUiView): Record<string, unknown> {
     return {
       sessionId: key, deviceId: target.hostRef, workspaceId: target.workspaceId,
-      title: target.title || 'Pi 会话', pending: view.running, confirmedCursor: view.confirmedCursor,
+      title: target.title || 'Pi 会话', pending: view.running,
+      messageCount: view.rows.filter((row) => row.kind === 'user' || row.kind === 'agent').length,
     };
   }
 

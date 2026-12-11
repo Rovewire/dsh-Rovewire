@@ -4,6 +4,7 @@ import type { ReplicaState } from './session-replica.js';
 
 type Location = {
   readonly cursor: number;
+  readonly occurredAt: number;
   readonly taskId?: string;
   readonly attemptId?: string;
   readonly stepId?: string;
@@ -44,6 +45,7 @@ export function detailId(entry: SessionLogEntry | undefined): string | undefined
 function presentEntry(entry: SessionLogEntry): ConversationRow | undefined {
   const location: Location = {
     cursor: entry.session_cursor,
+    occurredAt: entry.occurred_at,
     ...(entry.task_id === undefined ? {} : { taskId: entry.task_id }),
     ...(entry.attempt_id === undefined ? {} : { attemptId: entry.attempt_id }),
     ...(entry.step_id === undefined ? {} : { stepId: entry.step_id }),
