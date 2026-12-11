@@ -6,7 +6,36 @@ separate evidence set. A **Windows-native real-stack** run was not performed.
 The three scopes are kept separate below and must not be combined into one
 acceptance claim.
 
-## Run revisions
+## Interactive Session qualification
+
+On 2026-12-11 the R1 integration candidate passed all three strict
+WSL real-chain cases without the wire-compat shim. The suite ran the DSH
+requester, owned Rust Gateway, and Pi connector with Pi 1.8.0 against a local
+deterministic model endpoint.
+
+| Component | Source revision |
+| --- | --- |
+| Rust Gateway | Rovewire `1e35e78` |
+| DSH requester and owned Gateway fixture | dsh-Rovewire `17f5bc5` |
+| Pi connector | pi-Rovewire `170a4c1` |
+
+The strict artifact SHA-256 was
+`8741a927d88c512c2c04c10a93fd1863087354afa2fc63cb0818426248e639d7`.
+
+- **Attachment channel and admission barrier.** An incomplete upload could
+  not start a turn. Chunk replay succeeded, the verified image and file
+  reached Pi, and replay of the accepted turn left one provider request.
+- **Send and live rendering.** The chain returned an early admission
+  receipt and delivered thinking, text, and tool frames before settlement.
+  Reconnect and restart preserved the original receipt without re-execution.
+- **Remote slash and references.** Pi supplied the command catalog,
+  executed a slash command with its arguments, and resolved file and session
+  references before submission to the model.
+
+Browser manual acceptance on a real device and the 0.0.2 release follow
+integration.
+
+## Earlier run revisions
 
 | Component | Branch used for the run | Commit used | Current main on 2026-12-10 |
 | --- | --- | --- | --- |

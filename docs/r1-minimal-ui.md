@@ -66,6 +66,15 @@ unresolved, or the confirmed state is nonterminal. A lost reply is recovered
 with `lookup` using the original Request ID during the active view. A queued
 receipt is visible as a nonterminal state. There is no local turn scheduler.
 
+Remote Pi sessions implement optimistic send and display thinking, text, and
+tool updates as the turn runs. The view reconciles provisional rows with
+durable history. The plugin uploads attachments on the separate Gateway
+channel and submits a turn only after all selected files are ready. The remote
+`/` and `@` panels query Pi for commands and file/session candidates. The
+selected slash command and its arguments, or encoded references, reach Pi
+through the bound session's submit path. See the
+[real-chain acceptance record](dsh2pi-real-chain-acceptance.md).
+
 The Conversation model projects confirmed input, publishable reasoning, Agent
 output, Task/Attempt/Step states, and generic tool and artifact rows. Optional
 host events can be omitted while the cursor advances. Unsupported canonical
