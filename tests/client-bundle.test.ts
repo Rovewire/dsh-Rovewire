@@ -24,7 +24,7 @@ async function attachmentBinding(sender: object, timeout: () => AbortSignal = ()
     createSnapshotStore: (value: unknown) => ({
       getSnapshot: () => value, set: (next: unknown) => { value = next; },
     }),
-    MutableSessionEventSource: class {},
+    MutableSessionEventSource: class { replace() {} },
     console,
     sessionBindingAdapter: { register: () => () => {} },
   });
@@ -200,6 +200,10 @@ test('Pi send renders a local echo before the receipt and replaces it with one d
     crypto: { randomUUID: () => 'request-1' },
     setTimeout: () => 1,
     clearTimeout: () => {},
+    ATTACHMENT_FILE_LIMIT: 8 * 1024 * 1024,
+    ATTACHMENT_TOTAL_LIMIT: 16 * 1024 * 1024,
+    ATTACHMENT_CHUNK: 16 * 1024,
+    piFileStagers: new Map(),
   });
   const idle = { kind: 'host', confirmedCursor: 0, running: false, rows: [] };
   let resolve!: (receipt: object) => void;

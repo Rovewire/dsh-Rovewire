@@ -856,9 +856,21 @@ test('remote Pi input: slash and references run through the real stack', { skip,
     assert.equal(result.status, 'ok');
     return result.candidates;
   };
-  const send = (prompt: string, requestId = randomUUID()) => inputUi.action({
-    type: 'submit', sessionId, requestId, submissionScope: scope, prompt,
-  }) as Promise<Record_>;
+  // The host UI admits a turn immediately and reports it as running; poll the
+  // durable receipt until the turn settles before reading its view.
+  const send = async (prompt: string, requestId = randomUUID()): Promise<Record_> => {
+    let result = await inputUi.action({
+      type: 'submit', sessionId, requestId, submissionScope: scope, prompt,
+    }) as Record_;
+    const deadline = Date.now() + 90_000;
+    while (result.turnState === 'running' && Date.now() < deadline) {
+      await delay(120);
+      result = await inputUi.action({
+        type: 'recoverTurn', sessionId, requestId, submissionScope: scope,
+      }) as Record_;
+    }
+    return result;
+  };
   const command = (await query('command', 'remote-ch'))[0];
   assert.equal(command?.id, 'remote-check');
   assert.deepEqual(await query('command', 'unknown-command'), []);
