@@ -213,10 +213,20 @@ export interface CreateSessionInput {
 }
 
 /** submit_turn input. */
+export interface HostAttachmentRef {
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly media_type: string;
+  readonly name: string;
+}
+
+const HOST_ATTACHMENTS = 'host_attachments_v1';
+
 export interface SubmitTurnInput {
   readonly requestId: string;
   readonly sessionId: string;
   readonly prompt: string;
+  readonly attachments?: readonly HostAttachmentRef[];
 }
 
 /** events_after input. */
@@ -984,6 +994,19 @@ export class GatewayTransport implements ConnectionTransport {
     return parseCoreSession(data);
   }
 
+  async uploadAttachmentChunk(
+    input: { sessionId: string; attachment: HostAttachmentRef; offset: number; data: string },
+    options?: GatewayCallOptions,
+  ): Promise<number> {
+    const data = await this.#invoke('host_attachment_chunk', {
+      session_id: input.sessionId, attachment: { ...input.attachment }, offset: input.offset, data: input.data,
+    }, options);
+    if (!isInteger(data, 1, input.attachment.bytes)) {
+      throw new GatewayError('invalid_request', 'Invalid attachment chunk acknowledgement');
+    }
+    return data;
+  }
+
   /** submit_turn: idempotent on request_id. */
   async submitTurn(input: SubmitTurnInput, options?: GatewayCallOptions & { admitOnly?: boolean }): Promise<TurnOutcome> {
     assertRequestKey(input.requestId, 'requestId');
@@ -994,8 +1017,12 @@ export class GatewayTransport implements ConnectionTransport {
       throw new GatewayError('ingress_rejected', "'prompt' must be a non-empty string");
     }
     const data = await this.#invoke(
-      options?.admitOnly ? 'host_submit' : 'submit_turn',
-      { request_id: input.requestId, session_id: input.sessionId, prompt: input.prompt },
+      input.attachments?.length ? 'host_submit_attached'
+        : options?.admitOnly ? 'host_submit' : 'submit_turn',
+      {
+        request_id: input.requestId, session_id: input.sessionId, prompt: input.prompt,
+        ...(input.attachments?.length ? { attachments: input.attachments.map(item => ({ ...item })) } : {}),
+      },
       options,
     );
     return parseTurnOutcome(data);
@@ -1351,8 +1378,8 @@ export class GatewayTransport implements ConnectionTransport {
       ? [...new Set([...base, GATEWAY_CAPABILITY_HOST_SESSION, HOST_NATIVE_SESSION])] : base;
     // host_session_v1 is offered as an optional name only: a peer that omits it
     // keeps the link and simply has no host sessions (wiring doc section 2).
-    const optional = this.#options.hostSessions && !required.includes(GATEWAY_CAPABILITY_HOST_SESSION)
-      ? [GATEWAY_CAPABILITY_HOST_SESSION] : [];
+    const optional = this.#options.hostSessions
+      ? [GATEWAY_CAPABILITY_HOST_SESSION, HOST_ATTACHMENTS].filter(name => !required.includes(name)) : [];
     try {
       if (attach?.identity?.length === 0) {
         throw new GatewayError('ingress_rejected', 'attach.identity must be a non-empty identity');
@@ -1441,6 +1468,9 @@ export class GatewayTransport implements ConnectionTransport {
       }
       if ((method === 'host_read' || method === 'host_admit') && !session.capabilities.includes(HOST_NATIVE_SESSION)) {
         throw new GatewayError('unsupported_capability', 'Peer native host session integration unavailable', { method });
+      }
+      if ((method === 'host_attachment_chunk' || method === 'host_submit_attached') && !session.capabilities.includes(HOST_ATTACHMENTS)) {
+        throw new GatewayError('unsupported_capability', 'Peer Gateway does not support Pi attachments', { method });
       }
       if (method.startsWith('host_') && !session.capabilities.includes(GATEWAY_CAPABILITY_HOST_SESSION)) {
         throw new GatewayError('unsupported_capability', 'The negotiated link does not offer host_session_v1', {

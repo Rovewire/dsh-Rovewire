@@ -55,19 +55,58 @@ window.__ModuleLoader__.load({
       };
     }
 
+    var ATTACHMENT_FILE_LIMIT = 8 * 1024 * 1024;
+    var ATTACHMENT_TOTAL_LIMIT = 16 * 1024 * 1024;
+    var ATTACHMENT_CHUNK = 16 * 1024;
+    var piFileStagers = new Map();
+
+    // The native composer delegates draft file staging to fileUpload. Remote
+    // Pi bindings own their receipts and keep the Blob until Gateway admission.
+    function installPiFileStaging(ctx) {
+      var service = ctx.get('fileUpload');
+      if (!service || typeof service.upload !== 'function' || typeof service.uploadImage !== 'function') return function () {};
+      var overrides = ['upload', 'uploadImage'].map(function (method) {
+        var original = service[method];
+        var override = function (sessionId, data, mediaOrName, nameOrSignal, signal) {
+          var stage = piFileStagers.get(sessionId);
+          if (!stage) return original.apply(this, arguments);
+          return method === 'uploadImage'
+            ? stage(data, mediaOrName, nameOrSignal, signal)
+            : stage(data, 'application/octet-stream', mediaOrName, nameOrSignal);
+        };
+        service[method] = override;
+        return function () { if (service[method] === override) service[method] = original; };
+      });
+      return function () { overrides.forEach(function (restore) { restore(); }); };
+    }
+
+    function encodeChunk(bytes) {
+      return btoa(String.fromCharCode.apply(null, bytes));
+    }
+
+    function bytesOfImage(data) {
+      if (typeof data !== 'string' || data.length > Math.ceil(ATTACHMENT_FILE_LIMIT / 3) * 4) {
+        throw new Error('图片超过 8 MiB，或图片数据不可用');
+      }
+      return Uint8Array.from(atob(data), function (byte) { return byte.charCodeAt(0); });
+    }
+
     function createDshMutationSender(send, getStorage) {
       return function (scope, sessionId, host) {
         var prefix = (host ? 'rovewire.pi.pending.v1/' : 'rovewire.dsh.pending.v1/') + JSON.stringify([scope, sessionId]) + '/';
+
+        var attachedPrefix = 'rovewire.pi.attached.v1/' + JSON.stringify([scope, sessionId]) + '/';
 
         function storage() {
           if (!scope) throw new Error('The Gateway must identify both devices before sending a remote instruction.');
           return getStorage();
         }
 
-        async function dispatch(saved, key, requestId, prompt, recover, resendMissing) {
+        async function dispatch(saved, key, requestId, prompt, recover, resendMissing, attachments) {
           var result;
           try {
             var body = { sessionId: sessionId, submissionScope: scope, requestId: requestId, prompt: prompt };
+            if (attachments) body.attachments = attachments;
             result = await send(recover ? 'recoverTurn' : 'submit', body);
             if (recover && resendMissing && result.receiptMissing === true) result = await send('submit', body);
           } catch (error) {
@@ -95,20 +134,26 @@ window.__ModuleLoader__.load({
             var records = [];
             for (var i = 0; i < saved.length; i++) {
               var key = saved.key(i);
-              if (!key || !key.startsWith(prefix)) continue;
-              var prompt = saved.getItem(key);
-              if (prompt !== null) records.push({ requestId: key.slice(prefix.length), prompt: prompt });
+              if (!key) continue;
+              var attached = host && key.startsWith(attachedPrefix);
+              var root = attached ? attachedPrefix : prefix;
+              if (!key.startsWith(root)) continue;
+              var value = saved.getItem(key);
+              if (value !== null) records.push({ requestId: key.slice(root.length), prompt: attached ? JSON.parse(value).prompt : value });
             }
             return records;
           },
-          submit: async function (prompt, requestId) {
+          uploadChunk: function (attachment, offset, data, signal) {
+            return send('attachmentChunk', { sessionId: sessionId, submissionScope: scope, attachment: attachment, offset: offset, data: data }, signal);
+          },
+          submit: async function (prompt, requestId, attachments) {
             var saved = storage();
             if (host && this.pending().length > 0) throw new Error('Check the pending Pi turn before sending again.');
             var id = requestId || crypto.randomUUID();
-            var key = prefix + id;
-            // Store each intent under its own ID before issuing any request.
-            saved.setItem(key, prompt);
-            return dispatch(saved, key, id, prompt);
+            var key = (attachments ? attachedPrefix : prefix) + id;
+            // Persist only the intent and verified attachment references.
+            saved.setItem(key, attachments ? JSON.stringify({ prompt: prompt, attachments: attachments }) : prompt);
+            return dispatch(saved, key, id, prompt, false, false, attachments);
           },
           check: async function (id) {
             var saved = storage();
@@ -121,8 +166,12 @@ window.__ModuleLoader__.load({
             var saved = storage();
             var key = prefix + id;
             var prompt = saved.getItem(key);
-            if (prompt === null) throw new Error('This submission is no longer pending.');
-            return dispatch(saved, key, id, prompt, host, true);
+            if (prompt !== null) return dispatch(saved, key, id, prompt, host, true);
+            key = attachedPrefix + id;
+            var value = host ? saved.getItem(key) : null;
+            if (value === null) throw new Error('This submission is no longer pending.');
+            var intent = JSON.parse(value);
+            return dispatch(saved, key, id, intent.prompt, host, true, intent.attachments);
           },
         };
       };
@@ -613,8 +662,80 @@ window.__ModuleLoader__.load({
         if (isHostBinding && !disposed) projectHost(hostSnapshot);
       }
 
-      function sendPrompt(prompt, requestId) {
-        return sender ? sender.submit(prompt, requestId) : action('submit', { sessionId: serverId, prompt: prompt });
+      var stagedFiles = new Map();
+      var activeUpload;
+      var reservationTimer;
+      if (isHostBinding) piFileStagers.set(sessionId, stageFile);
+
+      async function stageFile(data, mediaType, name, signal) {
+        if (signal && signal.aborted) throw signal.reason;
+        if (data instanceof Uint8Array) data = new Blob([data]);
+        if (!(data instanceof Blob) || data.size < 1 || data.size > ATTACHMENT_FILE_LIMIT) {
+          return { ok: false, error: { code: 'rovewire/attachment-size', message: '附件须为 1 字节至 8 MiB', details: {} } };
+        }
+        var total = data.size;
+        for (var [id, item] of stagedFiles) {
+          if (item.expires <= Date.now()) stagedFiles.delete(id);
+          else total += item.data.size;
+        }
+        if (total > 2 * ATTACHMENT_TOTAL_LIMIT || stagedFiles.size >= 32) {
+          return { ok: false, error: { code: 'rovewire/attachment-size', message: '暂存附件已达上限', details: {} } };
+        }
+        var receiptId = crypto.randomUUID();
+        name = name || 'attachment';
+        stagedFiles.set(receiptId, { data: data, mediaType: mediaType, name: name, expires: Date.now() + 3600000 });
+        var file = { attachmentId: receiptId, name: name, bytes: data.size };
+        return { ok: true, value: mediaType.startsWith('image/')
+          ? { receiptId: receiptId, image: Object.assign(file, { mediaType: mediaType }) }
+          : { receiptId: receiptId, file: file } };
+      }
+
+      async function uploadAttachments(parts, signal) {
+        if (parts.length > 8) throw new Error('每轮最多发送 8 个附件');
+        var items = parts.map(function (part) {
+          if (part.type === 'image') {
+            return { data: new Blob([bytesOfImage(part.data)]), mediaType: part.mediaType, name: part.name };
+          }
+          var item = part.type === 'file' && stagedFiles.get(part.receiptId);
+          if (!item || item.expires <= Date.now()) throw new Error('附件草稿已失效，请重新添加');
+          return item;
+        });
+        if (items.some(function (item) { return item.data.size === 0; })) throw new Error('附件内容为空');
+        if (items.reduce(function (total, item) { return total + item.data.size; }, 0) > ATTACHMENT_TOTAL_LIMIT) {
+          throw new Error('每轮附件总大小不得超过 16 MiB');
+        }
+        var refs = [];
+        for (var item of items) {
+          signal.throwIfAborted();
+          var bytes = new Uint8Array(await item.data.arrayBuffer());
+          var digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+          var name = (item.name || 'attachment').split(/[\\\\/]/).pop().replace(/[\x00-\x1f\x7f]/g, '').slice(0, 60) || 'attachment';
+          var ref = { sha256: Array.from(digest, function (byte) { return byte.toString(16).padStart(2, '0'); }).join(''),
+            bytes: bytes.length, media_type: item.mediaType, name: name };
+          for (var offset = 0; offset < bytes.length; offset += ATTACHMENT_CHUNK) {
+            var chunk = bytes.subarray(offset, offset + ATTACHMENT_CHUNK);
+            var encoded = encodeChunk(chunk);
+            for (var attempt = 0; ; attempt++) {
+              signal.throwIfAborted();
+              try {
+                var reply = await sender.uploadChunk(ref, offset, encoded, signal);
+                if (reply.status !== 'ok') throw Object.assign(new Error(reply.message), { code: reply.code });
+                if (reply.nextOffset !== offset + chunk.length) throw Object.assign(new Error('附件上传回执偏移无效'), { code: 'invalid_request' });
+                break;
+              } catch (error) {
+                var transient = !error.code || ['disconnected', 'timeout', 'unavailable', 'gateway_unavailable', 'backpressure'].includes(error.code);
+                if (!transient || attempt >= 2) throw error;
+              }
+            }
+          }
+          refs.push(ref);
+        }
+        signal.throwIfAborted();
+        return refs;
+      }
+
+      function sendPrompt(prompt, requestId, attachments) {
+        return sender ? sender.submit(prompt, requestId, attachments) : action('submit', { sessionId: serverId, prompt: prompt });
       }
 
       function update(delta) { sessionState.set(Object.assign({}, sessionState.getSnapshot(), delta)); }
@@ -629,7 +750,7 @@ window.__ModuleLoader__.load({
       }
 
       async function retrySubmission(id) {
-        if (busy) return;
+        if (busy || (isHostBinding && submission)) return;
         busy = true;
         update({ retryingDshSubmission: true, dshRetryError: null });
         try {
@@ -938,26 +1059,71 @@ window.__ModuleLoader__.load({
         projections: { faceOf: function (name) { return empty; } },
         beginSubmission: function (input) {
           var requestId = crypto.randomUUID();
-          submission = { input: input, requestId: requestId };
-          return { requestId: requestId, abandon: function () { if (submission && submission.requestId === requestId) submission = undefined; } };
+          if (!isHostBinding || (!busy && !submission && !sessionState.getSnapshot().running)) {
+            submission = { input: input, requestId: requestId };
+            if (isHostBinding) reservationTimer = setTimeout(function () {
+              if (submission && submission.requestId === requestId) {
+                submission = undefined;
+                update({ remoteSubmissionError: '附件准备超时，请重试' });
+                input.onRetire && input.onRetire({ reason: 'failed' });
+              }
+            }, 60000);
+          }
+          return { requestId: requestId, abandon: function () {
+            if (submission && submission.requestId === requestId) {
+              clearTimeout(reservationTimer);
+              submission = undefined;
+            }
+          } };
         },
         prompt: function (content, mode, signal, requestId) {
-          if (busy || sessionState.getSnapshot().running || (signal && signal.aborted)) return Promise.resolve(unsupported());
-          if (content.some(function (part) { return part.type !== 'text'; })) return Promise.resolve(unsupported());
+          if (busy || sessionState.getSnapshot().running || (isHostBinding && requestId && (!submission || submission.requestId !== requestId))) {
+            return Promise.resolve({ ok: false, error: { code: 'rovewire/busy', message: '当前发送尚未完成，请稍后重试', details: {} } });
+          }
+          var parts = content.filter(function (part) { return part.type !== 'text'; });
+          if (parts.length && (!isHostBinding || !sender)) return Promise.resolve(unsupported());
+          clearTimeout(reservationTimer);
           var pending = submission && submission.requestId === requestId ? submission : undefined;
           submission = undefined;
           busy = true;
           update({ running: true, promptAttempted: true, lastAgentError: null, remoteSubmissionError: null });
-          var prompt = content.map(function (part) { return part.text; }).join('\n');
+          var prompt = content.filter(function (part) { return part.type === 'text'; }).map(function (part) { return part.text; }).join('\n');
           var id = beginHostSend(prompt, pending && pending.requestId);
-          return sendPrompt(prompt, id)
+          var prepare = Promise.resolve(undefined);
+          if (parts.length) {
+            activeUpload = new AbortController();
+            var upload = activeUpload;
+            var uploadSignal = upload.signal;
+            var deadline = AbortSignal.timeout(60000);
+            var abortUpload = function () { upload.abort(); };
+            deadline.addEventListener('abort', abortUpload, { once: true });
+            if (signal) {
+              if (signal.aborted) abortUpload();
+              else signal.addEventListener('abort', abortUpload, { once: true });
+            }
+            prepare = uploadAttachments(parts, uploadSignal).catch(function (error) {
+              throw new Error(uploadSignal.aborted ? '附件上传超时或已取消，请重试' : '附件上传失败：' + error.message);
+            }).finally(function () {
+              deadline.removeEventListener('abort', abortUpload);
+              if (signal) signal.removeEventListener('abort', abortUpload);
+            });
+          } else if (signal && signal.aborted) {
+            prepare = Promise.reject(new Error('发送已取消'));
+          }
+          return prepare.then(function (refs) {
+            activeUpload = undefined;
+            if (disposed || (signal && signal.aborted)) throw new Error('远端发送已取消');
+            return sendPrompt(prompt || (refs ? 'Please review the attached files.' : ''), id, refs);
+          })
             .then(function (result) {
               if (result.status !== 'ok') throw Object.assign(new Error(result.message || 'Remote submission failed'), { code: result.code });
               busy = false;
               applySubmitResult(result, id);
+              parts.forEach(function (part) { if (part.type === 'file') stagedFiles.delete(part.receiptId); });
               if (pending) { pending.input.onAccept && pending.input.onAccept(); pending.input.onRetire && pending.input.onRetire({ reason: 'observed', attachments: [] }); }
               return { ok: true, value: { accepted: true } };
             }).catch(function (error) {
+              activeUpload = undefined;
               var message = error.code ? error.message + ' (' + error.code + ')' : error.message;
               busy = false;
               discardOptimistic();
@@ -972,7 +1138,7 @@ window.__ModuleLoader__.load({
         loadThrough: function () { return Promise.resolve(); }, consumeOlder: function () { return false; },
         submit: function (prompt) {
           if (!prompt || !prompt.trim()) return Promise.reject(new Error('Enter an instruction'));
-          if (busy || (isHostBinding && sessionState.getSnapshot().running)) return Promise.reject(new Error('The previous turn must be resolved first'));
+          if (busy || (isHostBinding && (submission || sessionState.getSnapshot().running))) return Promise.reject(new Error('The previous turn must be resolved first'));
           busy = true;
           update({ running: true, remoteSubmissionError: null });
           var id = beginHostSend(prompt);
@@ -996,6 +1162,10 @@ window.__ModuleLoader__.load({
       function release() {
         if (disposed) return;
         disposed = true;
+        activeUpload && activeUpload.abort();
+        clearTimeout(reservationTimer);
+        if (piFileStagers.get(sessionId) === stageFile) piFileStagers.delete(sessionId);
+        stagedFiles.clear();
         clearTimeout(dshWatch);
         clearTimeout(hostWatch);
         try { remove(); } catch (error) { console.error('[rovewire] binding release failed:', error); }
@@ -1008,7 +1178,7 @@ window.__ModuleLoader__.load({
         sessionId: sessionId, serverId: serverId, binding: binding, session: session,
         ready: Promise.resolve(binding), release: release, expandTool: expandTool, project: project,
         submit: session.submit, isHostBinding: isHostBinding, retrySubmission: sender ? retrySubmission : undefined,
-        get canSubmit() { return !sessionState.getSnapshot().running; },
+        get canSubmit() { return !busy && !sessionState.getSnapshot().running; },
       };
     }
 
@@ -1575,6 +1745,9 @@ window.__ModuleLoader__.load({
             return function () { dispose.forEach(function (release) { release(); }); };
           });
         }
+        ctx.inject(['fileUpload'], function (scope) {
+          scope.effect(function () { return installPiFileStaging(scope); }, 'rovewire: Pi draft file staging');
+        });
         ctx.effect(function () {
           return function () { try { store.dispose(); } catch (error) { console.error('[rovewire] dispose failed:', error); } };
         }, 'rovewire: remote store');

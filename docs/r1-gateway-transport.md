@@ -342,3 +342,16 @@ build and environment flag above.
 For Android packaging, the archive must be built with Linux npm (WSL
 included) so the packaged probe keeps mode 0755; a Windows `npm pack` output
 is not a deliverable.
+## Pi composer attachment uploads
+
+The remote Pi composer stages file receipts in its browser binding and accepts
+DSH inline image parts. At submission it uploads attachment chunks through the
+Gateway and waits for the final verified acknowledgement before sending the
+prompt and manifest. The submission barrier also covers subsequent composer
+prompts and steering attempts. A 60-second upload deadline, cancellation or
+an upload error releases it and leaves the draft available for retry.
+
+A transient chunk failure retries the same bytes and offset up to twice.
+Persisted pending submissions contain the prompt and attachment references.
+After a lost submit reply, recovery checks the original Gateway receipt
+before retrying the same request ID and manifest.
