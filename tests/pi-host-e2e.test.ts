@@ -3,7 +3,7 @@
  *
  * This drives the *actual* chain end to end:
  *
- *   DSH GatewayTransport -> real Rust Gateway (wiring branch fixture)
+ *   DSH GatewayTransport -> real Rust Gateway (owned fixture)
  *     -> real pi-rovewire adapter (this Node build) -> real Pi 1.8.0
  *
  * It is gated so the ordinary `npm test` never needs the Rust binaries, the
