@@ -123,3 +123,22 @@ title, updated time) and an explicit profile-update operation, or document
 that a permission change requires a new Session. Until then, cross-device
 session discovery, workspace group chats, and generic-agent collaboration
 remain extension seams on `SessionCatalog` and `RemoteUiBridge`.
+
+## 5. Remote slash, `@`, and attachment input
+
+The frozen Native API lists no command catalog, no reference search, and no
+attachment transfer. A remote session therefore cannot populate the composer's
+`/` and `@` panels from the Pi host, and the DSH input component has no typed
+segment or attachment picker. Building local lists would misrepresent the remote
+host's real capabilities.
+
+**Request.** Expose authenticated, session-scoped host operations for (a) a
+command catalog, (b) paginated file and session reference search that returns
+opaque references with plain labels, and (c) a resumable attachment upload with
+length and SHA-256 verification plus a committed reference. Provide a composer
+input that submits ordered typed segments (text, command, reference, attachment)
+instead of a single prompt string, and render a blocked or running state while
+an attachment barrier is active. The contract is the Rovewire
+`docs/design/dsh2pi-interaction-and-streaming.md` design: attachment bytes never
+enter the prompt, and unknown typed input fails closed instead of being sent as
+prompt text.

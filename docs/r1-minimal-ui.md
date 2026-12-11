@@ -66,6 +66,18 @@ unresolved, or the confirmed state is nonterminal. A lost reply is recovered
 with `lookup` using the original Request ID during the active view. A queued
 receipt is visible as a nonterminal state. There is no local turn scheduler.
 
+Remote turns follow the approved interactive-session design in the Rovewire
+`docs/design/dsh2pi-interaction-and-streaming.md` note. Pressing Send appends a
+provisional user row immediately and enters the running state; the view renders
+thinking status, text deltas, and tool state from the transient live channel
+instead of refreshing only after the turn settles. The provisional row is
+replaced by the durable `user_input` and final cursors, and a rejected
+submission removes it and restores the draft. Attachments travel on the
+Gateway's separate verified channel and block the turn until ready; the remote
+`/` and `@` panels load commands and file/session candidates from the Pi host and
+submit them as ordered structured segments. This surface is approved design, not
+implemented.
+
 The Conversation model projects confirmed input, publishable reasoning, Agent
 output, Task/Attempt/Step states, and generic tool and artifact rows. Optional
 host events can be omitted while the cursor advances. Unsupported canonical
