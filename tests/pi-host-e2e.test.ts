@@ -145,7 +145,7 @@ function ensureCache(from: string, t: { diagnostic(message: string): void; after
 }
 
 /** A local OpenAI-compatible server that streams a slow text draft then a bash tool call. */
-async function startMock(): Promise<{ baseUrl: string; requests: () => number; close: () => Promise<void> }> {
+async function startMock(): Promise<{ baseUrl: string; requests: () => number; lastUser: () => string; close: () => Promise<void> }> {
   const requests: Record_[] = [];
   const sse = (payload: unknown): string => 'data: ' + JSON.stringify(payload) + '\n\n';
   const chunk = (delta: Record_, finish: string | null = null): Record_ => ({
@@ -218,6 +218,7 @@ async function startMock(): Promise<{ baseUrl: string; requests: () => number; c
   return {
     baseUrl: 'http://127.0.0.1:' + address.port + '/v1',
     requests: () => requests.length,
+    lastUser: () => lastUser(requests.at(-1) ?? {}),
     close: async () => {
       for (const s of sockets) s.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -369,6 +370,15 @@ async function createStackOptions(
   const identity = execFileSync(ctx.cache.bridge, ['prepare', state, WS], { encoding: 'utf8' }).trim();
   seedSession(sessionDir, workspace, NATIVE, ctx.marker);
   writeModels(agentDir, ctx.mockBaseUrl);
+  if (grants === 'enabled') {
+    mkdirSync(join(agentDir, 'extensions'), { recursive: true });
+    writeFileSync(join(agentDir, 'extensions', 'remote-check.ts'), [
+      'export default function(pi) {',
+      '  pi.registerCommand("remote-check", { description: "Verify remote slash arguments",',
+      '    handler: async (args, ctx) => ctx.ui.notify("PI-COMMAND-OUTPUT " + args, "info") });',
+      '}',
+    ].join('\n'));
+  }
 
   let adapter: ChildProcess | undefined;
   let adapterAddress = '127.0.0.1:1';
@@ -393,6 +403,7 @@ async function createStackOptions(
       '--provider', PROVIDER,
       '--model', MODEL,
       '--tools', 'bash',
+      ...(grants === 'enabled' ? ['--extensions-json', JSON.stringify([join(agentDir, 'extensions', 'remote-check.ts')])] : []),
     ], { cwd: ctx.cache.directory, env: { ...process.env, ...isolatedEnv(state) }, stdio: ['ignore', 'ignore', 'inherit'] });
     if (!(await waitTcp(adapterAddress, 15000))) throw new Error('adapter did not become reachable');
   }
@@ -758,4 +769,64 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
     }
     await mock.close();
   }
+});
+
+test('remote Pi input: slash and references run through the real stack', { skip, timeout: 180_000 }, async (t) => {
+  assert.ok(source, 'build the adapter and install Pi in PI_ROVEWIRE_DIR before running');
+  assert.ok(existsSync(bridge) && existsSync(fixture), 'build the Gateway bridge and fixture before running');
+  const cache = ensureCache(source, t);
+  const mock = await startMock();
+  t.after(() => mock.close());
+  const enabled = await createStackOptions({ mockBaseUrl: mock.baseUrl, cache, marker: 'composer target' }, 'enabled');
+  t.after(async () => {
+    try { await enabled.transport.close(); } finally { await stopChild(enabled.adapter); }
+  });
+  const workspace = join(enabled.state, 'workspace');
+  const fileMarker = 'FILE-CONTEXT-' + randomUUID();
+  const sessionMarker = 'SESSION-CONTEXT-' + randomUUID();
+  writeFileSync(join(workspace, 'reference with spaces.txt'), fileMarker);
+  seedSession(join(enabled.state, 'sessions'), workspace, 'native-reference', sessionMarker);
+
+  const inputUi = new HostSessionRequesterUi(
+    enabled.requester, new RemoteUiSettingsController(resolveConfig({}), new MemoryRemoteUiSettingsStore()),
+  );
+  const state = await inputUi.state() as Record_;
+  const sessionId = state.sessions.find((session: Record_) => session.sessionId.endsWith('::' + NATIVE))?.sessionId;
+  assert.ok(sessionId);
+  const opened = await inputUi.action({ type: 'open', sessionId }) as Record_;
+  assert.equal(opened.status, 'ok', JSON.stringify(opened));
+  const scope = opened.submissionScope;
+  const query = async (kind: string, query: string): Promise<Record_[]> => {
+    const result = await inputUi.action({ type: 'inputCandidates', sessionId, kind, query }) as Record_;
+    assert.equal(result.status, 'ok');
+    return result.candidates;
+  };
+  const send = (prompt: string, requestId = randomUUID()) => inputUi.action({
+    type: 'submit', sessionId, requestId, submissionScope: scope, prompt,
+  }) as Promise<Record_>;
+  const command = (await query('command', 'remote-ch'))[0];
+  assert.equal(command?.id, 'remote-check');
+  assert.deepEqual(await query('command', 'unknown-command'), []);
+  const beforeCommand = mock.requests();
+  const commandRequest = randomUUID();
+  const commandPrompt = '/' + command!.id + ' argument with spaces';
+  const commandResult = await send(commandPrompt, commandRequest);
+  assert.equal(commandResult.turnState, 'completed', JSON.stringify(commandResult));
+  assert.match(JSON.stringify(commandResult.view), /PI-COMMAND-OUTPUT argument with spaces/);
+  assert.equal((await send(commandPrompt, commandRequest)).turnState, 'completed');
+  assert.equal(mock.requests(), beforeCommand, 'Pi handled the command without a model call');
+
+  const file = (await query('file', 'reference with'))[0];
+  const reference = (await query('session', 'native-reference'))[0];
+  assert.equal(file?.id, 'reference with spaces.txt');
+  assert.equal(reference?.id, 'native-reference');
+  assert.deepEqual(await query('session', NATIVE), []);
+  const referenceToken = (kind: string, id: string) => '[rovewire-ref:' + kind + ':' + encodeURIComponent(id) + ']';
+  const referenceResult = await send('Use ' + referenceToken('file', file!.id) + ' and ' + referenceToken('session', reference!.id));
+  assert.equal(referenceResult.turnState, 'completed', JSON.stringify(referenceResult));
+  assert.ok(mock.lastUser().includes(fileMarker), 'the Pi provider received the selected file content');
+  assert.ok(mock.lastUser().includes(sessionMarker), 'the Pi provider received the selected session text');
+  assert.match(JSON.stringify(referenceResult.view), /@reference with spaces\.txt/);
+  assert.doesNotMatch(JSON.stringify(referenceResult.view), /\[rovewire-ref:/);
+  t.diagnostic('remote input: Pi command directory, handled result and replay, file and session snapshots reached Pi');
 });

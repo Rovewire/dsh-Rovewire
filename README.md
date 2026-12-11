@@ -130,3 +130,11 @@ Configuration: `command` (defaults to the packaged Android x86_64 probe), `args`
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE).
+
+## Remote Pi composer
+
+For an open writable Pi session, type a leading slash and choose a Pi command
+from the native composer menu. Add arguments and send to invoke it in Pi.
+Type @ to select a workspace file or another conversation in the same Pi
+workspace. The composer retains the selected identity as a reference chip
+and Pi resolves the source contents at send time.

@@ -131,6 +131,15 @@ export class HostSessionRequesterUi {
     switch (body.type) {
       case 'open': return this.#open(text(body.sessionId, 'sessionId'));
       case 'sync': return this.#sync(text(body.sessionId, 'sessionId'));
+      case 'inputCandidates': {
+        const entry = this.#conversations.get(text(body.sessionId, 'sessionId'));
+        if (!entry) throw new GatewayError('not_found', 'Open the host session first');
+        const kind = body.kind;
+        if ((kind !== 'command' && kind !== 'file' && kind !== 'session') || typeof body.query !== 'string') {
+          throw new GatewayError('invalid_request', 'Invalid host input search');
+        }
+        return { status: 'ok', candidates: await entry.conversation.inputCandidates(kind, body.query) };
+      }
       case 'submit':
       case 'recoverTurn':
         return this.#turn(body, body.type === 'recoverTurn');
@@ -262,7 +271,16 @@ export class HostSessionRequesterUi {
       workspaceId: conversation.workspaceId,
       confirmedCursor: view.durable.confirmedCursor,
       running: isRunning(view.durable.tasks, view.drafts.length, view.runningTools.length),
-      rows: view.durable.rows,
+      rows: view.durable.rows.map((row) => row.kind === 'user' ? {
+        ...row,
+        text: row.text.replace(/\[rovewire-ref:(?:file|session):([^\]\s]+)\]/g, (token, id: string) => {
+          try {
+            return '@' + decodeURIComponent(id);
+          } catch {
+            return token;
+          }
+        }),
+      } : row),
       tasks: view.durable.tasks,
       drafts: view.drafts,
       runningTools: view.runningTools,

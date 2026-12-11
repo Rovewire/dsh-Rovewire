@@ -42,6 +42,8 @@ export const MAX_IMPORT_PAGES = 4096;
 /** Hard stop for one live pull loop. */
 export const MAX_LIVE_PAGES = 64;
 
+import type { HostInputCandidate, HostInputKind } from './gateway-wire.js';
+
 /** The transport surface host sessions need; `GatewayTransport` satisfies it. */
 export interface HostSessionTransport {
   connect(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<{ readonly capabilities: readonly string[]; readonly identity?: string | undefined; readonly address?: string | undefined }>;
@@ -61,6 +63,9 @@ export interface HostSessionTransport {
     input: { requestId: string; hostRef: string; workspaceId: string; profileJson: string },
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<HostCreatedSession>;
+  hostInputCandidates?(
+    sessionId: string, kind: HostInputKind, query: string,
+  ): Promise<HostInputCandidate[]>;
   hostLive(
     input: { sessionId: string; afterLiveCheckpoint?: string; maxFrames?: number },
     options?: { signal?: AbortSignal; timeoutMs?: number },
@@ -322,6 +327,16 @@ export class HostConversation {
    */
   async submissionScope(): Promise<string | undefined> {
     return dshSubmissionScope(await this.#transport.connect());
+  }
+
+  inputCandidates(kind: HostInputKind, query: string): Promise<HostInputCandidate[]> {
+    if (this.mode !== 'continue' || !this.canRead) {
+      throw new GatewayError('grant_denied', 'Host input discovery requires read and continue access');
+    }
+    if (!this.#transport.hostInputCandidates) {
+      throw new GatewayError('unsupported_capability', 'Host input discovery is unavailable');
+    }
+    return this.#transport.hostInputCandidates(this.sessionId, kind, query);
   }
 
   async submit(prompt: string, options: { requestId?: string; submissionScope?: string; admitOnly?: boolean } = {}): Promise<TurnOutcome> {
