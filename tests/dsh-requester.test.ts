@@ -92,7 +92,7 @@ test('the requester rejects invalid native events and cannot recover a catalog f
 type BrowserAction = (type: string, fields: Record<string, unknown>) => Promise<object>;
 type Sender = {
   pending(): { requestId: string; prompt: string }[];
-  submit(prompt: string, requestId?: string): Promise<object>;
+  submit(prompt: string, requestId?: string, attachments?: readonly object[]): Promise<object>;
   retry(id: string): Promise<object>;
 };
 type Bind = (scope: string | undefined, session: string, host?: boolean) => Sender;
@@ -235,6 +235,27 @@ test('Pi sidebar keeps a lost-reply ID across reload and checks the receipt with
   await reloaded.retry(reloaded.pending()[0]!.requestId);
   assert.equal(reloaded.pending().length, 0);
   assert.equal(executions, 1);
+});
+
+test('Pi sidebar restores a verified attachment manifest after reload', async () => {
+  const saved = storage();
+  const manifest = [{ name: 'note.txt', sha256: 'a'.repeat(64), bytes: 12, media_type: 'application/octet-stream' }];
+  const calls: string[] = [];
+  const send: BrowserAction = async (type, fields) => {
+    calls.push(type);
+    assert.equal(fields.requestId, 'attached-request');
+    assert.equal(JSON.stringify(fields.attachments), JSON.stringify(manifest));
+    if (type === 'recoverTurn') return { status: 'error', receiptMissing: true };
+    if (calls.length === 1) throw new Error('link disconnected');
+    return { status: 'ok', settled: true };
+  };
+  const original = (await browserMutation('client.js', send, saved))(scope, 'Pi session', true);
+  await assert.rejects(original.submit('Attached note', 'attached-request', manifest), /link disconnected/);
+  const reloaded = (await browserMutation('client.js', send, saved))(scope, 'Pi session', true);
+  assert.equal(reloaded.pending()[0]?.prompt, 'Attached note');
+  await reloaded.retry('attached-request');
+  assert.deepEqual(calls, ['submit', 'recoverTurn', 'submit']);
+  assert.equal(reloaded.pending().length, 0);
 });
 
 test('Pi sidebar retries a missing receipt with the original composer request ID', async () => {

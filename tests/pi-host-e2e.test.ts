@@ -20,7 +20,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
+  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { connect, createServer as createNetServer } from 'node:net';
@@ -44,7 +44,8 @@ const MODEL = 'dsh2pi-e2e-model';
 const WS = 'ws';
 const NATIVE = 'native-e2e';
 const STRICT = process.env.ROVEWIRE_PI_HOST_STRICT_ARTIFACT === '1';
-const CACHE = '/tmp/dsh2pi-e2e-cache';
+const scratch = process.env.ROVEWIRE_PI_HOST_SCRATCH ?? '/tmp';
+const CACHE = join(scratch, 'dsh2pi-e2e-cache');
 
 const target = process.env.ROVEWIRE_PI_HOST_GATEWAY_TARGET ?? join(repositoryRoot(), '.test-dist', 'rust-gateway-target', 'debug');
 const bridge = join(target, 'rovewire-gateway-bridge');
@@ -109,7 +110,7 @@ function ensureCache(from: string, t: { diagnostic(message: string): void; after
       hash(artifact);
     }
     const artifactDigest = digest.digest('hex');
-    directory = mkdtempSync('/tmp/dsh2pi-strict-' + artifactDigest + '-');
+    directory = mkdtempSync(join(scratch, 'dsh2pi-strict-' + artifactDigest + '-'));
     const cleanup = directory;
     t.after(() => rmSync(cleanup, { recursive: true, force: true }));
     cpSync(bridge, join(directory, 'rovewire-gateway-bridge'));
@@ -128,8 +129,13 @@ function ensureCache(from: string, t: { diagnostic(message: string): void; after
     cpSync(join(from, 'dist'), join(adapter, 'dist'), { recursive: true });
     cpSync(join(from, 'package.json'), join(adapter, 'package.json'));
     const pirun = join(directory, 'pirun', 'node_modules');
-    mkdirSync(pirun, { recursive: true });
-    cpSync(join(from, 'node_modules'), pirun, { recursive: true });
+    if (STRICT) {
+      mkdirSync(join(directory, 'pirun'), { recursive: true });
+      symlinkSync(join(from, 'node_modules'), pirun, 'dir');
+    } else {
+      mkdirSync(pirun, { recursive: true });
+      cpSync(join(from, 'node_modules'), pirun, { recursive: true });
+    }
     writeFileSync(marker, stamp);
   }
   applyCheckpointShim(join(directory, 'adapter', 'dist', 'host.js'));
@@ -307,7 +313,7 @@ function writeModels(agentDir: string, baseUrl: string): void {
       [PROVIDER]: {
         baseUrl, api: 'openai-completions', apiKey: 'dsh2pi-e2e-key',
         models: [{
-          id: MODEL, name: 'DSH2PI E2E Mock', reasoning: false, input: ['text'],
+          id: MODEL, name: 'DSH2PI E2E Mock', reasoning: false, input: ['text', 'image'],
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096,
         }],
       },
@@ -353,14 +359,13 @@ async function createStackOptions(
   ctx: { mockBaseUrl: string; cache: ReturnType<typeof ensureCache>; marker: string },
   grants: 'enabled' | 'continue-only' | 'disabled',
 ): Promise<Stack> {
-  const state = mkdtempSync('/tmp/dsh2pi-stack-');
+  const state = mkdtempSync(join(scratch, 'dsh2pi-stack-'));
   const workspace = join(state, 'workspace');
   mkdirSync(workspace, { recursive: true });
   const sessionDir = join(state, 'sessions');
   const agentDir = join(state, 'agent');
   mkdirSync(sessionDir, { recursive: true });
   mkdirSync(join(state, 'pdata'), { recursive: true });
-  mkdirSync(join(state, 'gwdata'), { recursive: true });
   const token = 'a'.repeat(64);
   writeFileSync(join(state, 'token'), token);
   const identity = execFileSync(ctx.cache.bridge, ['prepare', state, WS], { encoding: 'utf8' }).trim();
@@ -376,8 +381,10 @@ async function createStackOptions(
       id: WS, title: 'E2E workspace', path: workspace,
       read_peers: [identity], continue_peers: [identity], create_peers: [identity],
     }];
+    // Load Pi's public package before opening the adapter listener so cold
+    // module evaluation on a mounted workspace does not consume the RPC budget.
     adapter = spawn('node', [
-      ctx.cache.adapterCli, 'serve',
+      '--import', ctx.cache.piPackage, ctx.cache.adapterCli, 'serve',
       '--address', adapterAddress,
       '--token-file', join(state, 'token'),
       '--instance-id', 'pi-e2e',
@@ -391,7 +398,7 @@ async function createStackOptions(
       '--model', MODEL,
       '--tools', 'bash',
     ], { cwd: ctx.cache.directory, env: { ...process.env, ...isolatedEnv(state) }, stdio: ['ignore', 'ignore', 'inherit'] });
-    if (!(await waitTcp(adapterAddress, 15000))) throw new Error('adapter did not become reachable');
+    if (!(await waitTcp(adapterAddress, 120000))) throw new Error('adapter did not become reachable');
   }
 
   const piHostFile = join(state, 'pi-host.json');
@@ -401,7 +408,7 @@ async function createStackOptions(
     mode: 'attach',
     address: adapterAddress,
     token_file: join(state, 'token'),
-    data_dir: join(state, 'gwdata'),
+    data_dir: join(state, 'pdata'),
     agent_dir: agentDir,
     session_dir: sessionDir,
   }));
@@ -459,6 +466,65 @@ async function stopChild(child: ChildProcess | undefined): Promise<void> {
   child.kill('SIGKILL');
   await exited;
 }
+
+async function openSidebar(requester: HostSessionRequester, settings: RemoteUiSettingsController) {
+  const ui = new HostSessionRequesterUi(requester, settings);
+  const state = await ui.state() as Record_;
+  const sessionId = state.sessions.find((session: Record_) => session.sessionId.includes(NATIVE))?.sessionId;
+  assert.ok(sessionId, 'native session is visible in the Pi sidebar');
+  const opened = await ui.action({ type: 'open', sessionId }) as Record_;
+  assert.equal(opened.status, 'ok', JSON.stringify(opened));
+  assert.ok(opened.submissionScope, 'both authenticated endpoint IDs are available');
+  return { ui, sessionId, scope: opened.submissionScope };
+}
+
+test('real attachment chain: DSH requester -> Rust Gateway -> Pi 1.8.0', { skip, timeout: 300_000 }, async (t) => {
+  assert.equal(process.platform, 'linux');
+  assert.ok(source && existsSync(bridge) && existsSync(fixture), 'build the Pi adapter and Gateway first');
+  const cache = ensureCache(source, t);
+  const mock = await startMock();
+  const stack = await createStackOptions({ mockBaseUrl: mock.baseUrl, cache, marker: 'ATTACHMENT_HISTORY' }, 'enabled');
+  try {
+    const settings = new RemoteUiSettingsController(resolveConfig({}), new MemoryRemoteUiSettingsStore());
+    const sidebar = await openSidebar(stack.requester, settings);
+    const nativeFile = join(stack.state, 'sessions', NATIVE + '.jsonl');
+    const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwqLgEAAJWAXtCQbGjAAAAAElFTkSuQmCC', 'base64');
+    const attachment = { sha256: createHash('sha256').update(image).digest('hex'), bytes: image.length, media_type: 'image/png', name: 'pixel.png' };
+    const scoped = { sessionId: sidebar.sessionId, submissionScope: sidebar.scope };
+    const note = Buffer.from('E2E_VERIFIED_FILE_CONTENT');
+    const noteRef = { sha256: createHash('sha256').update(note).digest('hex'), bytes: note.length,
+      media_type: 'application/octet-stream', name: 'note.txt' };
+    const attachedTurn = { type: 'submit', ...scoped, prompt: 'E2E_ATTACHED_IMAGE', requestId: randomUUID(), attachments: [attachment, noteRef] };
+    const beforeAttachment = mock.requests();
+    const firstChunk = { type: 'attachmentChunk', ...scoped, attachment, offset: 0, data: image.subarray(0, 16).toString('base64') };
+    assert.deepEqual(await sidebar.ui.action(firstChunk), { status: 'ok', nextOffset: 16 });
+    const incomplete = await sidebar.ui.action(attachedTurn) as Record_;
+    assert.equal(incomplete.code, 'invalid_request', JSON.stringify(incomplete));
+    assert.equal(mock.requests(), beforeAttachment, 'partial attachment never starts a turn');
+    assert.deepEqual(await sidebar.ui.action(firstChunk), { status: 'ok', nextOffset: 16 });
+    assert.deepEqual(await sidebar.ui.action({ ...firstChunk, offset: 16, data: image.subarray(16).toString('base64') }),
+      { status: 'ok', nextOffset: image.length });
+    assert.deepEqual(await sidebar.ui.action({ ...firstChunk, attachment: noteRef, offset: 0, data: note.toString('base64') }),
+      { status: 'ok', nextOffset: note.length });
+    const attached = await sidebar.ui.action(attachedTurn) as Record_;
+    assert.equal(attached.turnState, 'completed', JSON.stringify(attached));
+    assert.match(readFileSync(nativeFile, 'utf8'), /E2E_ATTACHED_IMAGE/);
+    const attachedUser = readFileSync(nativeFile, 'utf8').split('\n').filter(line => line.includes('E2E_ATTACHED_IMAGE'))
+      .map(line => JSON.parse(line) as Record_).find(entry => entry.message?.role === 'user');
+    assert.ok(attachedUser?.message.content.some((part: Record_) => part.type === 'image' && part.data),
+      'Pi persisted its native image content');
+    assert.match(JSON.stringify(attachedUser?.message.content), /E2E_VERIFIED_FILE_CONTENT/);
+    assert.doesNotMatch(JSON.stringify(attached.view), /E2E_VERIFIED_FILE_CONTENT/);
+    const attachedReplay = await sidebar.ui.action(attachedTurn) as Record_;
+    assert.equal(attachedReplay.turnState, 'completed', JSON.stringify(attachedReplay));
+    assert.equal(mock.requests(), beforeAttachment + 1, 'a replay did not call the provider twice');
+    t.diagnostic('Attachments: partial refused, chunk replay stable, Pi wrote native image once');
+  } finally {
+    await stack.transport.close();
+    await stopChild(stack.adapter);
+    await mock.close();
+  }
+});
 
 test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { skip, timeout: 600_000 }, async (t) => {
   assert.equal(process.platform, 'linux', 'the real Pi host stack requires Linux/WSL');
@@ -648,17 +714,7 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
     const executedBeforeRestart = countUserText(nativeFile, runPrompt);
     assert.equal(executedBeforeRestart, 1, 'the native tool turn ran once');
     const settings = new RemoteUiSettingsController(resolveConfig({}), new MemoryRemoteUiSettingsStore());
-    async function openSidebar(requester: HostSessionRequester) {
-      const ui = new HostSessionRequesterUi(requester, settings);
-      const state = await ui.state() as Record_;
-      const sessionId = state.sessions.find((session: Record_) => session.sessionId.includes(NATIVE))?.sessionId;
-      assert.ok(sessionId, 'native session is visible in the Pi sidebar');
-      const opened = await ui.action({ type: 'open', sessionId }) as Record_;
-      assert.equal(opened.status, 'ok', JSON.stringify(opened));
-      assert.ok(opened.submissionScope, 'both authenticated endpoint IDs are available');
-      return { ui, sessionId, scope: opened.submissionScope };
-    }
-    const sidebar = await openSidebar(enabled.requester);
+    const sidebar = await openSidebar(enabled.requester, settings);
     const lostRequestId = randomUUID();
     const lostPrompt = 'e2e Pi sidebar lost reply ' + lostRequestId;
     const lost = await sidebar.ui.action({
@@ -682,13 +738,13 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
     const workspaces = [{ id: WS, title: 'E2E workspace', path: enabled.workspace,
       read_peers: [enabled.identity], continue_peers: [enabled.identity], create_peers: [enabled.identity] }];
     const restartedAdapter = spawn('node', [
-      cache.adapterCli, 'serve', '--address', enabled.adapterAddress, '--token-file', join(enabled.state, 'token'),
+      '--import', cache.piPackage, cache.adapterCli, 'serve', '--address', enabled.adapterAddress, '--token-file', join(enabled.state, 'token'),
       '--instance-id', 'pi-e2e', '--data-dir', join(enabled.state, 'pdata'), '--agent-dir', join(enabled.state, 'agent'),
       '--session-dir', join(enabled.state, 'sessions'), '--workspaces-json', JSON.stringify(workspaces),
       '--pi-cli', cache.piCli, '--pi-package', cache.piPackage, '--provider', PROVIDER, '--model', MODEL, '--tools', 'bash',
     ], { cwd: cache.directory, env: { ...process.env, ...isolatedEnv(enabled.state) }, stdio: ['ignore', 'ignore', 'inherit'] });
     enabled.adapter = restartedAdapter;
-    assert.ok(await waitTcp(enabled.adapterAddress, 15000), 'restarted adapter reachable');
+    assert.ok(await waitTcp(enabled.adapterAddress, 120000), 'restarted adapter reachable');
     // Restart the Gateway with the same state/database.
     await enabled.transport.close();
     const restarted = new GatewayTransport({
@@ -702,7 +758,7 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
     t.after(() => restarted.close());
     await restarted.connect();
     const reopened = await openSidebar(new HostSessionRequester(restarted,
-      new SessionReplica({ store: new MemoryReplicaStore(), transport: restarted })));
+      new SessionReplica({ store: new MemoryReplicaStore(), transport: restarted })), settings);
     assert.equal(reopened.scope, sidebar.scope);
     assert.equal(reopened.sessionId, sidebar.sessionId);
     const restored = await reopened.ui.action({

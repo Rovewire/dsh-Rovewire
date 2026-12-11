@@ -1,3 +1,4 @@
+import type { HostAttachmentRef } from './gateway-transport.js';
 import { dshSubmissionScope } from './gateway-transport.js';
 /**
  * Requester-side host sessions (optional `host_session_v1`, dsh2pi).
@@ -69,8 +70,12 @@ export interface HostSessionTransport {
     input: { sessionId: string; attemptId: string; requestId: string },
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<HostCancelResult>;
+  uploadAttachmentChunk?(
+    input: { sessionId: string; attachment: HostAttachmentRef; offset: number; data: string },
+    options?: { signal?: AbortSignal; timeoutMs?: number; submissionScope?: string },
+  ): Promise<number>;
   submitTurn(
-    input: { requestId: string; sessionId: string; prompt: string },
+    input: { requestId: string; sessionId: string; prompt: string; attachments?: readonly HostAttachmentRef[] },
     options?: { signal?: AbortSignal; timeoutMs?: number; submissionScope?: string },
   ): Promise<TurnOutcome>;
   lookup(
@@ -319,7 +324,16 @@ export class HostConversation {
     return dshSubmissionScope(await this.#transport.connect());
   }
 
-  async submit(prompt: string, options: { requestId?: string; submissionScope?: string } = {}): Promise<TurnOutcome> {
+  async uploadAttachmentChunk(attachment: HostAttachmentRef, offset: number, data: string, submissionScope: string): Promise<number> {
+    if (this.mode !== 'continue' || !this.#transport.uploadAttachmentChunk) {
+      throw new GatewayError('unsupported_capability', 'This host session cannot receive attachments');
+    }
+    return this.#transport.uploadAttachmentChunk({ sessionId: this.sessionId, attachment, offset, data }, {
+      submissionScope, timeoutMs: 8_000, signal: AbortSignal.timeout(8_000),
+    });
+  }
+
+  async submit(prompt: string, options: { requestId?: string; submissionScope?: string; attachments?: readonly HostAttachmentRef[] } = {}): Promise<TurnOutcome> {
     if (!prompt.trim()) throw new GatewayError('invalid_request', 'Enter an instruction');
     const requestId = options.requestId ?? randomUUID();
     const previous = this.#pending;
@@ -327,7 +341,10 @@ export class HostConversation {
     this.#pending = pending;
     const wire = options.submissionScope === undefined ? undefined : { submissionScope: options.submissionScope };
     try {
-      const outcome = await this.#transport.submitTurn({ requestId, sessionId: this.sessionId, prompt }, wire);
+      const outcome = await this.#transport.submitTurn({
+        requestId, sessionId: this.sessionId, prompt,
+        ...(options.attachments?.length ? { attachments: options.attachments } : {}),
+      }, wire);
       if (this.#pending === pending && isTerminal(outcome.state)) this.#pending = undefined;
       return outcome;
     } catch (error) {

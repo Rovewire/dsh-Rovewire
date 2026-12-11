@@ -13,6 +13,7 @@
  * @module
  */
 
+import type { HostAttachmentRef } from './gateway-transport.js';
 import { GatewayError } from './gateway-wire.js';
 import {
   HostSessionRequester,
@@ -48,6 +49,17 @@ export interface HostUiView {
   readonly drafts: HostConversationView['drafts'];
   readonly runningTools: HostConversationView['runningTools'];
   readonly status: HostUiStatus;
+}
+
+function attachmentRef(value: unknown): HostAttachmentRef {
+  if (typeof value !== 'object' || value === null) throw new GatewayError('invalid_request', 'Invalid attachment reference');
+  const { sha256, bytes, media_type, name } = value as Partial<HostAttachmentRef>;
+  if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256) || typeof bytes !== 'number'
+    || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > 8 * 1024 * 1024
+    || typeof media_type !== 'string' || typeof name !== 'string' || name.length > 240) {
+    throw new GatewayError('invalid_request', 'Invalid attachment reference');
+  }
+  return { sha256, bytes, media_type, name };
 }
 
 function uiKey(hostRef: string, nativeSessionId: string): string {
@@ -131,6 +143,19 @@ export class HostSessionRequesterUi {
     switch (body.type) {
       case 'open': return this.#open(text(body.sessionId, 'sessionId'));
       case 'sync': return this.#sync(text(body.sessionId, 'sessionId'));
+      case 'attachmentChunk': {
+        const entry = this.#conversations.get(text(body.sessionId, 'sessionId'));
+        if (!entry) return { status: 'error', code: 'not_found', message: 'Open the host session first' };
+        const item = attachmentRef(body.attachment);
+        const offset = body.offset;
+        const data = body.data;
+        if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || offset >= item.bytes
+          || typeof data !== 'string' || !data || data.length > 21848) {
+          return { status: 'error', code: 'invalid_request', message: 'Invalid attachment chunk' };
+        }
+        const nextOffset = await entry.conversation.uploadAttachmentChunk(item, offset, data, text(body.submissionScope, 'submissionScope'));
+        return { status: 'ok', nextOffset };
+      }
       case 'submit':
       case 'recoverTurn':
         return this.#turn(body, body.type === 'recoverTurn');
@@ -188,7 +213,10 @@ export class HostSessionRequesterUi {
     try {
       outcome = recover
         ? await entry.conversation.recoverTurn(requestId, submissionScope)
-        : await entry.conversation.submit(text(body.prompt, 'prompt'), { requestId, submissionScope });
+        : await entry.conversation.submit(text(body.prompt, 'prompt'), {
+          requestId, submissionScope,
+          ...(body.attachments === undefined ? {} : { attachments: this.#attachmentManifest(body.attachments) }),
+        });
     } catch (error) {
       return { ...this.#failureFor(error), settled: !recover && rejectedBeforeAdmission(error) };
     }
@@ -203,6 +231,13 @@ export class HostSessionRequesterUi {
     // A failed projection must not hide the authoritative turn receipt.
     const view = await this.#read(entry.conversation, key).catch(() => undefined);
     return { status: 'ok', view, settled, turnState: state };
+  }
+
+  #attachmentManifest(value: unknown): HostAttachmentRef[] {
+    if (!Array.isArray(value) || value.length === 0 || value.length > 8) {
+      throw new GatewayError('invalid_request', 'Invalid attachment manifest');
+    }
+    return value.map(attachmentRef);
   }
 
   async #detail(key: string, cursor: number): Promise<object> {

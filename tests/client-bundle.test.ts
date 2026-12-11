@@ -4,8 +4,96 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { webcrypto } from 'node:crypto';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
+
+async function attachmentBinding(sender: object, timeout: () => AbortSignal = () => new AbortController().signal) {
+  const bundle = (await text('client.js')).replace(/\r\n/g, '\n');
+  const source = bundle.slice(bundle.indexOf('    var ATTACHMENT_FILE_LIMIT'), bundle.indexOf('    /**\n     * Session binding adapter'));
+  const binding = bundle.slice(bundle.indexOf('    function createBinding('), bundle.indexOf('    function useStoreValue'));
+  const fileUpload = { upload() { throw Error('unexpected native upload'); }, uploadImage() {} };
+  const ctx = { get: () => fileUpload };
+  const rig = runInNewContext(source + binding + `
+    installPiFileStaging(ctx);
+    createBinding(ctx, { sessionId: 'pi' }, { kind: 'host' }, null, () => {}, sender, () => {});
+  `, {
+    ctx, sender, crypto: webcrypto, Blob, Uint8Array, atob, btoa, AbortController,
+    AbortSignal: { timeout },
+    createScope: () => ({ ctx }), setTimeout: () => 1, clearTimeout: () => {},
+    createSnapshotStore: (value: unknown) => ({
+      getSnapshot: () => value, set: (next: unknown) => { value = next; },
+    }),
+    MutableSessionEventSource: class {},
+    console,
+    sessionBindingAdapter: { register: () => () => {} },
+  });
+  return { ...rig, fileUpload: fileUpload as unknown as {
+    upload(sessionId: string, data: Blob, name: string): Promise<{ ok: boolean; value: { receiptId: string } }>;
+  } };
+}
+
+test('composer stages native file receipts, retries the same chunk, and blocks later submissions', async () => {
+  const calls: { offset: number; data: string }[] = [];
+  const submitted: { prompt: string; refs: unknown[] }[] = [];
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const rig = await attachmentBinding({
+    pending: () => [],
+    async uploadChunk(_ref: unknown, offset: number, data: string) {
+      calls.push({ offset, data });
+      if (calls.length === 1) {
+        await waiting;
+        throw Object.assign(new Error('connection lost'), { code: 'disconnected' });
+      }
+      return { status: 'ok', nextOffset: offset + Buffer.from(data, 'base64').length };
+    },
+    async submit(prompt: string, _id: string, refs: unknown[]) {
+      submitted.push({ prompt, refs });
+      return { status: 'ok' };
+    },
+  });
+  const staged = await rig.fileUpload.upload(rig.sessionId, new Blob(['file content']), 'note.txt');
+  assert.equal(staged.ok, true);
+  const first = rig.session.beginSubmission({});
+  const sending = rig.session.prompt([{ type: 'file', receiptId: staged.value.receiptId }], 'queue', undefined, first.requestId);
+  const later = rig.session.beginSubmission({});
+  assert.equal((await rig.session.prompt([{ type: 'text', text: 'later' }], 'steer', undefined, later.requestId)).ok, false);
+  assert.equal(submitted.length, 0);
+  release();
+  assert.equal((await sending).ok, true);
+  assert.deepEqual(calls[0], calls[1]);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0]?.refs.length, 1);
+  assert.doesNotMatch(JSON.stringify(submitted), /file content|ZmlsZSBjb250ZW50/);
+  rig.release();
+});
+
+test('an attachment deadline retires the failed turn and allows the next text prompt', async () => {
+  const trigger = new AbortController();
+  let submitCount = 0;
+  let retired: string | undefined;
+  const rig = await attachmentBinding({
+    pending: () => [],
+    uploadChunk(_ref: unknown, _offset: number, _data: string, signal: AbortSignal) {
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        trigger.abort();
+      });
+    },
+    async submit() { submitCount++; return { status: 'ok' }; },
+  }, () => trigger.signal);
+  const first = rig.session.beginSubmission({ onRetire: (entry: { reason: string }) => { retired = entry.reason; } });
+  const failure = await rig.session.prompt([{ type: 'image', data: 'aGVsbG8=', mediaType: 'image/png' }], 'queue', undefined, first.requestId);
+  assert.equal(failure.ok, false);
+  assert.match(failure.error.message, /超时/);
+  assert.equal(retired, 'failed');
+  assert.equal(submitCount, 0);
+  const next = rig.session.beginSubmission({});
+  assert.equal((await rig.session.prompt([{ type: 'text', text: 'next' }], 'queue', undefined, next.requestId)).ok, true);
+  assert.equal(submitCount, 1);
+  rig.release();
+});
 
 async function text(relative: string): Promise<string> {
   return await readFile(join(root, relative), 'utf8');
