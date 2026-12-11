@@ -44,7 +44,8 @@ const MODEL = 'dsh2pi-e2e-model';
 const WS = 'ws';
 const NATIVE = 'native-e2e';
 const STRICT = process.env.ROVEWIRE_PI_HOST_STRICT_ARTIFACT === '1';
-const CACHE = '/tmp/dsh2pi-e2e-cache';
+const testTemp = process.env.TMPDIR ?? '/tmp';
+const CACHE = join(testTemp, 'dsh2pi-e2e-cache');
 
 const target = process.env.ROVEWIRE_PI_HOST_GATEWAY_TARGET ?? join(repositoryRoot(), '.test-dist', 'rust-gateway-target', 'debug');
 const bridge = join(target, 'rovewire-gateway-bridge');
@@ -87,10 +88,10 @@ function applyCheckpointShim(hostJs: string): void {
   if (patched !== before) writeFileSync(hostJs, patched);
 }
 
-/** Copy the adapter build and Pi package to a native Linux path, cached. */
+/** Strict runs execute the hashed Linux artifacts directly. The compatibility run stages a copy for its shim. */
 function ensureCache(from: string, t: { diagnostic(message: string): void; after(fn: () => void): void }) {
   // Include the executed adapter build, requester build, and Gateway binaries
-  // in the identity. Strict runs always copy fresh, even for identical inputs.
+  // in the identity. Strict runs use the exact binaries and modules at those paths.
   const digest = createHash('sha256');
   function hash(path: string) {
     if (statSync(path).isDirectory()) {
@@ -102,27 +103,29 @@ function ensureCache(from: string, t: { diagnostic(message: string): void; after
       digest.update(createHash('sha256').update(readFileSync(path)).digest());
     }
   }
-  let directory = CACHE;
   if (STRICT) {
     for (const artifact of [bridge, fixture, join(repositoryRoot(), '.test-dist', 'src'), join(from, 'dist'),
       join(from, 'package-lock.json'), join(from, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist')]) {
       hash(artifact);
     }
     const artifactDigest = digest.digest('hex');
-    directory = mkdtempSync('/tmp/dsh2pi-strict-' + artifactDigest + '-');
-    const cleanup = directory;
-    t.after(() => rmSync(cleanup, { recursive: true, force: true }));
-    cpSync(bridge, join(directory, 'rovewire-gateway-bridge'));
-    cpSync(fixture, join(directory, 'rovewire-gateway-fixture'));
+    const directory = mkdtempSync(join(testTemp, 'dsh2pi-strict-' + artifactDigest + '-'));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
     t.diagnostic('strict artifact sha256=' + artifactDigest + ' directory=' + directory);
+    const pi = join(from, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist');
+    return {
+      directory, bridge, fixture, adapterCli: join(from, 'dist', 'cli.js'),
+      piCli: join(pi, 'bundle', 'cli.js'), piPackage: join(pi, 'index.js'),
+    };
   }
+  const directory = CACHE;
   const piVersion = JSON.parse(
     readFileSync(join(from, 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json'), 'utf8'),
   ).version as string;
   const marker = join(directory, 'marker');
   const stamp = String(statSync(join(from, 'dist', 'cli.js')).mtimeMs) + ':' + piVersion;
   if (!existsSync(marker) || readFileSync(marker, 'utf8') !== stamp) {
-    if (!STRICT) rmSync(directory, { recursive: true, force: true });
+    rmSync(directory, { recursive: true, force: true });
     const adapter = join(directory, 'adapter');
     mkdirSync(join(adapter, 'dist'), { recursive: true });
     cpSync(join(from, 'dist'), join(adapter, 'dist'), { recursive: true });
@@ -135,8 +138,8 @@ function ensureCache(from: string, t: { diagnostic(message: string): void; after
   applyCheckpointShim(join(directory, 'adapter', 'dist', 'host.js'));
   return {
     directory,
-    bridge: STRICT ? join(directory, 'rovewire-gateway-bridge') : bridge,
-    fixture: STRICT ? join(directory, 'rovewire-gateway-fixture') : fixture,
+    bridge,
+    fixture,
     adapterCli: join(directory, 'adapter', 'dist', 'cli.js'),
     piCli: join(directory, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js'),
     piPackage: join(directory, 'pirun', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'index.js'),
@@ -144,7 +147,7 @@ function ensureCache(from: string, t: { diagnostic(message: string): void; after
 }
 
 /** A local OpenAI-compatible server that streams a slow text draft then a bash tool call. */
-async function startMock(): Promise<{ baseUrl: string; requests: () => number; close: () => Promise<void> }> {
+async function startMock(): Promise<{ baseUrl: string; requests: () => number; lastUser: () => string; close: () => Promise<void> }> {
   const requests: Record_[] = [];
   const sse = (payload: unknown): string => 'data: ' + JSON.stringify(payload) + '\n\n';
   const chunk = (delta: Record_, finish: string | null = null): Record_ => ({
@@ -215,6 +218,7 @@ async function startMock(): Promise<{ baseUrl: string; requests: () => number; c
   return {
     baseUrl: 'http://127.0.0.1:' + address.port + '/v1',
     requests: () => requests.length,
+    lastUser: () => lastUser(requests.at(-1) ?? {}),
     close: async () => {
       for (const s of sockets) s.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -353,7 +357,7 @@ async function createStackOptions(
   ctx: { mockBaseUrl: string; cache: ReturnType<typeof ensureCache>; marker: string },
   grants: 'enabled' | 'continue-only' | 'disabled',
 ): Promise<Stack> {
-  const state = mkdtempSync('/tmp/dsh2pi-stack-');
+  const state = mkdtempSync(join(testTemp, 'dsh2pi-stack-'));
   const workspace = join(state, 'workspace');
   mkdirSync(workspace, { recursive: true });
   const sessionDir = join(state, 'sessions');
@@ -366,6 +370,15 @@ async function createStackOptions(
   const identity = execFileSync(ctx.cache.bridge, ['prepare', state, WS], { encoding: 'utf8' }).trim();
   seedSession(sessionDir, workspace, NATIVE, ctx.marker);
   writeModels(agentDir, ctx.mockBaseUrl);
+  if (grants === 'enabled') {
+    mkdirSync(join(agentDir, 'extensions'), { recursive: true });
+    writeFileSync(join(agentDir, 'extensions', 'remote-check.ts'), [
+      'export default function(pi) {',
+      '  pi.registerCommand("remote-check", { description: "Verify remote slash arguments",',
+      '    handler: async (args, ctx) => ctx.ui.notify("PI-COMMAND-OUTPUT " + args, "info") });',
+      '}',
+    ].join('\n'));
+  }
 
   let adapter: ChildProcess | undefined;
   let adapterAddress = '127.0.0.1:1';
@@ -390,6 +403,7 @@ async function createStackOptions(
       '--provider', PROVIDER,
       '--model', MODEL,
       '--tools', 'bash',
+      ...(grants === 'enabled' ? ['--extensions-json', JSON.stringify([join(agentDir, 'extensions', 'remote-check.ts')])] : []),
     ], { cwd: ctx.cache.directory, env: { ...process.env, ...isolatedEnv(state) }, stdio: ['ignore', 'ignore', 'inherit'] });
     if (!(await waitTcp(adapterAddress, 15000))) throw new Error('adapter did not become reachable');
   }
@@ -686,6 +700,7 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
       '--instance-id', 'pi-e2e', '--data-dir', join(enabled.state, 'pdata'), '--agent-dir', join(enabled.state, 'agent'),
       '--session-dir', join(enabled.state, 'sessions'), '--workspaces-json', JSON.stringify(workspaces),
       '--pi-cli', cache.piCli, '--pi-package', cache.piPackage, '--provider', PROVIDER, '--model', MODEL, '--tools', 'bash',
+      '--extensions-json', JSON.stringify([join(enabled.state, 'agent', 'extensions', 'remote-check.ts')]),
     ], { cwd: cache.directory, env: { ...process.env, ...isolatedEnv(enabled.state) }, stdio: ['ignore', 'ignore', 'inherit'] });
     enabled.adapter = restartedAdapter;
     assert.ok(await waitTcp(enabled.adapterAddress, 15000), 'restarted adapter reachable');
@@ -719,12 +734,11 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
     assert.equal(snapAgents, finalAgents, 'durable final reconciled after restart');
     assert.equal(snapTools >= finalTools, true, 'durable tool result reconciled after restart');
     assert.equal(mock.requests(), providerCallsBefore, 'restart reconciliation made no new provider calls');
-    await restarted.close();
     t.diagnostic('9) restarted adapter PID=' + restartedAdapter.pid + ' native session=' + NATIVE
       + ' receipt=' + restored.turnState + ' lost-reply executions=' + countUserText(nativeFile, lostPrompt)
       + ' provider requests before/after=' + providerCallsBefore + '/' + mock.requests());
 
-    await enabled.transport.close();
+    await restarted.close();
 
     // ============================================================ continue-only
     const cont = await openStacks('continue-only');
@@ -770,4 +784,64 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
     }
     await mock.close();
   }
+});
+
+test('remote Pi input: slash and references run through the real stack', { skip, timeout: 180_000 }, async (t) => {
+  assert.ok(source, 'build the adapter and install Pi in PI_ROVEWIRE_DIR before running');
+  assert.ok(existsSync(bridge) && existsSync(fixture), 'build the Gateway bridge and fixture before running');
+  const cache = ensureCache(source, t);
+  const mock = await startMock();
+  t.after(() => mock.close());
+  const enabled = await createStackOptions({ mockBaseUrl: mock.baseUrl, cache, marker: 'composer target' }, 'enabled');
+  t.after(async () => {
+    try { await enabled.transport.close(); } finally { await stopChild(enabled.adapter); }
+  });
+    const workspace = join(enabled.state, 'workspace');
+    const fileMarker = 'FILE-CONTEXT-' + randomUUID();
+    const sessionMarker = 'SESSION-CONTEXT-' + randomUUID();
+    writeFileSync(join(workspace, 'reference with spaces.txt'), fileMarker);
+    seedSession(join(enabled.state, 'sessions'), workspace, 'native-reference', sessionMarker);
+
+    const inputUi = new HostSessionRequesterUi(
+      enabled.requester, new RemoteUiSettingsController(resolveConfig({}), new MemoryRemoteUiSettingsStore()),
+    );
+    const state = await inputUi.state() as Record_;
+    const sessionId = state.sessions.find((session: Record_) => session.sessionId.endsWith('::' + NATIVE))?.sessionId;
+    assert.ok(sessionId);
+    const opened = await inputUi.action({ type: 'open', sessionId }) as Record_;
+    assert.equal(opened.status, 'ok', JSON.stringify(opened));
+    const scope = opened.submissionScope;
+    const query = async (kind: string, query: string): Promise<Record_[]> => {
+      const result = await inputUi.action({ type: 'inputCandidates', sessionId, kind, query }) as Record_;
+      assert.equal(result.status, 'ok');
+      return result.candidates;
+    };
+    const send = (prompt: string, requestId = randomUUID()) => inputUi.action({
+      type: 'submit', sessionId, requestId, submissionScope: scope, prompt,
+    }) as Promise<Record_>;
+    const command = (await query('command', 'remote-ch'))[0];
+    assert.equal(command?.id, 'remote-check');
+    assert.deepEqual(await query('command', 'unknown-command'), []);
+    const beforeCommand = mock.requests();
+    const commandRequest = randomUUID();
+    const commandPrompt = '/' + command!.id + ' argument with spaces';
+    const commandResult = await send(commandPrompt, commandRequest);
+    assert.equal(commandResult.turnState, 'completed', JSON.stringify(commandResult));
+    assert.match(JSON.stringify(commandResult.view), /PI-COMMAND-OUTPUT argument with spaces/);
+    assert.equal((await send(commandPrompt, commandRequest)).turnState, 'completed');
+    assert.equal(mock.requests(), beforeCommand, 'Pi handled the command without a model call');
+
+    const file = (await query('file', 'reference with'))[0];
+    const reference = (await query('session', 'native-reference'))[0];
+    assert.equal(file?.id, 'reference with spaces.txt');
+    assert.equal(reference?.id, 'native-reference');
+    assert.deepEqual(await query('session', NATIVE), []);
+    const referenceToken = (kind: string, id: string) => '[rovewire-ref:' + kind + ':' + encodeURIComponent(id) + ']';
+    const referenceResult = await send('Use ' + referenceToken('file', file!.id) + ' and ' + referenceToken('session', reference!.id));
+    assert.equal(referenceResult.turnState, 'completed', JSON.stringify(referenceResult));
+    assert.ok(mock.lastUser().includes(fileMarker), 'the Pi provider received the selected file content');
+    assert.ok(mock.lastUser().includes(sessionMarker), 'the Pi provider received the selected session text');
+    assert.match(JSON.stringify(referenceResult.view), /@reference with spaces\.txt/);
+    assert.doesNotMatch(JSON.stringify(referenceResult.view), /\[rovewire-ref:/);
+    t.diagnostic('remote input: Pi command directory, handled result and replay, file and session snapshots reached Pi');
 });

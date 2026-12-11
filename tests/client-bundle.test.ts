@@ -93,3 +93,47 @@ test('Pi history projects real millisecond dates and closes imported turns after
   assert.equal(entries.at(-1)?.type, 'turn/end');
   assert.equal(entries.at(-1)?.time, answer?.time);
 });
+
+test('Pi sources select scoped commands and serialize real reference identities', async () => {
+  const bundle = await text('client.js');
+  const start = bundle.indexOf('    function registerPiInputSources(');
+  const end = bundle.indexOf('    function createRemoteStore(', start);
+  assert.ok(start >= 0 && end > start);
+  const requests: unknown[] = [];
+  const prompts: string[] = [];
+  const binding = {
+    isHostBinding: true, sessionId: 'remote', serverId: 'bound-pi',
+    submit: async (prompt: string) => { prompts.push(prompt); },
+  };
+  const action = async (type: string, input: { kind: string }) => {
+    requests.push({ type, ...input });
+    return { status: 'ok', candidates: input.kind === 'file'
+      ? [{ id: 'docs/a b%.txt', label: 'a b%.txt' }]
+      : input.kind === 'session'
+        ? [{ id: 'native-session', label: 'Other conversation' }]
+        : [{ id: 'remote-check', label: 'remote-check' }] };
+  };
+  const register = runInNewContext(bundle.slice(start, end) + '\nregisterPiInputSources', { action });
+  const sources: any[] = [];
+  register({ registerSource: (source: unknown) => { sources.push(source); } }, () => binding);
+  const signal = new AbortController().signal;
+  const request = { query: 'remote', position: 'leading', signal };
+  assert.equal((await sources[0].candidates({ sessionId: 'local' }, request)).length, 0);
+  assert.equal(requests.length, 0);
+  const session = { sessionId: 'remote' };
+  const commands = await sources[0].candidates(session, request);
+  const { claim } = sources[0].onPick({ session, candidate: commands[0] });
+  assert.equal(claim.token, '/remote-check ');
+  assert.equal((await claim.submit('two words')).kind, 'success');
+  assert.deepEqual(prompts, ['/remote-check two words']);
+  for (const [source, token] of [
+    [sources[1], '[rovewire-ref:file:docs%2Fa%20b%25.txt]'],
+    [sources[2], '[rovewire-ref:session:native-session]'],
+  ]) {
+    assert.equal(source.trigger, '@');
+    const candidates = await source.candidates(session, request);
+    const { insert } = source.onPick({ session, candidate: candidates[0] });
+    assert.equal(await source.codec.serialize(insert.ref), token);
+  }
+  assert.equal(requests.length, 3);
+});

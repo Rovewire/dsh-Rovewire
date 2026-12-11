@@ -25,15 +25,16 @@ revision.
 # Windows: compile the TypeScript tests (the linux-x64 tsc package is absent)
 node node_modules/typescript/bin/tsc -p tsconfig.test.json
 
-# WSL: real chain, fresh adapter cache, shim disabled
-rm -rf /tmp/dsh2pi-e2e-cache
+# WSL: real chain with the wire-compat shim disabled
 ROVEWIRE_RUN_PI_HOST_E2E=1 ROVEWIRE_PI_HOST_STRICT_ARTIFACT=1 \
   node --test --test-reporter=spec .test-dist/tests/pi-host-e2e.test.js
 ```
 
-The test copies the adapter and the Pi package to `/tmp/dsh2pi-e2e-cache` and
-loads them from the native Linux filesystem. `STRICT_ARTIFACT=1` disables the
-wire-compat shim, so the run exercises exactly the shipped adapter and Gateway.
+The strict run hashes and executes the Gateway binaries, adapter build, and
+Linux Pi package directly without the wire-compat shim. Set `PI_ROVEWIRE_DIR`
+to the built adapter with Linux Pi dependencies and `TMPDIR` to an existing test
+directory when the test state needs to stay under the workspace. The
+compatibility run stages a disposable adapter copy before applying its shim.
 
 ## Result (sanitized log)
 

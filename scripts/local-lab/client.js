@@ -23,9 +23,10 @@ window.__ModuleLoader__.load({
     var device = null;
     var store = null;
 
-    function action(type, fields) {
+    function action(type, fields, signal) {
       return fetch(ROUTE + '/action', {
         method: 'POST',
+        signal: signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(Object.assign({ type: type }, fields || {})),
       }).then(function (reply) {
@@ -168,6 +169,60 @@ window.__ModuleLoader__.load({
       sessions.registerRovewireLabBinding = adapter.register;
       sessions.__rovewireBindingAdapter = adapter;
       return adapter;
+    }
+
+    function registerPiInputSources(triggers, activeBinding) {
+      function bindingFor(session) {
+        var binding = activeBinding();
+        return binding && binding.isHostBinding && binding.sessionId === session.sessionId ? binding : null;
+      }
+
+      return ['command', 'file', 'session'].map(function (kind) {
+        var name = { command: 'Pi commands', file: 'Pi files', session: 'Pi conversations' }[kind];
+        return triggers.registerSource({
+          trigger: kind === 'command' ? '/' : '@',
+          name: name,
+          order: -10,
+          candidates: async function (session, request) {
+            var binding = bindingFor(session);
+            if (!binding || (kind === 'command' && request.position !== 'leading')) return [];
+            var result = await action('inputCandidates', {
+              sessionId: binding.serverId, kind: kind, query: request.query,
+            }, request.signal);
+            if (request.signal.aborted || bindingFor(session) !== binding) return [];
+            if (result.status !== 'ok') throw new Error(result.message || 'Pi input discovery failed');
+            return result.candidates.map(function (candidate) {
+              return { name: candidate.label, description: candidate.description, id: candidate.id };
+            });
+          },
+          onPick: function (pick) {
+            var binding = bindingFor(pick.session);
+            if (!binding) return;
+            var id = pick.candidate.id;
+            if (kind !== 'command') {
+              return { insert: { source: name, ref: id, label: '@' + pick.candidate.name, clipboardText: '@' + id } };
+            }
+            var command = '/' + id;
+            return { claim: {
+              token: command + ' ',
+              hint: pick.candidate.description,
+              submit: async function (args) {
+                if (bindingFor(pick.session) !== binding) return { kind: 'error', text: 'Pi session changed' };
+                try {
+                  await binding.submit(args ? command + ' ' + args : command);
+                  return { kind: 'success' };
+                } catch (error) {
+                  return { kind: 'error', text: error.message };
+                }
+              },
+            } };
+          },
+          codec: kind === 'command' ? undefined : {
+            clipboardText: function (id) { return '@' + id; },
+            serialize: async function (id) { return '[rovewire-ref:' + kind + ':' + encodeURIComponent(id) + ']'; },
+          },
+        });
+      });
     }
 
     function createRemoteStore(ctx) {
@@ -1441,7 +1496,7 @@ window.__ModuleLoader__.load({
     var sessionBindingAdapter = null;
 
     return {
-      inject: ['slots', 'sessions', 'sidebarRightTabs', 'sidebarRight', 'layout', 'uiWorkspace', 'uiSession'],
+      inject: ['slots', 'sessions', 'sidebarRightTabs', 'sidebarRight', 'layout', 'uiWorkspace', 'uiSession', 'inputTriggers'],
       apply: function (ctx) {
         ctxRef = ctx;
         sessionBindingAdapter = installSessionBindingAdapter(ctx);
@@ -1452,6 +1507,13 @@ window.__ModuleLoader__.load({
           return;
         }
         store = createRemoteStore(ctx);
+        var inputTriggers = ctx.get('inputTriggers');
+        if (inputTriggers) {
+          ctx.effect(function () {
+            var dispose = registerPiInputSources(inputTriggers, function () { return store.binding; });
+            return function () { dispose.forEach(function (release) { release(); }); };
+          });
+        }
         ctx.effect(function () {
           return function () { try { store.dispose(); } catch (error) { console.error('[rovewire] dispose failed:', error); } };
         }, 'rovewire: remote store');

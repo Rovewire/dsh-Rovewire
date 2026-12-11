@@ -971,6 +971,30 @@ export interface HostCreatedSession {
   readonly state: string;
 }
 
+export type HostInputKind = 'command' | 'file' | 'session';
+
+export interface HostInputCandidate {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string;
+}
+
+export function parseHostInputCandidates(value: unknown): HostInputCandidate[] {
+  const method = 'host_input_candidates';
+  if (!Array.isArray(value) || value.length > 50) invalid('Invalid input candidates', method);
+  return value.map((candidate: unknown) => {
+    if (!isRecord(candidate) || typeof candidate.id !== 'string' || !candidate.id ||
+        typeof candidate.label !== 'string' || !candidate.label ||
+        (candidate.description !== undefined && typeof candidate.description !== 'string')) {
+      invalid('Invalid input candidate', method);
+    }
+    return {
+      id: candidate.id, label: candidate.label,
+      ...(candidate.description === undefined ? {} : { description: candidate.description }),
+    };
+  });
+}
+
 /** One ephemeral host_live frame. */
 export interface HostLiveFrame {
   readonly kind: string;

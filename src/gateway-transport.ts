@@ -49,6 +49,8 @@ import {
   FrameReader,
   GATEWAY_CAPABILITIES,
   GATEWAY_CAPABILITY_HOST_SESSION,
+  parseHostInputCandidates,
+  type HostInputKind,
   GATEWAY_CAPABILITY_NATIVE_API,
   GATEWAY_CAPABILITY_SESSION_PULL,
   GATEWAY_PROTOCOL,
@@ -1194,6 +1196,17 @@ export class GatewayTransport implements ConnectionTransport {
       options,
     );
     return parseHostCreatedSession(data);
+  }
+
+  async hostInputCandidates(
+    sessionId: string, kind: HostInputKind, query: string, options?: GatewayCallOptions,
+  ) {
+    if (!isSessionId(sessionId)) {
+      throw new GatewayError('ingress_rejected', "'sessionId' must be a Core session identity");
+    }
+    return parseHostInputCandidates(await this.#invoke(
+      'host_input_candidates', { session_id: sessionId, kind, query }, options,
+    ));
   }
 
   /** host_live: one ephemeral, bounded pull of transient frames. */
