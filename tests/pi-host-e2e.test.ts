@@ -640,8 +640,16 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
       type: 'submit', sessionId: sidebar.sessionId, submissionScope: sidebar.scope,
       requestId: lostRequestId, prompt: lostPrompt,
     }) as Record_;
-    // Simulate the browser losing this terminal HTTP reply after execution.
-    assert.equal(lost.turnState, 'completed', JSON.stringify(lost));
+    // Drop the admission reply and wait for settlement without replaying the submit.
+    assert.equal(lost.turnState, 'running', JSON.stringify(lost));
+    const lostDeadline = Date.now() + 30_000;
+    let lostOutcome = await conversation.recoverTurn(lostRequestId);
+    while (lostOutcome?.state === 'running' && Date.now() < lostDeadline) {
+      await delay(120);
+      lostOutcome = await conversation.recoverTurn(lostRequestId);
+    }
+    assert.equal(lostOutcome?.state, 'completed');
+    assert.equal(lostOutcome?.task_id, lost.taskId);
     assert.equal(countUserText(nativeFile, lostPrompt), 1);
     const originalProc = execFileSync('ps', ['--ppid', String(enabled.adapter?.pid), '-o', 'pid=,args='],
       { encoding: 'utf8' }).trim();
