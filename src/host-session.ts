@@ -2,7 +2,7 @@ import { dshSubmissionScope } from './gateway-transport.js';
 /**
  * Requester-side host sessions (optional `host_session_v1`, dsh2pi).
  *
- * This module turns the six gated Gateway operations into the three distinct
+ * This module turns gated Gateway operations into three distinct
  * authority classes the frozen wiring contract requires (read, continue,
  * create) and reconciles ephemeral `host_live` frames against the durable
  * Session Log. It owns no Gateway framing: it drives the real
@@ -71,7 +71,7 @@ export interface HostSessionTransport {
   ): Promise<HostCancelResult>;
   submitTurn(
     input: { requestId: string; sessionId: string; prompt: string },
-    options?: { signal?: AbortSignal; timeoutMs?: number; submissionScope?: string },
+    options?: { signal?: AbortSignal; timeoutMs?: number; submissionScope?: string; admitOnly?: boolean },
   ): Promise<TurnOutcome>;
   lookup(
     input: { requestId: string },
@@ -209,7 +209,8 @@ export class HostConversation {
   readonly canRead: boolean;
   readonly #transport: HostSessionTransport;
   readonly #replica: SessionReplica;
-  readonly #drafts = new Map<string, { kind: 'agent' | 'reasoning'; text: string }>();
+  readonly #drafts = new Map<string, Map<HostLiveDraft['kind'], string>>();
+  readonly #admissionSupported: boolean;
   readonly #tools = new Map<string, HostRunningTool>();
   readonly #settledAttempts = new Set<string>();
   readonly #durableToolCalls = new Set<string>();
@@ -223,6 +224,7 @@ export class HostConversation {
     workspaceId: string;
     canRead: boolean;
     liveSupported: boolean;
+    admissionSupported?: boolean;
     transport: HostSessionTransport;
     replica: SessionReplica;
   }) {
@@ -231,6 +233,7 @@ export class HostConversation {
     this.workspaceId = init.workspaceId;
     this.canRead = init.canRead;
     this.#liveSupported = init.liveSupported;
+    this.#admissionSupported = init.admissionSupported === true;
     this.#transport = init.transport;
     this.#replica = init.replica;
   }
@@ -299,10 +302,12 @@ export class HostConversation {
         throw error;
       }
       this.#applyFrames(result.frames);
-      if (result.nextLiveCheckpoint !== undefined) after = result.nextLiveCheckpoint;
+      if (result.nextLiveCheckpoint !== undefined) {
+        after = result.nextLiveCheckpoint;
+        this.#afterLiveCheckpoint = after;
+      }
       if (!result.hasMore || result.nextLiveCheckpoint === undefined) break;
     }
-    this.#afterLiveCheckpoint = after;
     return {
       status: { kind: 'ready' }, sessionId: this.sessionId, durable,
       drafts: this.#draftsForView(), runningTools: [...this.#tools.values()].filter((t) => !this.#superseded(t)),
@@ -319,15 +324,23 @@ export class HostConversation {
     return dshSubmissionScope(await this.#transport.connect());
   }
 
-  async submit(prompt: string, options: { requestId?: string; submissionScope?: string } = {}): Promise<TurnOutcome> {
+  async submit(prompt: string, options: { requestId?: string; submissionScope?: string; admitOnly?: boolean } = {}): Promise<TurnOutcome> {
     if (!prompt.trim()) throw new GatewayError('invalid_request', 'Enter an instruction');
     const requestId = options.requestId ?? randomUUID();
     const previous = this.#pending;
     const pending = { requestId };
     this.#pending = pending;
-    const wire = options.submissionScope === undefined ? undefined : { submissionScope: options.submissionScope };
+    const wire = {
+      ...(options.submissionScope === undefined ? {} : { submissionScope: options.submissionScope }),
+      ...(options.admitOnly && this.#admissionSupported ? { admitOnly: true } : {}),
+    };
     try {
       const outcome = await this.#transport.submitTurn({ requestId, sessionId: this.sessionId, prompt }, wire);
+      if (this.#pending === pending && previous?.requestId !== requestId && outcome.state === 'running') {
+        // The adapter may have restarted since the last turn. Its checkpoint
+        // belongs to the live feed, while the durable attempt IDs survive.
+        this.#discardTransient();
+      }
       if (this.#pending === pending && isTerminal(outcome.state)) this.#pending = undefined;
       return outcome;
     } catch (error) {
@@ -403,9 +416,11 @@ export class HostConversation {
         const payload = entry.payload;
         const toolCallId = isRecordLike(payload) && typeof payload.tool_call_id === 'string'
           ? payload.tool_call_id : undefined;
-        if (toolCallId !== undefined && isRecordLike(payload) && payload.status !== 'running') {
-          this.#durableToolCalls.add(toolCallId);
-          this.#tools.delete(toolCallId);
+        if (entry.attempt_id !== undefined && toolCallId !== undefined
+            && isRecordLike(payload) && payload.status !== 'running') {
+          const key = JSON.stringify([entry.attempt_id, toolCallId]);
+          this.#durableToolCalls.add(key);
+          this.#tools.delete(key);
         }
       }
     }
@@ -413,22 +428,24 @@ export class HostConversation {
 
   #applyFrames(frames: readonly HostLiveFrame[]): void {
     for (const frame of frames) {
-      if (this.#settledAttempts.has(frame.attemptId)) continue; // durable final already won
-      if (frame.toolCallId !== undefined && this.#durableToolCalls.has(frame.toolCallId)) continue;
+      if (!frame.attemptId || this.#settledAttempts.has(frame.attemptId)) continue; // durable final already won
+      const toolKey = frame.toolCallId === undefined ? undefined : JSON.stringify([frame.attemptId, frame.toolCallId]);
+      if (toolKey !== undefined && this.#durableToolCalls.has(toolKey)) continue;
       switch (frame.kind) {
         case 'text_delta':
         case 'thinking_delta': {
           if (typeof frame.text !== 'string' || frame.text.length === 0) break;
           const kind: 'agent' | 'reasoning' = frame.kind === 'thinking_delta' ? 'reasoning' : 'agent';
-          const current = this.#drafts.get(frame.attemptId);
-          this.#drafts.set(frame.attemptId, { kind, text: (current?.text ?? '') + frame.text });
+          const draft = this.#drafts.get(frame.attemptId) ?? new Map<HostLiveDraft['kind'], string>();
+          draft.set(kind, (draft.get(kind) ?? '') + frame.text);
+          this.#drafts.set(frame.attemptId, draft);
           break;
         }
         case 'tool_started':
         case 'tool_updated': {
-          if (frame.toolCallId === undefined) break;
-          const existing = this.#tools.get(frame.toolCallId);
-          this.#tools.set(frame.toolCallId, {
+          if (toolKey === undefined || frame.toolCallId === undefined) break;
+          const existing = this.#tools.get(toolKey);
+          this.#tools.set(toolKey, {
             toolCallId: frame.toolCallId,
             attemptId: frame.attemptId,
             status: 'running',
@@ -437,7 +454,7 @@ export class HostConversation {
           break;
         }
         case 'tool_finished':
-          if (frame.toolCallId !== undefined) this.#tools.delete(frame.toolCallId);
+          if (toolKey !== undefined) this.#tools.delete(toolKey);
           break;
         case 'run_settled':
           this.#clearAttempt(frame.attemptId);
@@ -451,14 +468,13 @@ export class HostConversation {
   #draftsForView(): readonly HostLiveDraft[] {
     const drafts: HostLiveDraft[] = [];
     for (const [attemptId, draft] of this.#drafts) {
-      if (draft.text.length === 0) continue;
-      drafts.push({ attemptId, kind: draft.kind, text: draft.text });
+      for (const [kind, text] of draft) drafts.push({ attemptId, kind, text });
     }
     return drafts;
   }
 
   #superseded(tool: HostRunningTool): boolean {
-    return this.#durableToolCalls.has(tool.toolCallId) || this.#settledAttempts.has(tool.attemptId);
+    return this.#settledAttempts.has(tool.attemptId);
   }
 
   #clearAttempt(attemptId: string): void {
@@ -569,7 +585,7 @@ export class HostSessionRequester {
     importAfter?: string;
   }): Promise<HostOperationResult<HostBindResult>> {
     const gate = await this.#gateHost(input.hostRef);
-    if (gate !== undefined) return { status: gate };
+    if (gate.status.kind !== 'ready') return { status: gate.status };
     const requestId = input.requestId ?? randomUUID();
     let importAfter = input.importAfter;
     let last: HostBindResult | undefined;
@@ -606,6 +622,7 @@ export class HostSessionRequester {
       workspaceId: input.workspaceId,
       canRead,
       liveSupported: true,
+      admissionSupported: gate.admissionSupported,
       transport: this.#transport,
       replica: this.#replica,
     });
@@ -620,7 +637,7 @@ export class HostSessionRequester {
     requestId?: string;
   }): Promise<HostOperationResult<HostCreatedSession>> {
     const gate = await this.#gateHost(input.hostRef);
-    if (gate !== undefined) return { status: gate };
+    if (gate.status.kind !== 'ready') return { status: gate.status };
     const requestId = input.requestId ?? randomUUID();
     let created: HostCreatedSession;
     try {
@@ -639,6 +656,7 @@ export class HostSessionRequester {
       workspaceId: input.workspaceId,
       canRead: true,
       liveSupported: true,
+      admissionSupported: gate.admissionSupported,
       transport: this.#transport,
       replica: this.#replica,
     });
@@ -646,17 +664,15 @@ export class HostSessionRequester {
   }
 
   /**
-   * Gate a host before a bind/create: no capability means unavailable, a host
-   * that is gone is disabled, and a host that does not advertise the operation
-   * is unsupported. Nothing falls through to a guessed operation.
+   * Resolve the host and its advertised admission support before bind/create.
    */
-  async #gateHost(hostRef: string): Promise<HostUiStatus | undefined> {
-    const described = await this.describe();
-    if (described.status.kind === 'unavailable') return described.status;
-    if (described.status.kind === 'no_hosts') return { kind: 'disabled', hostRef };
-    if (described.status.kind !== 'ready') return described.status;
-    if (!described.hosts.some((host) => host.hostRef === hostRef)) return { kind: 'disabled', hostRef };
-    return undefined;
+  async #gateHost(hostRef: string): Promise<{ status: HostUiStatus; admissionSupported: boolean }> {
+    const { status, hosts } = await this.describe();
+    const host = hosts.find((candidate) => candidate.hostRef === hostRef);
+    if (status.kind === 'no_hosts' || (status.kind === 'ready' && host === undefined)) {
+      return { status: { kind: 'disabled', hostRef }, admissionSupported: false };
+    }
+    return { status, admissionSupported: host?.operations.includes('submit_admission') === true };
   }
 }
 

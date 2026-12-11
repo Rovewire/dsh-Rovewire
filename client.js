@@ -63,12 +63,12 @@ window.__ModuleLoader__.load({
           return getStorage();
         }
 
-        async function dispatch(saved, key, requestId, prompt, recover) {
+        async function dispatch(saved, key, requestId, prompt, recover, resendMissing) {
           var result;
           try {
             var body = { sessionId: sessionId, submissionScope: scope, requestId: requestId, prompt: prompt };
             result = await send(recover ? 'recoverTurn' : 'submit', body);
-            if (recover && result.receiptMissing === true) result = await send('submit', body);
+            if (recover && resendMissing && result.receiptMissing === true) result = await send('submit', body);
           } catch (error) {
             throw new Error((host ? 'Remote outcome is unknown. Check the saved submission. ' : 'Remote outcome is unknown. Retry the saved submission. ') + error.message);
           }
@@ -109,12 +109,19 @@ window.__ModuleLoader__.load({
             saved.setItem(key, prompt);
             return dispatch(saved, key, id, prompt);
           },
+          check: async function (id) {
+            var saved = storage();
+            var key = prefix + id;
+            var prompt = saved.getItem(key);
+            if (prompt === null) return { settled: true };
+            return dispatch(saved, key, id, prompt, true);
+          },
           retry: async function (id) {
             var saved = storage();
             var key = prefix + id;
             var prompt = saved.getItem(key);
             if (prompt === null) throw new Error('This submission is no longer pending.');
-            return dispatch(saved, key, id, prompt, host);
+            return dispatch(saved, key, id, prompt, host, true);
           },
         };
       };
@@ -518,6 +525,38 @@ window.__ModuleLoader__.load({
       var dshCursor = -1;
       var hostWatch;
       var hostSyncing = false;
+      var hostSnapshot = view;
+      var optimistic;
+      var admittedRequest;
+      var renderedHostCursor;
+      var renderedHostRunning;
+      var renderedEcho;
+
+      function beginHostSend(prompt, requestId) {
+        if (!isHostBinding) return requestId;
+        var id = requestId || crypto.randomUUID();
+        optimistic = { text: prompt, occurredAt: Math.floor(Date.now() / 1000) };
+        projectHost(hostSnapshot);
+        return id;
+      }
+
+      function applySubmitResult(result, requestId) {
+        if (disposed) return;
+        if (isHostBinding) {
+          admittedRequest = result.settled === false ? requestId : undefined;
+          if (optimistic) optimistic.taskId = result.taskId;
+          if (!admittedRequest) optimistic = undefined;
+          projectHost(result.view || hostSnapshot);
+        } else if (result.view) {
+          project(result.view);
+        }
+        kickHost();
+      }
+
+      function discardOptimistic() {
+        optimistic = undefined;
+        if (isHostBinding && !disposed) projectHost(hostSnapshot);
+      }
 
       function sendPrompt(prompt, requestId) {
         return sender ? sender.submit(prompt, requestId) : action('submit', { sessionId: serverId, prompt: prompt });
@@ -540,10 +579,9 @@ window.__ModuleLoader__.load({
         update({ retryingDshSubmission: true, dshRetryError: null });
         try {
           var result = await sender.retry(id);
-          if (result.view) project(result.view);
+          applySubmitResult(result, id);
           if (isHostBinding) {
             update({ remoteSubmissionError: null });
-            kickHost();
           }
         } catch (error) {
           update({ dshRetryError: error.message });
@@ -637,11 +675,8 @@ window.__ModuleLoader__.load({
         update({ running: snapshot.running, lastAgentError: null });
       }
 
-      // Rebuild the whole host transcript from durable rows plus the ephemeral
-      // draft / running-tool overlay. A full rebuild (replace) makes the draft
-      // vanish the moment the durable final arrives and keeps a reload free of
-      // duplicates: there is never a second message or a second tool result.
-      function buildHostEntries(snapshot) {
+      // Reuse the native transcript projection for the local user echo.
+      function buildHostEntries(snapshot, pending) {
         var entries = [];
         var sequence = 0, turn = 0, step = 0, reasoning = '', stepOpen = false, turnOpen = false, toolId;
         var eventTime = 0;
@@ -664,7 +699,9 @@ window.__ModuleLoader__.load({
           appendType('turn/end', { turn: turn, reason: { kind: status === 'completed' ? 'completed' : 'interrupted' } });
           turnOpen = false;
         }
-        (snapshot.rows || []).forEach(function (row) {
+        var rows = snapshot.rows || [];
+        if (pending) rows = rows.concat(Object.assign({ kind: 'user' }, pending));
+        rows.forEach(function (row) {
           if (Number.isSafeInteger(row.occurredAt)) eventTime = row.occurredAt * 1000;
           switch (row.kind) {
             case 'user':
@@ -710,19 +747,26 @@ window.__ModuleLoader__.load({
               break;
           }
         });
-        if (!snapshot.running) endTurn('completed');
-        // The durable transcript renders durable rows only. Transient drafts and
-        // running tool rows are shown by the live strip in RemoteMain, so a
-        // reload never duplicates a draft, a tool result, or a final.
+        if (!snapshot.running && !pending) endTurn('completed');
         return entries;
       }
 
       function projectHost(snapshot) {
-        eventSource.replace(buildHostEntries(snapshot), false);
-        update({ running: busy || snapshot.running === true, lastAgentError: null });
-        // Surface the ephemeral overlay (draft text + running tool rows) to the
-        // main pane through the store, since the durable transcript stays
-        // durable-only and must not repeat these transient rows.
+        if (disposed || snapshot.confirmedCursor < hostSnapshot.confirmedCursor) return;
+        // Wait for the receipt to identify any durable replacement for the echo.
+        if (snapshot !== hostSnapshot && optimistic && !optimistic.taskId) return;
+        hostSnapshot = snapshot;
+        if (optimistic && optimistic.taskId && snapshot.rows.some(function (row) {
+          return row.kind === 'user' && row.taskId === optimistic.taskId;
+        })) optimistic = undefined;
+        if (renderedHostCursor !== snapshot.confirmedCursor || renderedEcho !== optimistic
+            || renderedHostRunning !== snapshot.running) {
+          eventSource.replace(buildHostEntries(snapshot, optimistic), false);
+          renderedHostCursor = snapshot.confirmedCursor;
+          renderedHostRunning = snapshot.running;
+          renderedEcho = optimistic;
+        }
+        update({ running: busy || !!admittedRequest || snapshot.running === true, lastAgentError: null });
         if (storeUpdate) storeUpdate({
           hostDraft: snapshot.drafts || [],
           hostRunningTools: snapshot.runningTools || [],
@@ -755,22 +799,36 @@ window.__ModuleLoader__.load({
         if (hostSyncing) { hostWatch = setTimeout(followHost, 200); return; }
         if (followFailures.host >= FOLLOW_LIMIT) { update({ lastAgentError: '同步已暂停，请手动刷新或重新打开会话' }); return; }
         hostSyncing = true;
-        action('sync', { sessionId: serverId }).then(function (result) {
-          hostSyncing = false;
+        action('sync', { sessionId: serverId }).then(async function (result) {
           if (disposed) return;
           if (result.status !== 'ok') throw Object.assign(new Error(result.message), { code: result.code });
           followFailures.host = 0;
           project(result.view);
-          // Live tail only while the host reports running; idle stops.
-          if (result.view && result.view.running) hostWatch = setTimeout(followHost, 400);
+          if (admittedRequest && !result.view.running) {
+            try {
+              var receipt = await sender.check(admittedRequest);
+              if (disposed) return;
+              if (receipt.settled) {
+                admittedRequest = undefined;
+                discardOptimistic();
+              }
+              if (receipt.view) project(receipt.view);
+            } catch (error) {
+              if (disposed) return;
+              admittedRequest = undefined;
+              discardOptimistic();
+              update({ remoteSubmissionError: error.message });
+            }
+            refreshSubmissions();
+          }
+          if (busy || admittedRequest || hostSnapshot.running) hostWatch = setTimeout(followHost, 250);
         }).catch(function (error) {
-          hostSyncing = false;
           if (disposed) return;
           if (isAccessFailure(error)) { loseAccess(error); return; }
           followFailures.host += 1;
           update({ lastAgentError: error.message });
           if (followFailures.host < FOLLOW_LIMIT) hostWatch = setTimeout(followHost, 1500);
-        });
+        }).finally(function () { hostSyncing = false; });
       }
 
       function followDsh() {
@@ -835,20 +893,22 @@ window.__ModuleLoader__.load({
           submission = undefined;
           busy = true;
           update({ running: true, promptAttempted: true, lastAgentError: null, remoteSubmissionError: null });
-          return sendPrompt(content.map(function (part) { return part.text; }).join('\n'), pending && pending.requestId)
+          var prompt = content.map(function (part) { return part.text; }).join('\n');
+          var id = beginHostSend(prompt, pending && pending.requestId);
+          return sendPrompt(prompt, id)
             .then(function (result) {
               if (result.status !== 'ok') throw Object.assign(new Error(result.message || 'Remote submission failed'), { code: result.code });
               busy = false;
-              if (result.view) project(result.view);
-              kickHost();
+              applySubmitResult(result, id);
               if (pending) { pending.input.onAccept && pending.input.onAccept(); pending.input.onRetire && pending.input.onRetire({ reason: 'observed', attachments: [] }); }
               return { ok: true, value: { accepted: true } };
             }).catch(function (error) {
               var message = error.code ? error.message + ' (' + error.code + ')' : error.message;
-              update({ running: false, remoteSubmissionError: message });
+              busy = false;
+              discardOptimistic();
+              update({ running: isHostBinding && hostSnapshot.running, remoteSubmissionError: message });
               kickHost();
               if (pending && pending.input.onRetire) pending.input.onRetire({ reason: 'failed' });
-              busy = false;
               return { ok: false, error: { code: 'rovewire/failed', message: error.message, details: {} } };
             }).finally(refreshSubmissions);
         },
@@ -857,18 +917,19 @@ window.__ModuleLoader__.load({
         loadThrough: function () { return Promise.resolve(); }, consumeOlder: function () { return false; },
         submit: function (prompt) {
           if (!prompt || !prompt.trim()) return Promise.reject(new Error('Enter an instruction'));
-          if (busy) return Promise.reject(new Error('The previous turn must be resolved first'));
+          if (busy || (isHostBinding && sessionState.getSnapshot().running)) return Promise.reject(new Error('The previous turn must be resolved first'));
           busy = true;
           update({ running: true, remoteSubmissionError: null });
-          return sendPrompt(prompt).then(function (result) {
+          var id = beginHostSend(prompt);
+          return sendPrompt(prompt, id).then(function (result) {
             if (result.status !== 'ok') throw Object.assign(new Error(result.message || 'Remote submission failed'), { code: result.code });
             busy = false;
-            if (result.view) project(result.view);
-            kickHost();
+            applySubmitResult(result, id);
             return result;
           }).catch(function (error) {
             busy = false;
-            update({ running: false, remoteSubmissionError: error.message });
+            discardOptimistic();
+            update({ running: isHostBinding && hostSnapshot.running, remoteSubmissionError: error.message });
             kickHost();
             throw error;
           }).finally(refreshSubmissions);
@@ -1365,12 +1426,12 @@ window.__ModuleLoader__.load({
             ? h('div', { 'data-host-live': '', style: tokenStyle({ display: 'flex', flexDirection: 'column', gap: 4,
                 padding: '8px 20px', flexShrink: 0, maxHeight: '25%', overflowY: 'auto', borderBottom: '0.5px solid var(--dsw-alias-border-l3)',
                 background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-secondary)', fontSize: 13 }) },
-                (snapshot.hostDraft || []).map(function (draft, i) {
-                  return h('div', { key: 'draft' + i, 'data-host-draft': '', 'data-attempt': draft.attemptId,
-                    style: tokenStyle({ whiteSpace: 'pre-wrap' }) }, draft.text);
+                (snapshot.hostDraft || []).map(function (draft) {
+                  return h('div', { key: draft.attemptId + '/' + draft.kind, 'data-host-draft': '', 'data-attempt': draft.attemptId, 'data-kind': draft.kind,
+                    style: tokenStyle({ whiteSpace: 'pre-wrap' }) }, draft.kind === 'reasoning' ? '思考：' + draft.text : draft.text);
                 }),
-                (snapshot.hostRunningTools || []).map(function (tool, i) {
-                  return h('div', { key: 'tool' + i, 'data-host-running-tool': '', 'data-status': tool.status || 'running',
+                (snapshot.hostRunningTools || []).map(function (tool) {
+                  return h('div', { key: tool.attemptId + '/' + tool.toolCallId, 'data-host-running-tool': '', 'data-status': tool.status || 'running',
                     'data-tool-call-id': tool.toolCallId, style: tokenStyle({ display: 'flex', alignItems: 'center', gap: 6 }) },
                     h('span', { style: tokenStyle({ display: 'inline-block', width: 8, height: 8, borderRadius: 4,
                       background: 'var(--dsw-alias-state-business-primary)' }) }),

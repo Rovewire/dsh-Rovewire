@@ -188,21 +188,21 @@ export class HostSessionRequesterUi {
     try {
       outcome = recover
         ? await entry.conversation.recoverTurn(requestId, submissionScope)
-        : await entry.conversation.submit(text(body.prompt, 'prompt'), { requestId, submissionScope });
+        : await entry.conversation.submit(text(body.prompt, 'prompt'), { requestId, submissionScope, admitOnly: true });
     } catch (error) {
       return { ...this.#failureFor(error), settled: !recover && rejectedBeforeAdmission(error) };
     }
     if (outcome === null) {
       return { status: 'error', code: 'not_found', receiptMissing: true, message: 'The Gateway has no receipt for this request yet.' };
     }
-    const { state } = outcome;
+    const { state, task_id: taskId } = outcome;
     const settled = isTerminal(state);
     if (state === 'outcome_unknown' || state === 'failed' || state === 'cancelled') {
       return { status: 'error', code: state, message: 'Host turn status: ' + state, settled };
     }
     // A failed projection must not hide the authoritative turn receipt.
-    const view = await this.#read(entry.conversation, key).catch(() => undefined);
-    return { status: 'ok', view, settled, turnState: state };
+    const view = settled ? await this.#read(entry.conversation, key).catch(() => undefined) : undefined;
+    return { status: 'ok', view, settled, taskId, turnState: state };
   }
 
   async #detail(key: string, cursor: number): Promise<object> {

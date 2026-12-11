@@ -983,7 +983,7 @@ export class GatewayTransport implements ConnectionTransport {
   }
 
   /** submit_turn: idempotent on request_id. */
-  async submitTurn(input: SubmitTurnInput, options?: GatewayCallOptions): Promise<TurnOutcome> {
+  async submitTurn(input: SubmitTurnInput, options?: GatewayCallOptions & { admitOnly?: boolean }): Promise<TurnOutcome> {
     assertRequestKey(input.requestId, 'requestId');
     if (!isSessionId(input.sessionId)) {
       throw new GatewayError('ingress_rejected', "'sessionId' must be a Core session identity");
@@ -992,7 +992,7 @@ export class GatewayTransport implements ConnectionTransport {
       throw new GatewayError('ingress_rejected', "'prompt' must be a non-empty string");
     }
     const data = await this.#invoke(
-      'submit_turn',
+      options?.admitOnly ? 'host_submit' : 'submit_turn',
       { request_id: input.requestId, session_id: input.sessionId, prompt: input.prompt },
       options,
     );

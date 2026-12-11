@@ -93,3 +93,43 @@ test('Pi history projects real millisecond dates and closes imported turns after
   assert.equal(entries.at(-1)?.type, 'turn/end');
   assert.equal(entries.at(-1)?.time, answer?.time);
 });
+
+test('Pi send renders a local echo before the receipt and replaces it with one durable row', async () => {
+  const bundle = await text('client.js');
+  const factory = bundle.slice(bundle.indexOf('function createBinding('), bundle.indexOf('function unsupported()'));
+  let rendered: { event: { type: string } }[] = [];
+  const create = runInNewContext('(' + factory.trim() + ')', {
+    createScope: () => ({ ctx: {} }),
+    createSnapshotStore: (initial: unknown) => {
+      let value = initial;
+      return { getSnapshot: () => value, set: (next: unknown) => { value = next; } };
+    },
+    MutableSessionEventSource: class {
+      replace(entries: typeof rendered) { rendered = entries; }
+    },
+    sessionBindingAdapter: { register: () => () => {} },
+    unsupported: () => { throw new Error('Unexpected unsupported action'); },
+    crypto: { randomUUID: () => 'request-1' },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+  const idle = { kind: 'host', confirmedCursor: 0, running: false, rows: [] };
+  let resolve!: (receipt: object) => void;
+  const receipt = new Promise<object>((done) => { resolve = done; });
+  const binding = create({}, { sessionId: 'pi' }, idle, null, () => {}, {
+    pending: () => [],
+    submit: () => receipt,
+  });
+  const countUser = () => rendered.filter(({ event }) => event.type === 'user/message').length;
+  const sending = binding.session.prompt([{ type: 'text', text: 'hello Pi' }]);
+  assert.equal(countUser(), 1);
+  assert.equal(binding.session.getSnapshot().running, true);
+  resolve({ status: 'ok', settled: false, taskId: 'task-1' });
+  await sending;
+  binding.project({
+    ...idle, confirmedCursor: 1, running: true,
+    rows: [{ kind: 'user', taskId: 'task-1', text: 'hello Pi' }],
+  });
+  assert.equal(countUser(), 1);
+  binding.release();
+});

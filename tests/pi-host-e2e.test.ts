@@ -44,7 +44,8 @@ const MODEL = 'dsh2pi-e2e-model';
 const WS = 'ws';
 const NATIVE = 'native-e2e';
 const STRICT = process.env.ROVEWIRE_PI_HOST_STRICT_ARTIFACT === '1';
-const CACHE = '/tmp/dsh2pi-e2e-cache';
+const TEMP_ROOT = process.env.ROVEWIRE_PI_HOST_TEMP_ROOT ?? '/tmp';
+const CACHE = join(TEMP_ROOT, 'dsh2pi-e2e-cache');
 
 const target = process.env.ROVEWIRE_PI_HOST_GATEWAY_TARGET ?? join(repositoryRoot(), '.test-dist', 'rust-gateway-target', 'debug');
 const bridge = join(target, 'rovewire-gateway-bridge');
@@ -109,7 +110,7 @@ function ensureCache(from: string, t: { diagnostic(message: string): void; after
       hash(artifact);
     }
     const artifactDigest = digest.digest('hex');
-    directory = mkdtempSync('/tmp/dsh2pi-strict-' + artifactDigest + '-');
+    directory = mkdtempSync(join(TEMP_ROOT, 'dsh2pi-strict-' + artifactDigest + '-'));
     const cleanup = directory;
     t.after(() => rmSync(cleanup, { recursive: true, force: true }));
     cpSync(bridge, join(directory, 'rovewire-gateway-bridge'));
@@ -192,7 +193,7 @@ async function startMock(): Promise<{ baseUrl: string; requests: () => number; c
       await delay(1600);
       res.write(sse(chunk({
         role: 'assistant',
-        tool_calls: [{ index: 0, id: 'call_e2e_bash', type: 'function', function: { name: 'bash', arguments: '{"command":"echo e2e-tool-ok"}' } }],
+        tool_calls: [{ index: 0, id: 'call_e2e_bash', type: 'function', function: { name: 'bash', arguments: '{"command":"sleep 1 && echo e2e-tool-ok"}' } }],
       })));
       res.write(sse(chunk({}, 'tool_calls')));
       res.write('data: [DONE]\n\n');
@@ -353,7 +354,7 @@ async function createStackOptions(
   ctx: { mockBaseUrl: string; cache: ReturnType<typeof ensureCache>; marker: string },
   grants: 'enabled' | 'continue-only' | 'disabled',
 ): Promise<Stack> {
-  const state = mkdtempSync('/tmp/dsh2pi-stack-');
+  const state = mkdtempSync(join(TEMP_ROOT, 'dsh2pi-stack-'));
   const workspace = join(state, 'workspace');
   mkdirSync(workspace, { recursive: true });
   const sessionDir = join(state, 'sessions');
@@ -521,63 +522,37 @@ test('real chain: DSH requester -> Rust Gateway -> pi adapter -> Pi 1.8.0', { sk
 
     // ---- slow reply: live draft + tool row before settlement; durable final once
     const runPrompt = 'E2E_TOOL please inspect';
-    let settled = false;
-    const submitP = conversation.submit(runPrompt).finally(() => { settled = true; });
-    const liveViewP = conversation.pollLive().then(
-      (v) => ({ ok: true as const, v }), (e) => ({ ok: false as const, e }));
-    // Concurrent raw host_live + a second submit straight to the real adapter.
+    const requestId = randomUUID();
+    const receipt = await conversation.submit(runPrompt, { requestId, admitOnly: true });
+    assert.equal(receipt.state, 'running', 'the stdio submit reply precedes Pi settlement');
+    const replayedAdmission = await conversation.submit(runPrompt, { requestId, admitOnly: true });
+    assert.deepEqual(replayedAdmission, receipt, 'an admission retry returns the same task and attempt');
+    await assert.rejects(
+      conversation.submit('E2E_BUSY second submit', { admitOnly: true }),
+      { code: 'session_busy' },
+    );
+
     const seen = { text: false, tool: false };
     const liveTexts: string[] = [];
-    let polling = true;
-    const liveLoop = (async () => {
-      while (polling) {
-        try {
-          const reply = await adapterRequest(enabled.adapterAddress, enabled.token, enabled.identity,
-            { op: 'live', session_id: bindingId, max_frames: 64 });
-          if (reply.ok === true && reply.data?.frames) {
-            for (const frame of reply.data.frames) {
-              if (typeof frame.text === 'string') liveTexts.push(frame.text);
-              if (!settled && frame.kind === 'text_delta') seen.text = true;
-              if (!settled && frame.kind === 'tool_started') seen.tool = true;
-            }
-          }
-        } catch { /* adapter busy / closed */ }
-        await delay(120);
+    const deadline = Date.now() + 120_000;
+    let outcome = await conversation.recoverTurn(requestId);
+    while (outcome?.state === 'running' && Date.now() < deadline) {
+      await conversation.refresh({ reconnect: false });
+      const view = await conversation.pollLive();
+      const hasFinal = view.durable.rows.some((row) => row.kind === 'agent' && row.text.includes('Final answer'));
+      if (!hasFinal) {
+        seen.text ||= view.drafts.some((draft) => draft.kind === 'agent' && draft.attemptId === receipt.attempt_id);
+        seen.tool ||= view.runningTools.some((tool) => tool.attemptId === receipt.attempt_id);
       }
-    })();
-    await delay(1300);
-    const busyReply = await adapterRequest(enabled.adapterAddress, enabled.token, enabled.identity,
-      { op: 'submit', session_id: bindingId, request_id: 'busy-' + randomUUID().slice(0, 8), prompt: 'E2E_BUSY second submit' });
-    const outcome = await submitP;
-    polling = false;
-    await liveLoop;
-    const liveRes = await liveViewP;
-
-    assert.equal(outcome.state, 'completed');
-    assert.equal(seen.text, true, 'a text draft was observed live before settlement');
-    assert.equal(seen.tool, true, 'a tool_started row was observed live before settlement');
-    assert.equal(busyReply.ok, false, 'a second submit while running must be refused');
-    assert.ok(['busy', 'session_busy'].includes(String(busyReply.error?.code)),
-      'busy refusal code: ' + String(busyReply.error?.code));
-    t.diagnostic('4) live-before-settle: draft=' + seen.text + ' tool=' + seen.tool + ' busyCode=' + String(busyReply.error?.code));
-
-    // DSH-side overlay: the pre-settlement durable snapshot plus buffered live frames.
-    let liveOverlayOk = false;
-    if (!liveRes.ok) {
-      const rawLive = await adapterRequest(enabled.adapterAddress, enabled.token, enabled.identity,
-        { op: 'live', session_id: bindingId, max_frames: 8 }).catch((e) => ({ err: String(e) }));
-      t.diagnostic('4b) DSH pollLive failed: ' + String((liveRes.e as any)?.message) +
-        ' rawAdapterLive=' + JSON.stringify(rawLive).slice(0, 800));
-    } else {
-      const liveView = liveRes.v;
-      assert.ok(liveView.drafts.length > 0, 'HostConversation surfaces a live text draft');
-      assert.ok(liveView.runningTools.length > 0, 'HostConversation surfaces a running tool row');
-      assert.equal(liveView.durable.rows.some((r) => r.kind === 'agent' && (r as any).text.includes('Final answer')),
-        false, 'durable view at poll time still lacks the final');
-      liveOverlayOk = true;
+      liveTexts.push(...view.drafts.map((draft) => draft.text), ...view.runningTools.map((tool) => tool.summary));
+      await delay(120);
+      outcome = await conversation.recoverTurn(requestId);
     }
-    t.diagnostic('4c) DSH live overlay verified=' + liveOverlayOk);
-    assert.equal(liveOverlayOk, true, 'DSH host_live overlay must be visible before settlement');
+    assert.equal(outcome?.state, 'completed');
+    assert.equal(outcome?.task_id, receipt.task_id);
+    assert.equal(seen.text, true, 'the same stdio link renders text before durable settlement');
+    assert.equal(seen.tool, true, 'the same stdio link renders a tool before durable settlement');
+    t.diagnostic('4) early receipt, idempotent replay, live draft and live tool on the same stdio link');
 
     await conversation.refresh();
     const settledView = await conversation.read();

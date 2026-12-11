@@ -291,6 +291,7 @@ test('live text is an attempt-scoped draft and tool_started is a running row', a
   assert.ok(attemptId && toolCallId);
   gateway.pushLive('pi-live', [
     { kind: 'text_delta', attemptId, text: 'partial draft ' },
+    { kind: 'thinking_delta', attemptId, text: 'thinking separately' },
     { kind: 'text_delta', attemptId, text: 'continues' },
     { kind: 'tool_started', attemptId, toolCallId, status: 'running', text: 'Reading the workspace' },
   ]);
@@ -299,6 +300,7 @@ test('live text is an attempt-scoped draft and tool_started is a running row', a
   const draft = view.drafts.find((entry) => entry.attemptId === attemptId);
   assert.equal(draft?.kind, 'agent');
   assert.equal(draft?.text, 'partial draft continues');
+  assert.equal(view.drafts.find((entry) => entry.kind === 'reasoning')?.text, 'thinking separately');
   const running = view.runningTools.find((entry) => entry.toolCallId === toolCallId);
   assert.equal(running?.status, 'running');
 
