@@ -53,6 +53,7 @@ import {
   type ConnectionTransport,
   type NegotiateInput,
   type PeerEvent,
+  type SubmitAck,
 } from './transport.js';
 
 /** Capabilities this build offers during negotiation. */
@@ -106,6 +107,7 @@ export interface SubmitRequest {
 export interface SubmitResult {
   readonly requestId: string;
   readonly taskId: string;
+  /** The saved resume position, including any progress made before a replay. */
   readonly cursor: string;
   readonly binding: RequestBinding;
 }
@@ -235,6 +237,12 @@ function assertTaskMatches(binding: RequestBinding, receipt: Receipt): void {
   }
 }
 
+function assertSubmissionMatches(current: RequestBinding, request: RequestBinding): void {
+  if (current.workerId !== request.workerId || current.inputDigest !== request.inputDigest) {
+    throw new ClientError('client_invalid_input', 'Request ID is already bound to a different worker or input');
+  }
+}
+
 /**
  * Default client over any {@link ConnectionTransport}.
  *
@@ -251,7 +259,7 @@ export class DefaultPeerClient implements PeerClient {
   #capabilities: readonly string[];
   #negotiation: Negotiation | undefined;
   #negotiating: Promise<Negotiation> | undefined;
-  readonly #recoveryCommits = new Map<string, Promise<RecoveredRequest | null>>();
+  readonly #bindingCommits = new Map<string, Promise<unknown>>();
   #closed = false;
 
   constructor(options: PeerClientOptions) {
@@ -275,41 +283,40 @@ export class DefaultPeerClient implements PeerClient {
   async submit(input: SubmitRequest, options?: CallOptions): Promise<SubmitResult> {
     this.#assertOpen();
     const requestId = input.requestId ?? generateRequestId();
+    const { workerId, inputDigest, capability, payload } = input;
     assertClientRequestId(requestId);
-    assertClientDigest(input.workerId, 'workerId');
-    assertClientDigest(input.inputDigest, 'inputDigest');
-    if (!CAPABILITY_PATTERN.test(input.capability)) {
+    assertClientDigest(workerId, 'workerId');
+    assertClientDigest(inputDigest, 'inputDigest');
+    if (!CAPABILITY_PATTERN.test(capability)) {
       throw new ClientError('client_invalid_input', 'capability must be a lowercase capability name');
     }
-    if (input.payload !== undefined && !isJsonValue(input.payload)) {
+    if (payload !== undefined && !isJsonValue(payload)) {
       throw new ClientError('client_invalid_input', 'payload must be JSON-serializable');
     }
 
+    const pending: RequestBinding = { requestId, workerId, inputDigest, state: 'pending' };
+    const known = await this.store.read(requestId);
+    if (known) assertSubmissionMatches(known, pending);
+
     const negotiation = await this.#ensureNegotiated(options);
-    if (!negotiation.capabilities.includes(input.capability)) {
+    if (!negotiation.capabilities.includes(capability)) {
       throw new ClientError(
         'client_protocol_violation',
-        `Peer did not negotiate capability '${input.capability}'`,
+        `Peer did not negotiate capability '${capability}'`,
       );
     }
 
-    // Write-ahead: the identity exists locally before the peer can know it.
-    const pending: RequestBinding = {
-      requestId,
-      workerId: input.workerId,
-      inputDigest: input.inputDigest,
-      state: 'pending',
-    };
-    await this.store.write(pending);
+    // Another submit can reserve the ID during negotiation. Only the first
+    // submission writes a pending row. A replay keeps the existing evidence.
+    await this.#commitBinding(requestId, async () => {
+      const current = await this.store.read(requestId);
+      if (current) return assertSubmissionMatches(current, pending);
+      if (known) throw new ClientError('client_unknown_request', 'Request was removed during negotiation');
+      await this.store.write(pending);
+    });
 
     const ack = await this.transport.submit(
-      {
-        requestId,
-        workerId: input.workerId,
-        inputDigest: input.inputDigest,
-        capability: input.capability,
-        ...(input.payload === undefined ? {} : { payload: input.payload }),
-      },
+      { requestId, workerId, inputDigest, capability, ...(payload === undefined ? {} : { payload }) },
       options,
     );
     if (ack.requestId !== requestId) {
@@ -319,9 +326,28 @@ export class DefaultPeerClient implements PeerClient {
       throw new ClientError('client_protocol_violation', 'Peer returned a malformed submit acknowledgement');
     }
 
-    const binding: RequestBinding = { ...pending, taskId: ack.taskId, state: 'running', cursor: ack.cursor };
-    await this.store.write(binding);
-    return { requestId, taskId: ack.taskId, cursor: ack.cursor, binding };
+    const binding = await this.#commitBinding(requestId, () => this.#commitAcceptance(pending, ack));
+    return { requestId, taskId: ack.taskId, cursor: binding.cursor ?? ack.cursor, binding };
+  }
+
+  async #commitAcceptance(request: RequestBinding, ack: SubmitAck): Promise<RequestBinding> {
+    const current = await this.store.read(request.requestId);
+    if (!current || current.workerId !== request.workerId || current.inputDigest !== request.inputDigest) {
+      throw new ClientError('client_protocol_violation', 'Request binding changed during submission');
+    }
+    if (current.taskId !== undefined && current.taskId !== ack.taskId) {
+      throw new ClientError('client_protocol_violation', 'Peer acknowledged a different accepted task');
+    }
+    // Acceptance proves neither current liveness nor a later stream position.
+    if (current.taskId && current.cursor && current.state !== 'pending') return current;
+    const updated: RequestBinding = {
+      ...current,
+      taskId: ack.taskId,
+      state: current.state === 'pending' ? 'running' : current.state,
+      cursor: current.cursor ?? ack.cursor,
+    };
+    await this.store.write(updated);
+    return updated;
   }
 
   async lookupReceipt(requestId: string, options?: CallOptions): Promise<Receipt> {
@@ -538,16 +564,19 @@ export class DefaultPeerClient implements PeerClient {
     if (binding === null) return null;
     const receipt = await this.#lookup(binding, options);
 
-    // Lookups can run concurrently. Serialize the local read and write for
-    // each request so two first receipts cannot bind it to different tasks.
-    const commit = () => this.#commitRecovery(binding, receipt);
-    const previous = this.#recoveryCommits.get(requestId);
+    return this.#commitBinding(requestId, () => this.#commitRecovery(binding, receipt));
+  }
+
+  // A receipt and a submit reply can both supply the first accepted task ID.
+  // Serialize only the local read/modify/write, never a peer round trip.
+  async #commitBinding<T>(requestId: string, commit: () => Promise<T>): Promise<T> {
+    const previous = this.#bindingCommits.get(requestId);
     const pending = previous ? previous.then(commit, commit) : commit();
-    this.#recoveryCommits.set(requestId, pending);
+    this.#bindingCommits.set(requestId, pending);
     try {
       return await pending;
     } finally {
-      if (this.#recoveryCommits.get(requestId) === pending) this.#recoveryCommits.delete(requestId);
+      if (this.#bindingCommits.get(requestId) === pending) this.#bindingCommits.delete(requestId);
     }
   }
 
