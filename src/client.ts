@@ -229,6 +229,12 @@ export function stateForReceipt(receipt: Receipt): RequestState {
   }
 }
 
+function assertTaskMatches(binding: RequestBinding, receipt: Receipt): void {
+  if (binding.taskId !== undefined && receipt.state !== 'not_found' && receipt.taskId !== binding.taskId) {
+    throw new ClientError('client_protocol_violation', 'Lookup receipt belongs to a different accepted task');
+  }
+}
+
 /**
  * Default client over any {@link ConnectionTransport}.
  *
@@ -245,6 +251,7 @@ export class DefaultPeerClient implements PeerClient {
   #capabilities: readonly string[];
   #negotiation: Negotiation | undefined;
   #negotiating: Promise<Negotiation> | undefined;
+  readonly #recoveryCommits = new Map<string, Promise<RecoveredRequest | null>>();
   #closed = false;
 
   constructor(options: PeerClientOptions) {
@@ -324,12 +331,14 @@ export class DefaultPeerClient implements PeerClient {
     if (binding === null) {
       throw new ClientError('client_unknown_request', `No local binding for request ${requestId}`);
     }
+    return await this.#lookup(binding, options);
+  }
+
+  async #lookup(binding: RequestBinding, options?: CallOptions): Promise<Receipt> {
     const negotiation = await this.#ensureNegotiated(options);
-    const ack = await this.transport.lookupReceipt({ requestId, workerId: binding.workerId }, options);
+    const ack = await this.transport.lookupReceipt({ requestId: binding.requestId, workerId: binding.workerId }, options);
     const receipt = decodeLookupOutput(ack.receipt, negotiation.requesterId);
-    if (binding.taskId !== undefined && receipt.state !== 'not_found' && receipt.taskId !== binding.taskId) {
-      throw new ClientError('client_protocol_violation', 'Lookup receipt belongs to a different accepted task');
-    }
+    assertTaskMatches(binding, receipt);
     return receipt;
   }
 
@@ -527,15 +536,35 @@ export class DefaultPeerClient implements PeerClient {
     // Read first: a corrupt binding must fail locally, before any peer contact.
     const binding = await this.store.read(requestId);
     if (binding === null) return null;
-    const receipt = await this.lookupReceipt(requestId, options);
+    const receipt = await this.#lookup(binding, options);
+
+    // Lookups can run concurrently. Serialize the local read and write for
+    // each request so two first receipts cannot bind it to different tasks.
+    const commit = () => this.#commitRecovery(binding, receipt);
+    const previous = this.#recoveryCommits.get(requestId);
+    const pending = previous ? previous.then(commit, commit) : commit();
+    this.#recoveryCommits.set(requestId, pending);
+    try {
+      return await pending;
+    } finally {
+      if (this.#recoveryCommits.get(requestId) === pending) this.#recoveryCommits.delete(requestId);
+    }
+  }
+
+  async #commitRecovery(binding: RequestBinding, receipt: Receipt): Promise<RecoveredRequest | null> {
     // Cancellation and event checkpoints can advance while the peer is answering.
-    const current = await this.store.read(requestId);
+    const current = await this.store.read(binding.requestId);
     if (current === null) return null;
+    if (current.workerId !== binding.workerId || current.inputDigest !== binding.inputDigest) {
+      throw new ClientError('client_protocol_violation', 'Request binding changed during receipt lookup');
+    }
+    assertTaskMatches(current, receipt);
     const confirmedCancellation = current.cancellation?.terminalConfirmed === true &&
       receipt.state === 'exited' && isCancelledExitCode(receipt.exitCode);
     const state = confirmedCancellation ? 'cancelled' : stateForReceipt(receipt);
-    if (state === current.state) return { binding: current, receipt };
-    const updated: RequestBinding = { ...current, state };
+    const taskId = receipt.state === 'not_found' ? current.taskId : receipt.taskId;
+    if (state === current.state && taskId === current.taskId) return { binding: current, receipt };
+    const updated: RequestBinding = { ...current, state, ...(taskId === undefined ? {} : { taskId }) };
     await this.store.write(updated);
     return { binding: updated, receipt };
   }
