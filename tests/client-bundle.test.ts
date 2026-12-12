@@ -99,6 +99,60 @@ async function text(relative: string): Promise<string> {
   return await readFile(join(root, relative), 'utf8');
 }
 
+async function clickFooter(activePanelId: string | null, options: { bound?: boolean; hasSession?: boolean } = {}) {
+  const { bound = false, hasSession = true } = options;
+  const bundle = await text('client.js');
+  const source = bundle.slice(bundle.indexOf('    function FooterEntry('), bundle.indexOf('    function SectionTabs('));
+  const actions: string[] = [];
+  let mounted = hasSession && activePanelId === null;
+  const footer = runInNewContext(`(${source})`, {
+    useStoreValue: () => ({ binding: bound ? {} : undefined }),
+    h: (_tag: string, attributes: object) => attributes,
+    tokenStyle: (style: object) => style,
+    REMOTE_PANEL: 'rovewire.remote',
+    TAB_KIND: 'rovewire',
+    reactDom: {
+      flushSync(update: () => void) {
+        update();
+        mounted = hasSession && activePanelId === null;
+      },
+    },
+    ctxRef: {
+      layout: {
+        panelInfo: { getSnapshot: () => ({ activePanelId }) },
+        selectPanel(id: string | null) {
+          activePanelId = id;
+          actions.push(`panel:${id ?? 'conversation'}`);
+        },
+      },
+      sidebarRight: {
+        mounted: { getSnapshot: () => mounted ? 'current-session' : undefined },
+        openTab(kind: string) {
+          assert.ok(mounted, 'the conversation must commit before opening a session tab');
+          actions.push(`tab:${kind}`);
+        },
+      },
+    },
+  }) as (props: { wide: boolean }) => { onClick(): void };
+  footer({ wide: true }).onClick();
+  return actions;
+}
+
+test('Connect returns from a global panel before opening the session tab', async () => {
+  assert.deepEqual(await clickFooter('plugins'), ['panel:conversation', 'tab:rovewire']);
+});
+
+test('Connect preserves the current conversation or returns to the bound remote panel', async () => {
+  assert.deepEqual(await clickFooter(null), ['tab:rovewire']);
+  assert.deepEqual(await clickFooter('plugins', { bound: true }), ['panel:rovewire.remote']);
+});
+
+test('Connect opens management without requiring a local workspace or session', async () => {
+  assert.deepEqual(await clickFooter(null, { hasSession: false }), ['panel:rovewire.remote']);
+  assert.deepEqual(await clickFooter('plugins', { hasSession: false }), ['panel:conversation', 'panel:rovewire.remote']);
+  assert.deepEqual(await clickFooter('rovewire.remote', { hasSession: false }), []);
+});
+
 test('the local-lab bundle is the packaged bundle with only its module id changed', async () => {
   const packaged = await text('client.js');
   const lab = await text('scripts/local-lab/client.js');

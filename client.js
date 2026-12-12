@@ -1196,40 +1196,24 @@ window.__ModuleLoader__.load({
     function FooterEntry(props) {
       var snapshot = useStoreValue();
       var wide = props.wide;
-      var openTab = function () { ctxRef.sidebarRight.openTab(TAB_KIND); };
       var onClick = function () {
+        var activePanel = ctxRef.layout.panelInfo.getSnapshot().activePanelId;
+        if (activePanel === REMOTE_PANEL) return;
         if (snapshot.binding) {
-          try { ctxRef.layout.selectPanel(REMOTE_PANEL); } catch (ignored) {}
+          ctxRef.layout.selectPanel(REMOTE_PANEL);
           return;
         }
-        try {
-          openTab();
-          return;
-        } catch (error) {
-          console.error('[rovewire] right sidebar is unavailable:', error);
+        // A global panel unmounts the session sidebar. Commit the return to
+        // the current conversation before opening its tab in the same click.
+        if (activePanel !== null) {
+          reactDom.flushSync(function () { ctxRef.layout.selectPanel(null); });
         }
-        // Pinned rc.3 has no root-level command that expands the right column.
-        // Press its own header affordance, then open the tab once the session
-        // surface it mounts exists; the follow-up request removes this bridge.
-        var attempts = 0;
-        var expandWhenReady = function () {
-          var expand = document.querySelector('[data-sidebar-right-expand]');
-          if (expand) {
-            expand.click();
-            setTimeout(function () {
-              try {
-                openTab();
-              } catch (error) {
-                console.error('[rovewire] right sidebar is unavailable after expand:', error);
-                try { ctxRef.layout.openRightbar(true, false); } catch (ignored) {}
-              }
-            }, 150);
-            return;
-          }
-          if (attempts++ < 20) { setTimeout(expandWhenReady, 100); return; }
-          try { ctxRef.layout.openRightbar(true, false); } catch (ignored) {}
-        };
-        expandWhenReady();
+        // A fresh profile can manage remote devices before it has a local workspace.
+        if (ctxRef.sidebarRight.mounted.getSnapshot() === undefined) {
+          ctxRef.layout.selectPanel(REMOTE_PANEL);
+          return;
+        }
+        ctxRef.sidebarRight.openTab(TAB_KIND);
       };
       return h('button', {
         type: 'button', title: 'Rovewire Connect', 'aria-label': 'Rovewire Connect',
@@ -1626,16 +1610,18 @@ window.__ModuleLoader__.load({
         observer.observe(frameRef.current, { subtree: true, attributes: true, attributeFilter: ['aria-expanded'] });
         return function () { observer.disconnect(); };
       }, [binding]);
+      if (!binding) {
+        return h('section', { 'data-rovewire-management': '', 'aria-label': 'Rovewire Connect', style: {
+          display: 'flex', flexDirection: 'column', height: '100%', minWidth: 0,
+          width: '100%', maxWidth: 640, margin: '0 auto',
+        } },
+          h('h1', { style: tokenStyle({ fontSize: 18, fontWeight: 600, margin: '24px 12px 12px' }) }, 'Rovewire Connect'),
+          h('div', { style: { flex: 1, minHeight: 0 } }, h(RemotePanel, { embedded: true })));
+      }
       var management = h('aside', { 'data-rovewire-management': '', style: {
         width: 360, flex: 'none', minHeight: 0, display: 'flex', flexDirection: 'column',
         borderLeft: '0.5px solid var(--dsw-alias-border-l3)',
       } }, h(RemotePanel, { embedded: true }));
-      if (!binding) {
-        return h('div', { style: { display: 'flex', height: '100%', minHeight: 0, minWidth: 0, overflow: 'hidden', background: 'var(--dsw-alias-bg-base)' } },
-          h('div', { style: tokenStyle({ flex: 1, padding: 24, color: 'var(--dsw-alias-label-tertiary)' }) },
-            '从右侧 Rovewire 面板选择一个远端会话。'),
-          management);
-      }
       var summary = snapshot.sessions.filter(function (row) { return row.sessionId === snapshot.activeSessionId; })[0];
       var title = summary ? summary.title : '远端会话';
       return h('div', { style: { display: 'flex', height: '100%', minHeight: 0, minWidth: 0, overflow: 'hidden', background: 'var(--dsw-alias-bg-base)' } },
