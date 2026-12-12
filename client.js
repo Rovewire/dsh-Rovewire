@@ -1196,40 +1196,17 @@ window.__ModuleLoader__.load({
     function FooterEntry(props) {
       var snapshot = useStoreValue();
       var wide = props.wide;
-      var openTab = function () { ctxRef.sidebarRight.openTab(TAB_KIND); };
       var onClick = function () {
         if (snapshot.binding) {
-          try { ctxRef.layout.selectPanel(REMOTE_PANEL); } catch (ignored) {}
+          ctxRef.layout.selectPanel(REMOTE_PANEL);
           return;
         }
-        try {
-          openTab();
-          return;
-        } catch (error) {
-          console.error('[rovewire] right sidebar is unavailable:', error);
+        // A global panel unmounts the session sidebar. Commit the return to
+        // the current conversation before opening its tab in the same click.
+        if (ctxRef.layout.panelInfo.getSnapshot().activePanelId !== null) {
+          reactDom.flushSync(function () { ctxRef.layout.selectPanel(null); });
         }
-        // Pinned rc.3 has no root-level command that expands the right column.
-        // Press its own header affordance, then open the tab once the session
-        // surface it mounts exists; the follow-up request removes this bridge.
-        var attempts = 0;
-        var expandWhenReady = function () {
-          var expand = document.querySelector('[data-sidebar-right-expand]');
-          if (expand) {
-            expand.click();
-            setTimeout(function () {
-              try {
-                openTab();
-              } catch (error) {
-                console.error('[rovewire] right sidebar is unavailable after expand:', error);
-                try { ctxRef.layout.openRightbar(true, false); } catch (ignored) {}
-              }
-            }, 150);
-            return;
-          }
-          if (attempts++ < 20) { setTimeout(expandWhenReady, 100); return; }
-          try { ctxRef.layout.openRightbar(true, false); } catch (ignored) {}
-        };
-        expandWhenReady();
+        ctxRef.sidebarRight.openTab(TAB_KIND);
       };
       return h('button', {
         type: 'button', title: 'Rovewire Connect', 'aria-label': 'Rovewire Connect',
