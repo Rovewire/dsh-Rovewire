@@ -32,8 +32,8 @@ function records(value: unknown): Fields[] {
 export class ExchangeClient {
   constructor(readonly gateway: GatewayTransport) {}
 
-  async call(op: string, target: Fields, body: Fields, requestId: string = randomUUID(), scope?: string): Promise<Fields> {
-    const reply = await this.gateway.hostExchange({ op, request_id: requestId, target, body },
+  async call(op: string, target: Fields, body: Fields, requestId: string = randomUUID(), scope?: string, match?: Fields): Promise<Fields> {
+    const reply = await this.gateway.hostExchange({ op, request_id: requestId, target, body, ...(match ? { if_match: match } : {}) },
       scope === undefined ? {} : { submissionScope: scope });
     const result = fields(reply.result);
     return reply.gaps === undefined ? result : { ...result, gaps: reply.gaps };
@@ -231,6 +231,21 @@ export class ExchangePanel {
       return { status: 'ok', nextOffset };
     }
     const id = string(body.requestId);
+    if (body.type === 'queueUpdate') {
+      const update: Fields = { action: string(body.action), item_id: string(body.itemId) };
+      if (body.content !== undefined) update.content = records(body.content);
+      return { status: 'ok', ...await this.#client.call('queue.update', entry.target, update, id, entry.scope,
+        { entity_revision: string(body.queueRevision) }) };
+    }
+    if (body.type === 'compact') return { status: 'ok', ...await call('context.compact',
+      body.instructions === undefined ? {} : { instructions: string(body.instructions) }, id) };
+    if (body.type === 'command') {
+      if (body.arguments !== undefined && typeof body.arguments !== 'string') {
+        throw new GatewayError('invalid_request', 'Expected text arguments');
+      }
+      return { status: 'ok', ...await call('command.invoke',
+        { command_id: string(body.commandId), arguments: body.arguments ?? '' }, id) };
+    }
     if (body.type === 'rename') {
       const result = await call('session.rename', { title: string(body.title) }, id);
       entry.session.title = string(fields(result.session).title);
@@ -252,7 +267,9 @@ export class ExchangePanel {
         content.push({ id: String(content.length), type: string(a.media_type).startsWith('image/') ? 'image' : 'file',
           resource_id: string(entry.resources.get(tag)) });
       }
-      receipt = await call('message.submit', { client_message_id: id, mode: entry.mode, content }, id);
+      const mode = body.mode === undefined ? entry.mode : string(body.mode);
+      const match = body.attemptId === undefined ? undefined : { attempt_id: string(body.attemptId) };
+      receipt = await this.#client.call('message.submit', entry.target, { client_message_id: id, mode, content }, id, entry.scope, match);
     } else if (body.type === 'recoverTurn') {
       const lookup = await call('request.lookup', { original_request_id: id });
       if (!lookup.found) return { status: 'error', receiptMissing: true, code: 'not_found', message: 'Receipt unavailable' };
@@ -266,7 +283,7 @@ export class ExchangePanel {
     const state = string(receipt.state);
     if (state === 'outcome_unknown') return { status: 'error', code: state, settled: false, message: state };
     if (['failed', 'cancelled'].includes(state)) return { status: 'error', code: state, settled: true, message: state };
-    return { status: 'ok', turnState: state, taskId: receipt.task_id, settled: state === 'completed',
+    return { status: 'ok', turnState: state, taskId: receipt.task_id, attemptId: receipt.attempt_id, settled: state === 'completed',
       ...(state === 'queued' ? { admittedOnly: true } : {}) };
   }
   private async view(key: string, entry: Open) {
@@ -297,6 +314,7 @@ export class ExchangePanel {
     }
     const rows = render(events);
     return { kind: 'host', revision: 2, sessionId: key, workspaceId: entry.session.workspace,
+      queue: current.queue, queueRevision: current.queue_revision,
       projections: current.projections, pending: current.pending, next: data.next,
       usage: events.filter(e => e.kind === 'usage.reported').map(e => e.payload),
       confirmedCursor: string(data.cut), partial: data.has_more === true, rows, tasks: [], drafts: projection?.value === 'busy' ? entry.preview?.drafts() ?? [] : [], runningTools: [],

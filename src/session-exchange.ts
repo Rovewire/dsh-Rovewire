@@ -15,6 +15,7 @@ export interface LocalExchange {
   request_id: string;
   op: string;
   target: { session_id: string; workspace_id: string; binding_id: string };
+  if_match?: Row;
   body: Row;
 }
 
@@ -37,7 +38,7 @@ export async function respond(x: LocalExchange, run: () => object | Promise<obje
     return { ...header, result: await run() };
   } catch (err) {
     if (!(err instanceof Rejection)) throw err;
-    return { ...header, error: { code: err.message, message: err.message, stage: 'conversion', effect: 'none', retryable: false } };
+    return { ...header, error: { code: err.message, message: err.message, stage: 'conversion', effect: err.message === 'outcome_unknown' ? 'unknown' : 'none', retryable: false } };
   }
 }
 

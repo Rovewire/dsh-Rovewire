@@ -38,7 +38,7 @@ export class DshSubmitJournal {
     peer: string,
     requestId: string,
     sessionId: string,
-    prompt: string,
+    prompt: string | Record<string, unknown>,
     admit: () => Promise<Admission>,
   ): Promise<Admission> {
     const path = join(this.directory, digest([peer, requestId]));

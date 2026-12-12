@@ -152,8 +152,10 @@ function ensureCache(from: string, t: { diagnostic(message: string): void; after
 }
 
 /** A local OpenAI-compatible server that streams a slow text draft then a bash tool call. */
-async function startMock(): Promise<{ baseUrl: string; requests: () => number; lastUser: () => string; close: () => Promise<void> }> {
+async function startMock(): Promise<{ baseUrl: string; requests: () => number; lastUser: () => string; release: () => void; close: () => Promise<void> }> {
   const requests: Record_[] = [];
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
   const sse = (payload: unknown): string => 'data: ' + JSON.stringify(payload) + '\n\n';
   const chunk = (delta: Record_, finish: string | null = null): Record_ => ({
     id: 'chatcmpl-e2e', object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000),
@@ -193,6 +195,7 @@ async function startMock(): Promise<{ baseUrl: string; requests: () => number; l
       res.write('data: [DONE]\n\n');
       res.end();
     };
+    if (text === 'R2_HOLD') await held;
     if (text.includes('E2E_TOOL') && !hasTool(parsed)) {
       res.write(sse(chunk({ role: 'assistant', reasoning_content: 'Planning the inspection.' })));
       await delay(300);
@@ -224,7 +227,7 @@ async function startMock(): Promise<{ baseUrl: string; requests: () => number; l
   if (address === null || typeof address === 'string') throw new Error('mock did not bind');
   return {
     baseUrl: 'http://127.0.0.1:' + address.port + '/v1',
-    requests: () => requests.length,
+    release, requests: () => requests.length,
     lastUser: () => lastUser(requests.at(-1) ?? {}),
     close: async () => {
       for (const s of sockets) s.destroy();
@@ -377,12 +380,16 @@ async function createStackOptions(
   const identity = execFileSync(ctx.cache.bridge, ['prepare', state, WS], { encoding: 'utf8' }).trim();
   seedSession(sessionDir, workspace, NATIVE, ctx.marker);
   writeModels(agentDir, ctx.mockBaseUrl);
+  if (r2) writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
   if (grants === 'enabled') {
     mkdirSync(join(agentDir, 'extensions'), { recursive: true });
     writeFileSync(join(agentDir, 'extensions', 'remote-check.ts'), [
+      "import { appendFileSync } from 'node:fs';",
       'export default function(pi) {',
       '  pi.registerCommand("remote-check", { description: "Verify remote slash arguments",',
-      '    handler: async (args, ctx) => ctx.ui.notify("PI-COMMAND-OUTPUT " + args, "info") });',
+      '    handler: async (args, ctx) => {',
+      '      appendFileSync(' + JSON.stringify(join(state, 'command.log')) + ', JSON.stringify(args) + "\\n");',
+      '      ctx.ui.notify("PI-COMMAND-OUTPUT " + args, "info"); } });',
       '}',
     ].join('\n'));
   }
@@ -908,7 +915,7 @@ test('R2 paired DSH requester to Pi through real Gateway', {
 }, async t => {
   assert.ok(source);
   const suffix = process.platform === 'win32' ? '.exe' : '';
-  const agent = join(source, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist');
+  const agent = process.env.ROVEWIRE_R2_PI_DIST ?? join(source, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist');
   const cache = { directory: source, bridge: bridge + suffix, fixture: fixture + suffix,
     adapterCli: join(source, 'dist/cli.js'), piCli: join(agent, 'bundle/cli.js'), piPackage: join(agent, 'index.js') };
   const mock = await startMock();
@@ -999,6 +1006,79 @@ test('R2 paired DSH requester to Pi through real Gateway', {
   assert.ok(native.includes(image.toString('base64')));
   const cursor = events.at(-1)!.cursor;
   assert.equal((await call('sync.ack', bound, { view_id: snap.view_id, cursor })).acknowledged, cursor);
+  await assert.rejects(call('context.compact', bound, { expected_range: {} }), { code: 'unsupported_semantics' });
+  assert.equal(mock.requests(), 1);
+  const compactId = randomUUID();
+  const instructions = { instructions: 'Focus on R2_COMPACT_FOCUS' };
+  const compacted = await call('context.compact', bound, instructions, compactId);
+  assert.equal(compacted.receipt.state, 'completed');
+  assert.equal(compacted.receipt.entity_id, compacted.compaction.id);
+  assert.equal(compacted.compaction.summary_availability, 'restricted');
+  assert.deepEqual(await call('context.compact', bound, instructions, compactId), compacted);
+  await assert.rejects(call('context.compact', bound, {}, compactId), { code: 'conflict' });
+  const page = await call('sync.pull', bound, { view_id: snap.view_id, after: cursor });
+  const observed = page.events.filter((e: Record_) => e.payload.key === 'compaction');
+  assert.equal(observed.length, 1);
+  assert.equal(observed[0].payload.value.id, compacted.compaction.id);
+  assert.equal(observed[0].payload.value.first_kept, compacted.compaction.first_kept);
+  assert.equal(observed[0].payload.value.tokens_before, compacted.compaction.tokens_before);
+  assert.equal(observed[0].payload.value.summary, undefined);
+  assert.match(mock.lastUser(), /R2_COMPACT_FOCUS/);
+  const stored = readFileSync(join(stack.state, 'sessions', NATIVE + '.jsonl'), 'utf8');
+  assert.equal(stored.split('\n').filter(line => line && JSON.parse(line).type === 'compaction').length, 1);
+  assert.ok(stored.includes(marker));
+  const count = mock.requests();
+  const commands = await call('input.candidates', bound, { kind: 'command', query: 'remote-check' });
+  const command_id = commands.candidates[0].id;
+  assert.equal(command_id, 'remote-check');
+  await assert.rejects(call('command.invoke', bound, { command_id: 'missing-command', arguments: '' }),
+    { code: 'unsupported_capability' });
+  await assert.rejects(call('command.invoke', bound, { command_id, arguments: '[rovewire-ref:file:foo]' }),
+    { code: 'unsupported_semantics' });
+  await assert.rejects(call('message.submit', bound, { client_message_id: 'slash', mode: 'start',
+    content: [{ id: 'a', type: 'text', text: '/remote-check literal' }] }), { code: 'unsupported_semantics' });
+  const commandId = randomUUID();
+  const invoke = () => panel.action({ type: 'command', sessionId, submissionScope: initial.submissionScope,
+    requestId: commandId, commandId: command_id, arguments: 'argument with spaces' }) as Promise<Record_>;
+  const accepted = await invoke();
+  assert.ok(accepted.task_id);
+  assert.deepEqual(await invoke(), accepted);
+  const until = Date.now() + 30000;
+  let outcome;
+  do {
+    await delay(150);
+    outcome = (await call('request.lookup', {}, { original_request_id: commandId })).outcome;
+  } while (Date.now() < until && !['completed', 'failed', 'outcome_unknown'].includes(outcome.state));
+  assert.equal(outcome.task_id, accepted.task_id);
+  assert.equal(outcome.state, 'completed');
+  assert.equal(readFileSync(join(stack.state, 'command.log'), 'utf8'), '"argument with spaces"\n');
+  assert.equal(mock.requests(), count);
+  const running = await call('message.submit', bound, { mode: 'start', client_message_id: 'held',
+    content: [{ type: 'text', id: 'start', text: 'R2_HOLD' }] });
+  assert.ok(running.attempt_id);
+  const heldUntil = Date.now() + 15000;
+  while (mock.lastUser() !== 'R2_HOLD' && Date.now() < heldUntil) await delay(100);
+  assert.equal(mock.lastUser(), 'R2_HOLD');
+  const enqueue = (mode: string, attempt_id: string, request_id: string = randomUUID()) =>
+    stack.transport.hostExchange({ op: 'message.submit', request_id, target: bound,
+      if_match: { attempt_id }, body: { mode, client_message_id: mode, content: [{ type: 'text', id: 't', text: 'test-' + mode }] } });
+  try {
+    await assert.rejects(enqueue('steer', 'obsolete'), { code: 'stale_revision' });
+    await assert.rejects(call('context.compact', bound, {}), { code: 'session_busy' });
+    for (const mode of ['steer', 'follow_up']) {
+      const key = randomUUID();
+      const queued = await enqueue(mode, running.attempt_id, key);
+      assert.equal((queued.result as Record_).state, 'queued');
+      assert.deepEqual(await enqueue(mode, running.attempt_id, key), queued);
+      assert.equal((await call('request.lookup', {}, { original_request_id: key })).outcome.mode, mode);
+    }
+  } finally { mock.release(); }
+  const settleBy = Date.now() + 30000;
+  while (Date.now() < settleBy && mock.lastUser() !== 'test-follow_up') await delay(150);
+  assert.equal(mock.lastUser(), 'test-follow_up');
+  const contentLog = readFileSync(join(stack.state, 'sessions', NATIVE + '.jsonl'), 'utf8');
+  for (const mode of ['steer', 'follow_up']) assert.equal(contentLog.split('test-' + mode).length, 2);
+  assert.ok(contentLog.indexOf('test-steer') < contentLog.indexOf('test-follow_up'));
 });
 
 // Use the actual DSH stream controller with synthetic session storage and admission.
@@ -1018,8 +1098,21 @@ test('R2 paired DSH requester to DSH controller through real Gateway', {
   writeFileSync(tokenFile, randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', ''), { mode: 0o600 });
   const workspace = { id: WS, path: 'private-path', sessionIds: ['demo'] };
   const bus = new EventEmitter();
-  const session = { id: 'demo', seq: 1 };
-  const agent = { session };
+  const session = { id: 'demo', seq: 1, header: { cwd: workspace.path } };
+  const pending = (id: string) => ({ id, role: 'user', source: { kind: 'user', rpcId: 'private-rpc-' + id },
+    content: [{ type: 'text', text: 'queued text' }] });
+  const nextTurn: Record_[] = [pending('private-id')];
+  const nextStep: Record_[] = [{ ...pending('internal'), source: { kind: 'internal' },
+    content: [{ type: 'text', text: 'private-context' }] }];
+  const mutations: string[] = [];
+  const agent = { session, status: 'running', inbox: { nextTurn, nextStep,
+    replace(id: string, item: Record_) { mutations.push('edit'); nextTurn[nextTurn.findIndex(i => i.id === id)] = item; },
+    remove(id: string) {
+      mutations.push('remove');
+      const list = nextTurn.some(i => i.id === id) ? nextTurn : nextStep;
+      list.splice(list.findIndex(i => i.id === id), 1);
+    } },
+    steer(item: Record_) { mutations.push('steer'); nextStep.push(item); } };
   const projections = { asOfSeq: 0, values: { title: 'Demo', tokenUsage: {
     uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 } } };
   const events = [{ type: 'user/message', data: { role: 'user', id: 'local', source: { kind: 'user', rpcId: 'local' },
@@ -1037,6 +1130,13 @@ test('R2 paired DSH requester to DSH controller through real Gateway', {
       cwd: workspace.path, isSeeded: false }, cursor: 0, inheritedEventCount: 0, events, projections, [Symbol.dispose]() {} }) }
   };
   const web = new WebController(ctx, new HistoryController(ctx), () => {});
+  const { StateController } = await import(pathToFileURL(join(base, 'state/controller.js')).href);
+  const { SessionCommandController } = await import(pathToFileURL(join(base, 'commands.js')).href);
+  ctx.agents = new Map([['demo', agent]]);
+  ctx.typertGateway = { getPendingRemoteEvents: () => [] };
+  ctx.fileUploads = { retirePrompt() {} };
+  const reader = new StateController(ctx, new HistoryController(ctx));
+  const commands = new SessionCommandController(ctx, {}, workspace.path);
   const forks: Record_[] = [];
   ctx.sessionController = {
     list: async () => ({ items: workspace.sessionIds.map(sessionId => ({ sessionId, cwd: workspace.path, projections })) }),
@@ -1050,7 +1150,8 @@ test('R2 paired DSH requester to DSH controller through real Gateway', {
       return { sessionId: 'demo-child' };
     },
     observeEvent: async function* () { yield { type: 'ready' }; },
-    state: async () => ({ running: true }),
+    state: reader.state.bind(reader),
+    updateQueue: commands.updateQueue.bind(commands),
     prompt: async (input: Record_) => { prompts.push(input); return { accepted: true }; },
     follow: web.follow.bind(web)
   };
@@ -1077,6 +1178,32 @@ test('R2 paired DSH requester to DSH controller through real Gateway', {
   const bound = { session_id, binding_id };
   const snapshot = await call('sync.snapshot', bound, {});
   assert.equal(snapshot.records[0].payload.content[0].text, 'Initial');
+  const queued = await call('state.read', bound, { keys: ['session.queue'] });
+  assert.doesNotMatch(JSON.stringify(queued), /private-|queue_proof/);
+  assert.equal(queued.queue.length, 1);
+  const item_id = queued.queue[0].queue_id;
+  const update = async (action: string, entity_revision: string, request_id: string = randomUUID()) => {
+    const body = { action, item_id, ...(action === 'edit' ? { content: [{ id: 'b', type: 'text', text: 'edited' }] } : {}) };
+    return (await transport.hostExchange({ op: 'queue.update', request_id, target: bound, body,
+      if_match: { entity_revision } })).result as Record_;
+  };
+  await assert.rejects(call('queue.update', bound, { action: 'remove', item_id }), { code: 'invalid_request' });
+  await assert.rejects(update('clear', queued.queue_revision), { code: 'unsupported_semantics' });
+  assert.deepEqual(mutations, []);
+  const editId = randomUUID();
+  const edited = await update('edit', queued.queue[0].revision, editId);
+  assert.equal(edited.queue[0].content[0].text, 'edited');
+  assert.deepEqual(await update('edit', queued.queue_revision, editId), edited);
+  await assert.rejects(update('remove', queued.queue_revision), { code: 'stale_revision' });
+  assert.deepEqual(mutations, ['edit']);
+  const steered = await update('steer', edited.queue_revision);
+  assert.equal(steered.queue[0].placement, 'next_step');
+  await assert.rejects(update('steer', steered.queue_revision), { code: 'session_busy' });
+  const removed = await update('remove', steered.queue_revision);
+  assert.deepEqual(removed.queue, []);
+  assert.deepEqual(mutations, ['edit', 'remove', 'steer', 'remove']);
+  assert.equal(nextStep[0]!.id, 'internal');
+  assert.equal(nextStep.length, 1);
   const message = snapshot.records[0].payload;
   const anchor = { kind: 'message', ref: message.message_id, revision: message.revision, boundary: 'through' };
   await assert.rejects(call('session.fork', bound, { anchor: { ...anchor, revision: '2' } }), { code: 'stale_revision' });
@@ -1120,4 +1247,13 @@ test('R2 paired DSH requester to DSH controller through real Gateway', {
   }
   assert.equal(prompts.length, 1);
   assert.equal(prompts[0]!.content[0].text, 'test');
+  const steer = randomUUID();
+  for (let i = 0; i < 2; i++) {
+    const answer = await call('message.submit', bound, {
+      mode: 'steer', client_message_id: 'guide', content: [{ id: 's', type: 'text', text: 'guide' }],
+    }, steer);
+    assert.equal(answer.mode, 'steer');
+  }
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1]!.mode, 'steer');
 });

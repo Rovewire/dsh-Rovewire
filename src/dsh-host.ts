@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
 import { resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
+import { readQueue, updateQueue, type QueueController } from './dsh-queue.js';
 import { DshWindow } from './dsh-live.js';
 import { projectDsh } from './dsh-exchange.js';
 import { exchange, page, respond as replyR2, state, Rejection } from './session-exchange.js';
@@ -28,7 +29,7 @@ type Observation = { header: { cwd?: string; origin?: string }; events: Event[];
 type Host = Context & {
   workspaceRegistry: { list(): Workspace[]; get(id: string): Workspace | undefined };
   sessionQuery: { observeSession(id: string): Promise<Observation> };
-  sessionController: {
+  sessionController: QueueController & {
     list(input: object, signal: AbortSignal): Promise<{ items: SessionSummary[] }>;
     rename?(input: { sessionId: string; title: string }): Promise<{ title: string; seq: number }>;
     fork?(input: { sessionId: string; atSeq: number; allowMigration: false }): Promise<{ sessionId: string }>;
@@ -44,7 +45,7 @@ type Host = Context & {
     follow?(input: { address: { kind: 'session'; sessionId: string }; assistantStream: true }, signal: AbortSignal): AsyncIterable<unknown>;
     observeEvent(input: { address: { kind: 'session'; sessionId: string } }, signal: AbortSignal): AsyncIterable<unknown>;
     prompt(input: {
-      sessionId: string; requestId: string; content: PromptPart[]; mode: 'queue'; clientTimeZone?: string;
+      sessionId: string; requestId: string; content: PromptPart[]; mode: 'queue' | 'steer'; clientTimeZone?: string;
     }, signal: AbortSignal): Promise<{ accepted: boolean }>;
   };
 };
@@ -161,6 +162,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           const workspace = registered.findLast(w => w.sessionIds.includes(sessionId)) ??
             registered.findLast(w => w.path === observation.header.cwd);
           if ((workspace?.id ?? '__unregistered') !== x.target.workspace_id) throw new Rejection('grant_denied');
+          if (x.op === 'queue.update') return await updateQueue(host.sessionController, x, signal);
           if (x.op === 'session.rename') {
             if (!host.sessionController.rename) throw new Rejection('unsupported_capability');
             const title = x.body.title;
@@ -229,7 +231,8 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             }
           }
           if (x.op === 'message.submit') {
-            if (x.body.mode !== 'queue' || !Array.isArray(x.body.content) || !x.body.content.length) throw new Rejection('unsupported_capability');
+            const mode = x.body.mode;
+            if ((mode !== 'queue' && mode !== 'steer') || !Array.isArray(x.body.content) || !x.body.content.length) throw new Rejection('unsupported_capability');
             const content: PromptPart[] = x.body.content.map(part => {
               if (isRecord(part) && part.type === 'text' && typeof part.text === 'string') return { type: 'text', text: part.text };
               if (isRecord(part) && part.type === 'image' && typeof part.data === 'string' && typeof part.media_type === 'string') {
@@ -241,10 +244,14 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             const zone = typeof clientTimeZone === 'string' ? { clientTimeZone } : {};
             const request = x.request_id.replaceAll('-', '');
             const promptId = scopedId(peer, request);
-            const accepted = await journal.submit(peer, request, sessionId, JSON.stringify([content, zone]), () =>
-              host.sessionController.prompt({ sessionId, requestId: promptId, content, mode: 'queue', ...zone }, signal));
+            // Preserve the legacy plain-text fingerprint across a negotiated route change.
+            const fingerprint = mode === 'steer' ? { mode, content, zone } :
+              content.length === 1 && content[0]?.type === 'text' && clientTimeZone === undefined
+                ? content[0].text : JSON.stringify([content, zone]);
+            const accepted = await journal.submit(peer, request, sessionId, fingerprint, () =>
+              host.sessionController.prompt({ sessionId, requestId: promptId, content, mode, ...zone }, signal));
             if (!accepted.accepted) throw new Rejection('unsupported_capability');
-            return { state: 'queued', receipt_id: x.request_id, client_message_id: x.body.client_message_id };
+            return { state: 'queued', mode, receipt_id: x.request_id, client_message_id: x.body.client_message_id };
           }
           if (x.op === 'state.read' || x.op === 'state.wait') {
             if (x.body.after !== undefined || (x.op === 'state.wait' && !host.sessionController.wait)) throw new Rejection('unsupported_capability');
@@ -252,10 +259,16 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
               sessionId, timeoutMs: Math.min(Number(x.body.timeout_ms ?? 5000), 10000), maxMessages: 1,
             }, signal) : undefined;
             const current = waited?.state ?? await host.sessionController.state({ sessionId }, signal);
-            const filtered = { ...x, body: { keys: x.body.keys } };
-            const result = state(filtered, current.running, String(observation.events.length));
+            const keys = x.body.keys;
+            if (Array.isArray(keys) && keys.some(key => !['session.state', 'session.pending_kinds', 'session.queue'].includes(key))) {
+              throw new Rejection('unsupported_capability');
+            }
+            const requested = (key: string) => !Array.isArray(keys) || keys.includes(key);
+            const result = state({ ...x, body: {} }, current.running, String(observation.events.length));
             const projections = result.projections as object[];
-            projections.push({ key: 'session.pending_kinds', revision: String(observation.events.length),
+            if (!requested('session.state')) projections.length = 0;
+            if (requested('session.queue')) Object.assign(result, readQueue(x.target.binding_id, current));
+            if (requested('session.pending_kinds')) projections.push({ key: 'session.pending_kinds', revision: String(observation.events.length),
               value: current.pendingInput?.filter(k => ['approval', 'question', 'other'].includes(k)) ?? [], freshness: 'authoritative' });
             return { ...result, ...(waited ? { reason: waited.reason.replace('-', '_') } : {}) };
           }

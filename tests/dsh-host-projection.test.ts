@@ -209,3 +209,23 @@ test('R2 DSH links nested tools and exposes only historical approval state', () 
   match(raw, /"context_window":"4096"/);
   match(raw, /"shadowed_tokens":"12"/);
 });
+
+test('DSH plain text deduplicates in either route order and separates steering', async t => {
+  const prompts: object[] = [];
+  const host = await startHost([], prompts);
+  t.after(host.close);
+  for (const [order, request_id] of ['aa112233-4455-4677-8899-aabbccddeeff', 'bb112233-4455-4677-8899-aabbccddeeff'].entries()) {
+    const legacy = () => host.read(undefined, {
+      op: 'submit', request_id: request_id.replaceAll('-', ''), session_id: 'test', prompt: 'same'
+    });
+    const exchange = (mode = 'queue') => host.read(undefined, { op: 'host_exchange', exchange: {
+      method: 'host_exchange', revision: 2, request_id, op: 'message.submit',
+      target: { workspace_id: 'ws', session_id: 'test', binding_id: 'bound' },
+      body: { mode, client_message_id: 'echo', content: [{ id: 't', type: 'text', text: 'same' }] }
+    } });
+    equal((await (order ? exchange() : legacy())).status, 'ok');
+    equal((await (order ? legacy() : exchange())).status, 'ok');
+    match(JSON.stringify(await exchange('steer')), /conflict/);
+    equal(prompts.length, order + 1);
+  }
+});
