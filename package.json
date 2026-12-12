@@ -74,7 +74,7 @@
     "prepublishOnly": "npm run clean && npm run typecheck && npm run license:check && npm test && npm run build"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.1.0"
+    "@deepseek-ai/cordis": "~4.1.0 || ~4.2.0"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "~4.1.0",

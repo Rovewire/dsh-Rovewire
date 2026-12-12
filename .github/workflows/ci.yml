@@ -59,3 +59,11 @@ jobs:
           manifest=$(tar -xOf "$archive" package/package.json)
           patch=$(node -p 'JSON.parse(process.argv[1]).dsh.bundle.patch' "$manifest")
           tar -xOf "$archive" "package/${patch#./}" | cmp - cordis.patch.yml
+
+          for version in 4.1.0 4.2.0; do
+            host=$(mktemp -d)
+            npm install --prefix "$host" --strict-peer-deps --ignore-scripts \
+              "@deepseek-ai/cordis@$version" "$PWD/$archive"
+            cp tests/packaged-cordis.mjs "$host/"
+            node "$host/packaged-cordis.mjs"
+          done
