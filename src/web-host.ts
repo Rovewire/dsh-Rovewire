@@ -99,6 +99,19 @@ async function bounded<T>(work: Promise<T>, ms: number): Promise<T | undefined> 
   });
 }
 
+interface GatewayPanel {
+  readonly bridge: RemoteUiBridge;
+  readonly settings: RemoteUiSettingsController;
+  readonly dsh: DshRequesterUi | undefined;
+  readonly hostUi: Panel | undefined;
+  readonly status: GatewayStatusProvider | undefined;
+}
+
+/** DSH loads the browser entry even for a profile with only the stdio transport. */
+export function registerStdioUiRoutes(server: RemoteUiWebServer): () => void {
+  return registerPanelRoutes(server, undefined);
+}
+
 /**
  * Register the panel's health/state/check-status/action routes.
  *
@@ -113,6 +126,10 @@ export function registerRemoteUiRoutes(
   hostUi?: Panel,
   status?: GatewayStatusProvider,
 ): () => void {
+  return registerPanelRoutes(server, { bridge, settings, dsh, hostUi, status });
+}
+
+function registerPanelRoutes(server: RemoteUiWebServer, panel: GatewayPanel | undefined): () => void {
   return server.register({
     kind: 'prefix',
     path: REMOTE_UI_ROUTE,
@@ -128,6 +145,15 @@ export function registerRemoteUiRoutes(
         json(response, 200, { ready: true, route: REMOTE_UI_ROUTE });
         return;
       }
+      if (panel === undefined) {
+        if (request.method === 'GET' && (pathname === REMOTE_UI_ROUTE + '/state' || pathname === REMOTE_UI_ROUTE + '/check-status')) {
+          json(response, 200, { status: 'ok', gateway: 'unconfigured', linked: false, canStart: false });
+        } else {
+          json(response, 404, { message: 'Unknown route' });
+        }
+        return;
+      }
+      const { bridge, settings, dsh, hostUi, status } = panel;
       if (request.method === 'GET' && pathname === REMOTE_UI_ROUTE + '/check-status') {
         try {
           const checked = status === undefined ? undefined : await status.check();
