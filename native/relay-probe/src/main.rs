@@ -105,6 +105,11 @@ fn run() -> Result<(), String> {
             .map_err(|error| format!("cannot write stdout: {error}"))?;
     }
 
+    // Relay EOF ends this one-connection process. The host can keep stdin
+    // open until it observes our exit, so only join a completed reader.
+    if !uplink.is_finished() {
+        return Ok(());
+    }
     match uplink.join() {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(error),

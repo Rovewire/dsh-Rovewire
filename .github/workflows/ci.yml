@@ -41,6 +41,9 @@ jobs:
       - name: Build package
         run: npm run build
 
+      - name: Test relay probe lifecycle
+        run: cargo test --locked --manifest-path native/relay-probe/Cargo.toml
+
       - name: Build Android relay probe
         run: |
           rustup target add x86_64-linux-android
