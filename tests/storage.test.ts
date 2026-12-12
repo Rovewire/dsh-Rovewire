@@ -151,6 +151,19 @@ test('record validation names the offending field', () => {
   );
 });
 
+test('pre-acceptance evidence requires an acknowledged terminal cancellation', () => {
+  const cancellation = { requested: true, requestedAt: 1, acknowledged: true, terminalConfirmed: true, beforeAcceptance: true };
+  const row = { ...binding(), cancellation };
+  assert.deepEqual(parseRequestBinding(row, REQUEST_ID), row);
+  for (const change of [{ terminalConfirmed: undefined }, { beforeAcceptance: false }, { beforeAcceptance: 'true' }]) {
+    expectStorageError(
+      () => parseRequestBinding({ ...row, cancellation: { ...cancellation, ...change } }, REQUEST_ID),
+      'binding_invalid',
+      'cancellation.beforeAcceptance',
+    );
+  }
+});
+
 test('file store persists across instances', async () => {
   await withTempDir(async (dir) => {
     const path = join(dir, 'nested', 'store.json');

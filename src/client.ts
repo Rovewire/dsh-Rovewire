@@ -16,11 +16,9 @@
  *
  * ## Lost receipts
  *
- * A peer that answers `receipt=not_found` for an identity the host still holds
- * is not proof that the task never ran, and it never authorizes a resubmit.
- * {@link PeerClient.recover} therefore downgrades the binding to `unknown`
- * and returns the receipt as-is; only an explicit caller decision may start a
- * new request, and it must use a new identity.
+ * A missing task receipt leaves the outcome unknown unless the worker
+ * confirmed cancellation before acceptance. {@link PeerClient.recover}
+ * returns the original receipt and never submits work.
  *
  * @module
  */
@@ -503,11 +501,21 @@ export class DefaultPeerClient implements PeerClient {
       );
     }
     const current = (await this.store.read(requestId)) ?? binding;
+    const beforeAcceptance = ack.accepted && ack.state === 'cancelled_before_acceptance';
+    if (beforeAcceptance && current.taskId !== undefined) {
+      throw new ClientError('client_protocol_violation', 'Peer reported pre-acceptance cancellation for an accepted task');
+    }
     const terminal = current.cancellation?.terminalConfirmed === true || (ack.accepted && isTerminalCancelState(ack.state));
     await this.store.write({
       ...current,
       ...(terminal ? { state: 'cancelled' as const } : {}),
-      cancellation: { requested: true, requestedAt, acknowledged: terminal || ack.accepted, ...(terminal ? { terminalConfirmed: true } : {}) },
+      cancellation: {
+        requested: true,
+        requestedAt,
+        acknowledged: terminal || ack.accepted,
+        ...(terminal ? { terminalConfirmed: true } : {}),
+        ...(beforeAcceptance || current.cancellation?.beforeAcceptance ? { beforeAcceptance: true } : {}),
+      },
     });
     return ack;
   }
@@ -515,11 +523,9 @@ export class DefaultPeerClient implements PeerClient {
   /**
    * Re-read a persisted request and recover its current receipt.
    *
-   * Recovery never resubmits. A `not_found` receipt after a restart means the
-   * peer holds no record for this identity — the original task may still have
-   * run — so the binding is retained and downgraded to `unknown` for the
-   * caller to surface, which keeps a lost receipt from turning into a second
-   * execution under the same grant.
+   * A cancellation confirmed before acceptance creates no task to look up.
+   * Other missing receipts leave execution uncertain. Neither case causes
+   * an automatic retry.
    */
   async recover(requestId: string, options?: CallOptions): Promise<RecoveredRequest | null> {
     this.#assertOpen();
@@ -532,7 +538,8 @@ export class DefaultPeerClient implements PeerClient {
     const current = await this.store.read(requestId);
     if (current === null) return null;
     const confirmedCancellation = current.cancellation?.terminalConfirmed === true &&
-      receipt.state === 'exited' && isCancelledExitCode(receipt.exitCode);
+      ((receipt.state === 'exited' && isCancelledExitCode(receipt.exitCode)) ||
+       (receipt.state === 'not_found' && current.taskId === undefined && current.cancellation.beforeAcceptance === true));
     const state = confirmedCancellation ? 'cancelled' : stateForReceipt(receipt);
     if (state === current.state) return { binding: current, receipt };
     const updated: RequestBinding = { ...current, state };

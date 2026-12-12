@@ -390,6 +390,63 @@ test('a terminal cancel state settles the binding as cancelled', async () => {
   assert.equal(settled?.cancellation?.acknowledged, true);
 });
 
+test('confirmed cancellation before acceptance survives a missing receipt across restarts', async () => {
+  await withTempDir(async dir => {
+    const path = join(dir, 'bindings.json');
+    const transport = new ScriptedTransport();
+    transport.on('negotiate', () => negotiationAck());
+    transport.on('cancel', () => ({ requestId: REQUEST_ID, accepted: true, state: 'cancelled_before_acceptance' }));
+    transport.on('lookup_receipt', () => ({ receipt: formatLookupOutput(REQUESTER, { state: 'not_found' }) }));
+    const client = clientWith(transport, new FileRequestStore(path));
+    await client.store.write(binding({ state: 'pending' }));
+    await client.cancel(REQUEST_ID);
+    await client.close();
+
+    const restarted = clientWith(transport, new FileRequestStore(path));
+    const first = await restarted.recover(REQUEST_ID);
+    assert.equal(first?.receipt.state, 'not_found');
+    assert.equal(first?.binding.state, 'cancelled');
+    assert.equal(first?.binding.taskId, undefined);
+    transport.on('cancel', () => ({ requestId: REQUEST_ID, accepted: false, state: 'rejected' }));
+    await restarted.cancel(REQUEST_ID);
+    await restarted.close();
+
+    const reopened = clientWith(transport, new FileRequestStore(path));
+    assert.equal((await reopened.recover(REQUEST_ID))?.binding.state, 'cancelled');
+    assert.equal(transport.calls.includes('submit'), false);
+    await reopened.close();
+  });
+});
+
+test('missing receipts cannot prove cancellation from a pending stop or a legacy record', async () => {
+  for (const cancellation of [
+    { requested: true, requestedAt: 1, acknowledged: false },
+    { requested: true, requestedAt: 1, acknowledged: true },
+    { requested: true, requestedAt: 1, acknowledged: true, terminalConfirmed: true },
+  ] as const) {
+    const store = new MemoryRequestStore();
+    await store.write(binding({ state: 'pending', cancellation }));
+    const transport = new ScriptedTransport();
+    transport.on('negotiate', () => negotiationAck());
+    transport.on('lookup_receipt', () => ({ receipt: formatLookupOutput(REQUESTER, { state: 'not_found' }) }));
+    const result = await clientWith(transport, store).recover(REQUEST_ID);
+    assert.equal(result?.binding.state, 'unknown');
+    assert.deepEqual(result?.binding.cancellation, cancellation);
+  }
+});
+
+test('a worker cannot confirm pre-acceptance cancellation for a known task', async () => {
+  const store = new MemoryRequestStore();
+  await store.write(binding({ taskId: TASK_ID }));
+  const transport = new ScriptedTransport();
+  transport.on('cancel', () => ({ requestId: REQUEST_ID, accepted: true, state: 'cancelled_before_acceptance' }));
+  await assert.rejects(clientWith(transport, store).cancel(REQUEST_ID), { code: 'client_protocol_violation' });
+  const retained = await store.read(REQUEST_ID);
+  assert.equal(retained?.state, 'running');
+  assert.equal(retained?.taskId, TASK_ID);
+  assert.equal(retained?.cancellation?.acknowledged, false);
+});
+
 test('recovery preserves a terminal acknowledgement across retries and a numeric lookup', async () => {
   const store = new MemoryRequestStore();
   await store.write(binding());
