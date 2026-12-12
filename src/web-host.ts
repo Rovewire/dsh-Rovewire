@@ -15,6 +15,8 @@ import type { RemoteUiBridge } from './remote-ui.js';
 import type { RemoteUiSettingsController } from './remote-ui.js';
 import type { DshRequesterUi } from './dsh-requester.js';
 import type { HostSessionRequesterUi } from './host-session-ui.js';
+import type { ExchangePanel } from './exchange-client.js';
+type Panel = HostSessionRequesterUi | ExchangePanel;
 import type { GatewayStatusProvider, GatewayStatusSnapshot } from './gateway-status.js';
 
 /** Minimal structural view of DSH's web server service. */
@@ -108,7 +110,7 @@ export function registerRemoteUiRoutes(
   bridge: RemoteUiBridge,
   settings: RemoteUiSettingsController,
   dsh?: DshRequesterUi,
-  hostUi?: HostSessionRequesterUi,
+  hostUi?: Panel,
   status?: GatewayStatusProvider,
 ): () => void {
   return server.register({
@@ -215,7 +217,7 @@ async function stateRoute(
   bridge: RemoteUiBridge,
   settings: RemoteUiSettingsController,
   dsh: DshRequesterUi | undefined,
-  hostUi: HostSessionRequesterUi | undefined,
+  hostUi: Panel | undefined,
   status: GatewayStatusProvider | undefined,
 ): Promise<void> {
   const started = Date.now();
@@ -283,7 +285,7 @@ async function stateRoute(
     // connected. Do not spend the read budget on a host projection that is
     // guaranteed to fail; report the exact missing layer instead of an empty
     // device list.
-    if ((dsh === undefined || hostUi !== undefined) && (checked.pi === 'unavailable' || checked.pi === 'disabled')) {
+    if (!(hostUi && 'revision' in hostUi) && (dsh === undefined || hostUi !== undefined) && (checked.pi === 'unavailable' || checked.pi === 'disabled')) {
       const emptySettings = await bounded(settings.read(), STATE_BUDGET_MS - (Date.now() - started));
       json(response, 200, {
         status: 'ok', ...base,

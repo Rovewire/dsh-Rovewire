@@ -26,7 +26,7 @@ import {
   isSha256,
   mapWireError,
   parseEventBatch,
-  parseHostBind,
+  parseHostBind, parseHostCancel, parseHostDescribe, parseHostLive,
   parseLogEntry,
   parseLookup,
   parseSnapshotPage,
@@ -289,4 +289,18 @@ test('identity helpers reject values the contract never produces', () => {
   assert.equal(isDetailRef(''), false);
   assert.equal(isSha256('2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'), true);
   assert.equal(isSha256('2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824'), false);
+});
+
+test('mixed host versions retain import limits, gaps and cancellation correlation', () => {
+  const parsed = parseHostDescribe({ hosts: [{ host_ref: 'pi', operations: [],
+    constraints: { import: { max_partial_ms: 231 } } }] });
+  assert.equal(parsed.hosts[0]!.constraints.import.maxPartialMs, 231);
+  const reply = parseHostBind({ session_id: SESSION, binding_id: 'pi', mode: 'continue', cursor: 0,
+    adaptation_complete: false, gaps: ['unsupported', { kind: 'missing', native_entry_id: 'n' }] });
+  assert.deepEqual(reply.gaps, [{ kind: 'unsupported' }, { kind: 'missing', nativeEntryId: 'n' }]);
+  assert.equal(parseHostCancel({ cancelled: true, evidence: {
+    agent_settled_aborted: true, attempt_id: TASK } }).evidence.attemptId, TASK);
+  assert.throws(() => parseHostLive({ frames: [{ attempt_id: '', native_checkpoint: '1', kind: 'text' }] }));
+  assert.throws(() => decodeHelloAck(JSON.stringify({ status: 'ok', body: ['native_api', 'host_session_v1_r2'] }),
+    ['native_api'], ['host_session_v1_r2']));
 });

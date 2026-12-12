@@ -155,6 +155,8 @@ export interface GatewayTransportOptions {
    * as unavailable rather than as an empty catalog.
    */
   readonly hostSessions?: boolean;
+  /** Explicit opt-in for qualified peers. No retry on legacy routes. */
+  readonly hostSessionR2?: boolean;
   /** Executable that bridges to a Gateway over length-prefixed stdio frames. */
   readonly gatewayCommand?: string;
   readonly gatewayArgs?: readonly string[];
@@ -1167,6 +1169,32 @@ export class GatewayTransport implements ConnectionTransport {
     return parseHostCatalog(data);
   }
 
+  /** Return the correlated data including gaps. Operation errors retain their effect. */
+  async hostExchange(input: {
+    request_id: string; op: string; target: Record<string, JsonValue>; body: Record<string, JsonValue>;
+    requires?: string[]; if_match?: Record<string, JsonValue>; extensions?: JsonValue[]; accept_loss?: JsonValue[];
+  }, options?: GatewayCallOptions): Promise<Record<string, JsonValue>> {
+    if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(input.request_id) ||
+        !isRecord(input.body) || !isRecord(input.target) || 'method' in input || 'revision' in input) {
+      throw new GatewayError('invalid_request', 'Malformed R2 request');
+    }
+    const value = await this.#invoke('host_exchange', { ...input, revision: 2 }, options);
+    if (!isRecord(value) || value.revision !== 2 || value.request_id !== input.request_id || value.op !== input.op ||
+        ('result' in value) === ('error' in value) || ('gaps' in value && !Array.isArray(value.gaps))) {
+      throw new GatewayError('protocol_error', 'Mismatched R2 response');
+    }
+    if ('error' in value) {
+      const err = value.error;
+      if (!isRecord(err) || typeof err.code !== 'string' || typeof err.message !== 'string' ||
+          typeof err.effect !== 'string' || typeof err.retryable !== 'boolean' || typeof err.stage !== 'string') {
+        throw new GatewayError('protocol_error', 'Invalid R2 error');
+      }
+      throw Object.assign(new Error(err.message), err);
+    }
+    if (!isRecord(value.result)) throw new GatewayError('protocol_error', 'Invalid R2 result');
+    return value as Record<string, JsonValue>;
+  }
+
   /** host_bind: idempotent open/continue with one bounded import page. */
   async hostBind(input: HostBindInput, options?: GatewayCallOptions): Promise<HostBindResult> {
     assertRequestKey(input.requestId, 'requestId');
@@ -1272,7 +1300,11 @@ export class GatewayTransport implements ConnectionTransport {
       { session_id: input.sessionId, attempt_id: input.attemptId, request_id: input.requestId },
       options,
     );
-    return parseHostCancel(data);
+    const result = parseHostCancel(data);
+    if (result.evidence.attemptId !== undefined && result.evidence.attemptId !== input.attemptId) {
+      throw new GatewayError('outcome_unknown', 'Cancellation evidence belongs to a different attempt');
+    }
+    return result;
   }
 
   // -------------------------------------------------- ConnectionTransport
@@ -1374,11 +1406,13 @@ export class GatewayTransport implements ConnectionTransport {
     const endpoint = attach === undefined ? new OwnedExchange(this.#options, onLost) : new AttachedExchange(attach, onLost);
     this.#endpoint = endpoint;
     const base = this.#options.capabilities ?? GATEWAY_CAPABILITIES;
-    const required = this.#options.remoteDshSessions
+    const required = this.#options.remoteDshSessions && !this.#options.hostSessionR2
       ? [...new Set([...base, GATEWAY_CAPABILITY_HOST_SESSION, HOST_NATIVE_SESSION])] : base;
     // host_session_v1 is offered as an optional name only: a peer that omits it
     // keeps the link and simply has no host sessions (wiring doc section 2).
-    const optional = this.#options.hostSessions
+    const optional = this.#options.hostSessionR2
+      ? [GATEWAY_CAPABILITY_HOST_SESSION, HOST_ATTACHMENTS, HOST_NATIVE_SESSION, 'host_session_v1_r2'].filter(name => !required.includes(name))
+      : this.#options.hostSessions
       ? [GATEWAY_CAPABILITY_HOST_SESSION, HOST_ATTACHMENTS].filter(name => !required.includes(name)) : [];
     try {
       if (attach?.identity?.length === 0) {
@@ -1465,6 +1499,9 @@ export class GatewayTransport implements ConnectionTransport {
         throw new GatewayError('unsupported_capability', 'The negotiated link does not offer native_api', {
           method,
         });
+      }
+      if (method === 'host_exchange' && !session.capabilities.includes('host_session_v1_r2')) {
+        throw new GatewayError('unsupported_capability', 'Session revision 2 was not negotiated', { method });
       }
       if ((method === 'host_read' || method === 'host_admit') && !session.capabilities.includes(HOST_NATIVE_SESSION)) {
         throw new GatewayError('unsupported_capability', 'Peer native host session integration unavailable', { method });

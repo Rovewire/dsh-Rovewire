@@ -1,6 +1,7 @@
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Stdio;
@@ -72,11 +73,12 @@ fn prepare_loopback(state: &Path, workspace: &str) -> Result<()> {
 }
 
 fn write_new(path: &Path, value: &impl serde::Serialize) -> Result<()> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    // On Windows the private test directory supplies the inherited ACL.
+    let file = options.open(path)?;
     serde_json::to_writer(file, value)?;
     Ok(())
 }

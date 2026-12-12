@@ -25,9 +25,11 @@ import {
 import { createServer, type Server } from 'node:http';
 import { connect, createServer as createNetServer } from 'node:net';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 
+import { ExchangePanel } from '../src/exchange-client.js';
 import { detailId } from '../src/conversation-view.js';
 import { GatewayTransport } from '../src/gateway-transport.js';
 import { HostSessionRequester, type HostConversation } from '../src/host-session.js';
@@ -361,6 +363,7 @@ interface Stack {
 async function createStackOptions(
   ctx: { mockBaseUrl: string; cache: ReturnType<typeof ensureCache>; marker: string },
   grants: 'enabled' | 'continue-only' | 'disabled',
+  r2 = false,
 ): Promise<Stack> {
   const state = mkdtempSync(join(TEMP_ROOT, 'dsh2pi-stack-'));
   const workspace = join(state, 'workspace');
@@ -396,7 +399,7 @@ async function createStackOptions(
     // Load Pi's public package before opening the adapter listener so cold
     // module evaluation on a mounted workspace does not consume the RPC budget.
     adapter = spawn('node', [
-      '--import', ctx.cache.piPackage, ctx.cache.adapterCli, 'serve',
+      '--import', pathToFileURL(ctx.cache.piPackage).href, ctx.cache.adapterCli, 'serve',
       '--address', adapterAddress,
       '--token-file', join(state, 'token'),
       '--instance-id', 'pi-e2e',
@@ -429,6 +432,7 @@ async function createStackOptions(
   const env: Record_ = {};
   if (grants !== 'disabled') {
     env.ROVEWIRE_PI_HOST = piHostFile;
+    if (r2) env.ROVEWIRE_R2_BRIDGES = 'pi';
     env.ROVEWIRE_PI_HOST_GRANTS = grants === 'continue-only' ? 'continue-only' : 'enabled';
   }
   const gatewayPids: string[] = [];
@@ -438,6 +442,7 @@ async function createStackOptions(
     env,
     identity,
     hostSessions: true,
+    hostSessionR2: r2,
     requestTimeoutMs: 120000,
     connectTimeoutMs: 60000,
     shutdownTimeoutMs: 8000,
@@ -896,4 +901,223 @@ test('remote Pi input: slash and references run through the real stack', { skip,
   assert.match(JSON.stringify(referenceResult.view), /@reference with spaces\.txt/);
   assert.doesNotMatch(JSON.stringify(referenceResult.view), /\[rovewire-ref:/);
   t.diagnostic('remote input: Pi command directory, handled result and replay, file and session snapshots reached Pi');
+});
+
+test('R2 paired DSH requester to Pi through real Gateway', {
+  skip: process.env.ROVEWIRE_R2_E2E !== '1', timeout: 180000,
+}, async t => {
+  assert.ok(source);
+  const suffix = process.platform === 'win32' ? '.exe' : '';
+  const agent = join(source, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist');
+  const cache = { directory: source, bridge: bridge + suffix, fixture: fixture + suffix,
+    adapterCli: join(source, 'dist/cli.js'), piCli: join(agent, 'bundle/cli.js'), piPackage: join(agent, 'index.js') };
+  const mock = await startMock();
+  t.after(() => mock.close());
+  const marker = 'r2-' + randomUUID();
+  const stack = await createStackOptions({ cache, mockBaseUrl: mock.baseUrl, marker }, 'enabled', true);
+  t.after(async () => {
+    try { await stack.transport.close(); } finally { await stopChild(stack.adapter); }
+  });
+  const call = async (op: string, target: Record_, body: Record_, request_id: string = randomUUID()): Promise<Record_> => {
+    const result = await stack.transport.hostExchange({ op, request_id, target, body });
+    return result.result as Record_;
+  };
+  const panel = new ExchangePanel(stack.transport,
+    new RemoteUiSettingsController(resolveConfig({}), new MemoryRemoteUiSettingsStore()));
+  const state = await panel.state();
+  const sessionId = (state.sessions as Record_[])[0]!.sessionId;
+  const initial = await panel.action({ type: 'open', sessionId }) as Record_;
+  assert.equal(initial.view.revision, 2);
+  assert.ok(JSON.stringify(initial.view.rows).includes(marker));
+  const described = await call('host.describe', {}, {});
+  const h = { host_ref: described.hosts[0].host_ref };
+  const catalog = await call('catalog.list', h, {});
+  const open = await call('session.bind', h, { mode: 'continue', native_handle: catalog.sessions[0].native_handle });
+  const { session_id, binding_id } = open.binding;
+  const bound = { session_id, binding_id };
+  const createTarget = { ...h, workspace_id: WS };
+  await assert.rejects(call('session.create', createTarget, { profile: { preset: 'unknown' } }),
+    { code: 'unsupported_semantics' });
+  const createId = randomUUID();
+  const profile = { tools: ['bash'], streaming: 'final_only', approval_policy: 'never' };
+  const created = await call('session.create', createTarget, { profile }, createId);
+  assert.notEqual(created.session.session_id, session_id);
+  assert.deepEqual(await call('session.create', createTarget, { profile }, createId), created);
+  const resumed = await call('session.resume', bound, {});
+  assert.equal(resumed.session.session_id, session_id);
+  const rename = randomUUID();
+  const renamed = await call('session.rename', bound, { title: 'Portal' }, rename);
+  assert.equal(renamed.session.title, 'Portal');
+  assert.deepEqual(await call('session.rename', bound, { title: 'Portal' }, rename), renamed);
+  await assert.rejects(call('session.rename', bound, { title: 'Different' }, rename), { code: 'conflict' });
+  const choices = await call('model.list', bound, {});
+  assert.ok(choices.models.length);
+  const chosen = await call('model.select', bound, { scope: 'session', model: choices.models[0] });
+  assert.equal(chosen.session.model.model_id, choices.models[0].model_id);
+  const snap = await call('sync.snapshot', bound, {});
+  assert.ok(JSON.stringify(snap).includes(marker));
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwqLgEAAJWAXtCQbGjAAAAAElFTkSuQmCC', 'base64');
+  const sha256 = createHash('sha256').update(image).digest('hex');
+  const { upload_id } = await call('resource.begin', bound, {
+    media_type: 'image/png', bytes: String(image.length), kind: 'image', name: 'pixel.png', sha256,
+  });
+  for (let n = 0; n < 2; n++) {
+    const write = await call('resource.write', bound, {
+      upload_id, offset: '0', data: image.toString('base64'), chunk_sha256: sha256,
+    });
+    assert.equal(write.next_offset, String(image.length));
+  }
+  const { resource_id } = await call('resource.finish', bound, { upload_id });
+  const read = await call('resource.read', bound, { resource_id, offset: '0', max_bytes: 256, expected_sha256: sha256 });
+  assert.deepEqual(Buffer.from(read.data, 'base64'), image);
+  const content = [{ id: 'p', type: 'text', text: 'R2_E2E' }, { id: 'i', type: 'image', resource_id }];
+  const body = { client_message_id: 'echo', mode: 'start', content };
+  await assert.rejects(call('message.submit', bound, { ...body, content: [...content, { id: 'q', type: 'text', text: 'tail' }] }),
+    { code: 'unsupported_semantics' });
+  assert.equal(mock.requests(), 0);
+  const id = randomUUID();
+  const receipt = await call('message.submit', bound, body, id);
+  assert.ok(receipt.task_id);
+  assert.deepEqual(await call('message.submit', bound, body, id), receipt);
+  assert.equal((await call('request.lookup', {}, { original_request_id: id })).found, true);
+  const deadline = Date.now() + 60000;
+  let events: Record_[] = [];
+  do {
+    await delay(300);
+    const page = await call('sync.pull', bound, { view_id: snap.view_id, after: events.at(-1)?.cursor ?? snap.snapshot_cursor });
+    for (const event of page.events) {
+      assert.equal(BigInt(event.cursor), BigInt(events.at(-1)?.cursor ?? snap.snapshot_cursor) + 1n);
+      events.push(event);
+    }
+  } while (Date.now() < deadline && !events.some(e => e.payload.role === 'assistant'));
+  assert.ok(events.some(e => e.payload.role === 'assistant'));
+  assert.equal(mock.requests(), 1);
+  const rendered = await panel.action({ type: 'sync', sessionId }) as Record_;
+  assert.equal(rendered.view.rows.filter((row: Record_) => row.kind === 'user' && row.text.includes('R2_E2E')).length, 1);
+  assert.ok(rendered.view.rows.some((row: Record_) => row.kind === 'agent' && row.text === 'ok'));
+  const native = readFileSync(join(stack.state, 'sessions', NATIVE + '.jsonl'), 'utf8');
+  assert.ok(native.includes(image.toString('base64')));
+  const cursor = events.at(-1)!.cursor;
+  assert.equal((await call('sync.ack', bound, { view_id: snap.view_id, cursor })).acknowledged, cursor);
+});
+
+// Use the actual DSH stream controller with synthetic session storage and admission.
+test('R2 paired DSH requester to DSH controller through real Gateway', {
+  skip: !process.env.ROVEWIRE_TEST_DSH_CONTROLLER, timeout: 120000,
+}, async t => {
+  const base = process.env.ROVEWIRE_TEST_DSH_CONTROLLER!;
+  const { WebController } = await import(pathToFileURL(join(base, 'web/controller.js')).href);
+  const { HistoryController } = await import(pathToFileURL(join(base, 'history/controller.js')).href);
+  const { EventEmitter } = await import('node:events');
+  const { apply } = await import('../src/dsh-host.js');
+  const state = mkdtempSync(join(TEMP_ROOT, 'r2-dsh-'));
+  const suffix = process.platform === 'win32' ? '.exe' : '';
+  const identity = execFileSync(bridge + suffix, ['prepare', state, WS], { encoding: 'utf8' }).trim();
+  const port = await freePortAsync();
+  const tokenFile = join(state, 'dsh-token');
+  writeFileSync(tokenFile, randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', ''), { mode: 0o600 });
+  const workspace = { id: WS, path: 'private-path', sessionIds: ['demo'] };
+  const bus = new EventEmitter();
+  const session = { id: 'demo', seq: 1 };
+  const agent = { session };
+  const projections = { asOfSeq: 0, values: { title: 'Demo', tokenUsage: {
+    uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 } } };
+  const events = [{ type: 'user/message', data: { role: 'user', id: 'local', source: { kind: 'user', rpcId: 'local' },
+    content: [{ type: 'text', text: 'Initial' }] }, seq: 0, time: 101, surfaceOp: 'append' }];
+  const prompts: Record_[] = [];
+  const dispose: (() => void)[] = [];
+  const ctx: Record_ = {
+    fiber: { effect(start: () => () => void) { dispose.push(start()); } },
+    on(key: string, fn: () => void) { bus.on(key, fn); return () => bus.off(key, fn); },
+    effect: (f: () => void) => f(), sessions: { list: () => [session] },
+    logger: () => ({ warn() {} }),
+    workspaceRegistry: { get: (key: string) => key === WS ? workspace : undefined, list: () => [workspace] },
+    sessionProjections: { snapshot: () => projections, onEventChanged: (f: () => void) => ctx.on('proj', f) },
+    sessionQuery: { observeSession: async () => ({ header: { id: 'demo', version: 4, createdAt: 100,
+      cwd: workspace.path, isSeeded: false }, cursor: 0, inheritedEventCount: 0, events, projections, [Symbol.dispose]() {} }) }
+  };
+  const web = new WebController(ctx, new HistoryController(ctx), () => {});
+  const forks: Record_[] = [];
+  ctx.sessionController = {
+    list: async () => ({ items: workspace.sessionIds.map(sessionId => ({ sessionId, cwd: workspace.path, projections })) }),
+    modelCatalog: async () => ({ routableProviders: ['provider'], groups: [
+      { id: 'provider', models: [{ id: 'm', name: 'Demo', reasoning: { efforts: [{ id: 'high', name: 'High' }] } }] }
+    ], failures: [{ id: 'disabled', message: 'private-path' }] }),
+    rename: async ({ title }: Record_) => ({ title, seq: 1 }),
+    fork: async (input: Record_) => {
+      forks.push(input);
+      workspace.sessionIds.push('demo-child');
+      return { sessionId: 'demo-child' };
+    },
+    observeEvent: async function* () { yield { type: 'ready' }; },
+    state: async () => ({ running: true }),
+    prompt: async (input: Record_) => { prompts.push(input); return { accepted: true }; },
+    follow: web.follow.bind(web)
+  };
+  await apply(ctx as Parameters<typeof apply>[0], { tokenFile, port });
+  const transport = new GatewayTransport({
+    gatewayCommand: bridge + suffix,
+    gatewayArgs: [fixture + suffix, join(state, 'gateway.json'), join(state, 'requester.json')],
+    env: { ROVEWIRE_R2_BRIDGES: 'dsh', ROVEWIRE_TEST_DSH_ADDRESS: '127.0.0.1:' + port },
+    hostSessions: true, hostSessionR2: true, identity, requestTimeoutMs: 30000, connectTimeoutMs: 30000,
+  });
+  t.after(async () => {
+    try { await transport.close(); } finally { for (const f of dispose) f(); }
+  });
+  async function call(op: string, target: Record_, body: Record_, request_id: string = randomUUID()) {
+    const result = await transport.hostExchange({ op, request_id, target, body });
+    assert.doesNotMatch(JSON.stringify(result), /private-path/);
+    return result.result as Record_;
+  }
+  const described = await call('host.describe', {}, {});
+  const host = { host_ref: described.hosts[0].host_ref };
+  const catalog = await call('catalog.list', host, {});
+  const open = await call('session.bind', host, { mode: 'continue', native_handle: catalog.sessions[0].native_handle });
+  const { session_id, binding_id } = open.binding;
+  const bound = { session_id, binding_id };
+  const snapshot = await call('sync.snapshot', bound, {});
+  assert.equal(snapshot.records[0].payload.content[0].text, 'Initial');
+  const message = snapshot.records[0].payload;
+  const anchor = { kind: 'message', ref: message.message_id, revision: message.revision, boundary: 'through' };
+  await assert.rejects(call('session.fork', bound, { anchor: { ...anchor, revision: '2' } }), { code: 'stale_revision' });
+  assert.equal(forks.length, 0);
+  const forkId = randomUUID();
+  const forked = await call('session.fork', bound, { anchor }, forkId);
+  assert.notEqual(forked.session.session_id, session_id);
+  assert.equal(forked.session.branch.source_session_id, session_id);
+  assert.deepEqual(await call('session.fork', bound, { anchor }, forkId), forked);
+  assert.deepEqual(forks, [{ sessionId: 'demo', atSeq: 0, allowMigration: false }]);
+  const renamed = await call('session.rename', bound, { title: 'Revised' });
+  assert.equal(renamed.session.title, 'Revised');
+  const choices = await call('model.list', bound, {});
+  assert.equal(choices.models[0].efforts[0].id, 'high');
+  await assert.rejects(call('model.select', bound, { model: choices.models[0], scope: 'session' }),
+    { code: 'unsupported_capability' });
+  const initial = await call('live.baseline', bound, {});
+  let revision = 0;
+  function emit(frame: Record_) {
+    bus.emit('agent/assistant-stream', { agent, frame: { ...frame, attemptId: 'a', revision: ++revision } });
+  }
+  emit({ type: 'start', turn: 1, step: 1 });
+  emit({ type: 'chunk', index: 0, time: 110, chunk: { type: 'block-start', index: 0, blockType: 'text' } });
+  emit({ type: 'chunk', index: 1, time: 111, chunk: { type: 'text-delta', index: 0, text: 'A' } });
+  const first = await call('live.pull', bound, { epoch: initial.epoch, after: initial.revision });
+  assert.equal(first.frames.at(-1).payload.text, 'A');
+  const reconnect = await call('live.baseline', bound, {});
+  assert.notEqual(initial.epoch, reconnect.epoch);
+  assert.equal(reconnect.active[0].blocks[0].text, 'A');
+  await assert.rejects(call('live.pull', bound, { epoch: initial.epoch, after: first.next }), { code: 'stale_cursor' });
+  emit({ type: 'end', index: 2, outcome: { kind: 'abandoned' } });
+  const ended = await call('live.pull', bound, { epoch: reconnect.epoch, after: reconnect.revision });
+  assert.equal(ended.frames[0].payload.state, 'abandoned');
+  assert.equal((await call('sync.pull', bound, { view_id: snapshot.view_id, after: snapshot.snapshot_cursor })).events.length, 0);
+  const request = randomUUID();
+  for (let i = 0; i < 2; i++) {
+    const answer = await call('message.submit', bound, {
+      mode: 'queue', client_message_id: 'echo', content: [{ id: 'p', type: 'text', text: 'test' }],
+    }, request);
+    assert.equal(answer.state, 'queued');
+  }
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0]!.content[0].text, 'test');
 });

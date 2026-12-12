@@ -19,8 +19,8 @@ use rovewire_core::authority::Authority;
 use rovewire_core::executor::Executor;
 use rovewire_core::host::AttemptContext;
 use rovewire_gateway::{
-    CoreConfig, DirectMode, EndpointId, Gateway, GatewayConfig, HostRuntime, PiHostConfiguration,
-    PiHostSettings, PiHostSupervisor, RelayMode, SecretKey,
+    CoreConfig, DirectMode, DshHost, EndpointId, Gateway, GatewayConfig, HostRuntime,
+    PiHostConfiguration, PiHostSettings, PiHostSupervisor, RelayMode, SecretKey,
 };
 use rovewire_host_adapter::{
     FakeHost, HostAdapter, NativeEntry, NativeEvent, NativeHost, NativeOutcome, NativeToolCall,
@@ -152,6 +152,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(runtime) => gateway.with_host_session(runtime).await?,
         None => gateway,
     };
+    let gateway = match env::var("ROVEWIRE_R2_BRIDGES").as_deref() {
+        Ok("pi") => gateway.with_r2(&state.join("sessions-r2.db"), false, true)?,
+        Ok(mode @ ("dsh" | "dsh,pi")) => {
+            let token = std::fs::read_to_string(state.join("dsh-token"))?;
+            let grants = config
+                .workspaces
+                .iter()
+                .map(|w| (w.id.clone(), w.peers.iter().copied().collect()))
+                .collect();
+            let bridge = DshHost::new(
+                env::var("ROVEWIRE_TEST_DSH_ADDRESS")?.parse()?,
+                token,
+                grants,
+            )?;
+            gateway.with_dsh_host(bridge)?.with_r2(
+                &state.join("sessions-r2.db"),
+                true,
+                mode == "dsh,pi",
+            )?
+        }
+        Ok(_) => return Err("invalid session fixture selection".into()),
+        Err(_) => gateway,
+    };
     // The supervisor owns adapter lifecycle in spawn mode and reachability
     // monitoring in attach mode; handlers call the bridge directly either way.
     let pi_supervisor = match pi_settings {
@@ -193,7 +216,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// derived from the fixture configuration. Grants follow
 /// `ROVEWIRE_PI_HOST_GRANTS`: `enabled` (default) grants read/continue/create,
 /// `continue-only` withholds create so `host_create_session` is refused.
-fn load_pi_host(config: &Configuration) -> Result<Option<PiHostSettings>, Box<dyn std::error::Error>> {
+fn load_pi_host(
+    config: &Configuration,
+) -> Result<Option<PiHostSettings>, Box<dyn std::error::Error>> {
     let Some(path) = env::var_os("ROVEWIRE_PI_HOST") else {
         return Ok(None);
     };

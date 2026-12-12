@@ -138,3 +138,11 @@ from the native composer menu. Add arguments and send to invoke it in Pi.
 Type @ to select a workspace file or another conversation in the same Pi
 workspace. The composer retains the selected identity as a reference chip
 and Pi resolves the source contents at send time.
+
+## Experimental session revision 2
+
+Enable `hostSessionR2` only on a Gateway transport. The option defaults to false. Enable the corresponding legacy session option to allow a negotiated legacy reader at initial connection. A route change after selection requires reopening the client. The recent-window panel renders committed history, provisional blocks and unavailable records. Its reads do not acknowledge a durable replica. Advanced operations exposed by the transport have separate UI coverage.
+
+The executor needs a matching Gateway with the DSH bridge enabled. The local host uses the authenticated endpoint and session workspace. Model catalog access and message-anchored forks require a creation grant. The DSH model selector can also persist a host default, so session-only selection is unavailable. Prompt queue admission does not imply completion.
+
+Run `npm run typecheck`, `npm test` and `npm run build`. Build the owned fixture from the matching runtime revision. Set `ROVEWIRE_PI_HOST_GATEWAY_TARGET` to the binary directory. For the paired Pi test set `PI_ROVEWIRE_DIR` to the built Pi checkout and `ROVEWIRE_R2_E2E=1`. For the DSH stream controller test set `ROVEWIRE_TEST_DSH_CONTROLLER` to the installed controller's `lib/types` directory. Run `node --test --test-name-pattern "R2 paired" .test-dist/tests/pi-host-e2e.test.js`. These tests use isolated state, synthetic DSH mutations and a local model fixture.
