@@ -12,7 +12,7 @@ interface LegacyPanel {
   failure(error: unknown): object;
 }
 type Session = { host: string; workspace: string; handle: string; title: string; mode: 'continue' | 'read' };
-type Open = { preview?: SessionPreview; live: boolean; scope: string; target: Fields; session: Session; mode: string;
+type Open = { epoch: string; features: Set<string>; preview?: SessionPreview; live: boolean; scope: string; target: Fields; session: Session; mode: string;
   uploads: Map<string, string>; resources: Map<string, string> };
 
 function string(value: unknown): string {
@@ -185,10 +185,11 @@ export class ExchangePanel {
       const mode = Array.isArray(submit?.modes) ? string(submit.modes[0]) : 'read';
       const target = { session_id: string(binding.session_id), binding_id: string(binding.binding_id) };
       const live = records(fields(binding.profile).features).some(f => f.name === 'live.baseline');
-      const entry: Open = { live, scope, target, session, mode, uploads: new Map(), resources: new Map() };
+      const features = new Set(records(fields(binding.profile).features).map(f => string(f.name)));
+      const entry: Open = { epoch: string(fields(binding.profile).epoch), features, live, scope, target, session, mode, uploads: new Map(), resources: new Map() };
       this.#open.set(key, entry);
       const view = await this.view(key, entry);
-      return { status: 'ok', view, submissionScope: scope, summary: { sessionId: key, deviceId: session.host,
+      return { status: 'ok', view, features: [...features], submissionScope: scope, summary: { sessionId: key, deviceId: session.host,
         workspaceId: JSON.stringify([session.host, session.workspace]), title: session.title, pending: view.running } };
     }
     const entry = this.#open.get(key);
@@ -205,6 +206,25 @@ export class ExchangePanel {
       return { status: 'ok', candidates: result.candidates };
     }
     if (scope !== body.submissionScope) throw new GatewayError('invalid_request', 'Session endpoints changed');
+    if (body.type === 'controls' || body.type === 'interactions') {
+      const stateKey = body.type === 'controls' ? 'session.controls' : 'session.interactions';
+      const result = await this.#client.call('state.read', entry.target, { keys: [stateKey] }, undefined, scope,
+        { profile_epoch: entry.epoch });
+      return { status: 'ok', ...result };
+    }
+    if (body.type === 'control') {
+      const op = string(body.operation);
+      if (!['interaction.respond', 'attempt.retry', 'session.archive', 'session.clone', 'agent.list', 'agent.start',
+        'agent.send', 'agent.interrupt', 'job.list', 'job.cancel', 'plan.update', 'extension.invoke'].includes(op) ||
+          !entry.features.has(op)) throw new GatewayError('unsupported_capability', 'Unavailable session control');
+      const input = fields(body.input);
+      const read = op === 'agent.list' || op === 'job.list';
+      const match = op === 'interaction.respond' ? { interaction_revision: string(input.revision) } :
+        op === 'plan.update' ? { entity_revision: string(input.revision) } : undefined;
+      const result = await this.#client.call(op, entry.target, input, read ? undefined : string(body.requestId), scope,
+        { profile_epoch: entry.epoch, ...match });
+      return { status: 'ok', ...result };
+    }
     if (body.type === 'attachmentChunk') {
       const a = fields(body.attachment);
       const hash = string(a.sha256);

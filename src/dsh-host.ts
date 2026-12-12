@@ -4,6 +4,8 @@ import { createServer, type Socket } from 'node:net';
 import { resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { readQueue, updateQueue, type QueueController } from './dsh-queue.js';
+import { DshInteractions } from './dsh-interactions.js';
+import { control, controlState, type Services } from './dsh-controls.js';
 import { DshWindow } from './dsh-live.js';
 import { projectDsh } from './dsh-exchange.js';
 import { exchange, page, respond as replyR2, state, Rejection } from './session-exchange.js';
@@ -57,6 +59,20 @@ class RequestError extends Error {
 export const name = 'rovewire-dsh-host';
 export const inject = ['workspaceRegistry', 'sessionQuery', 'sessionController'];
 
+// Cordis treats object keys in inject as required service names. Resolve optional services at use time.
+function services(host: Host): Services {
+  const ctx = host as unknown as Services & { get?(name: string): unknown };
+  if (!ctx.get) return ctx;
+  return {
+    sessionController: ctx.sessionController,
+    agents: ctx.get('agents'),
+    subagents: ctx.get('subagents'),
+    jobController: ctx.get('jobController'),
+    workspaceController: ctx.get('workspaceController'),
+  } as Services;
+}
+type Controls = { dialogs: DshInteractions; stop: AbortController };
+
 /** Install into the executor's DSH profile. The local socket accepts only the Gateway's token. */
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const host = ctx as Host;
@@ -67,15 +83,21 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   await journal.init();
   const windows = new Map<string, DshWindow>();
   const sockets = new Set<Socket>();
+  const dialogs = new DshInteractions(id => services(host).agents?.get(id));
+  const controls = { dialogs, stop: new AbortController() };
+  const events = ctx as unknown as { on?(event: string, listener: ReturnType<DshInteractions['listen']>): () => void };
+  const approval = events.on?.('approval/request', dialogs.listen('approval'));
+  const question = events.on?.('user-questions/request', dialogs.listen('question'));
   const server = createServer({ allowHalfOpen: true }, (socket) => {
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
     socket.on('error', () => socket.destroy());
     socket.setTimeout(15000, () => socket.destroy());
-    void respond(socket, host, token, journal, windows);
+    void respond(socket, host, token, journal, windows, controls);
   });
   server.maxConnections = 32;
   ctx.fiber.effect(() => () => {
+    approval?.(); question?.(); dialogs.close(); controls.stop.abort();
     for (const window of windows.values()) window.close();
     for (const socket of sockets) socket.destroy();
     server.close();
@@ -89,7 +111,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   });
 }
 
-async function respond(socket: Socket, host: Host, token: Buffer, journal: DshSubmitJournal, windows: Map<string, DshWindow>): Promise<void> {
+async function respond(socket: Socket, host: Host, token: Buffer, journal: DshSubmitJournal, windows: Map<string, DshWindow>, controls: Controls): Promise<void> {
   const controller = new AbortController();
   socket.once('close', () => controller.abort());
   let reply: unknown;
@@ -102,7 +124,7 @@ async function respond(socket: Socket, host: Host, token: Buffer, journal: DshSu
     if (!isRecord(input) || typeof input.peer !== 'string' || !/^[a-f0-9]{64}$/.test(input.peer) || !isRecord(input.request)) {
       throw new RequestError('invalid_request', 'Invalid DSH session request');
     }
-    const body = await dispatch(host, input.peer, input.request, controller.signal, journal, windows);
+    const body = await dispatch(host, input.peer, input.request, controller.signal, journal, windows, controls);
     reply = { status: 'ok', body };
   } catch (error) {
     const hostCode = isRecord(error) ? error.code : undefined;
@@ -149,7 +171,7 @@ function scopedId(peer: string, request: unknown): string {
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-a${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
 }
 
-async function dispatch(host: Host, peer: string, request: Record<string, unknown>, signal: AbortSignal, journal: DshSubmitJournal, windows: Map<string, DshWindow>): Promise<object> {
+async function dispatch(host: Host, peer: string, request: Record<string, unknown>, signal: AbortSignal, journal: DshSubmitJournal, windows: Map<string, DshWindow>, controls: Controls): Promise<object> {
   switch (request.op) {
     case 'host_exchange': {
       const x = exchange(request.exchange);
@@ -162,6 +184,12 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           const workspace = registered.findLast(w => w.sessionIds.includes(sessionId)) ??
             registered.findLast(w => w.path === observation.header.cwd);
           if ((workspace?.id ?? '__unregistered') !== x.target.workspace_id) throw new Rejection('grant_denied');
+          if (x.op === 'interaction.respond') return controls.dialogs.respond(peer, x);
+          if (['agent.list','agent.start','agent.send','agent.interrupt','job.list','job.cancel',
+            'attempt.cancel','attempt.retry','session.archive','session.clone','plan.update'].includes(x.op)) {
+            return await control(services(host), x, observation.events, signal, controls.stop.signal,
+              scopedId(peer, x.request_id.replaceAll('-', '')));
+          }
           if (x.op === 'queue.update') return await updateQueue(host.sessionController, x, signal);
           if (x.op === 'session.rename') {
             if (!host.sessionController.rename) throw new Rejection('unsupported_capability');
@@ -260,11 +288,20 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             }, signal) : undefined;
             const current = waited?.state ?? await host.sessionController.state({ sessionId }, signal);
             const keys = x.body.keys;
-            if (Array.isArray(keys) && keys.some(key => !['session.state', 'session.pending_kinds', 'session.queue'].includes(key))) {
+            if (Array.isArray(keys) && keys.some(key => !['session.state', 'session.pending_kinds', 'session.queue', 'session.interactions', 'session.controls'].includes(key))) {
               throw new Rejection('unsupported_capability');
             }
             const requested = (key: string) => !Array.isArray(keys) || keys.includes(key);
             const result = state({ ...x, body: {} }, current.running, String(observation.events.length));
+            if (Array.isArray(keys) && keys.includes('session.interactions')) {
+              if (!Array.isArray(x.body.control_grants) || !x.body.control_grants.includes('interaction.respond')) {
+                throw new Rejection('grant_denied');
+              }
+              result.pending = controls.dialogs.read(peer, x);
+            }
+            if (Array.isArray(keys) && keys.includes('session.controls')) {
+              result.controls = await controlState(services(host), x, observation.events, signal);
+            }
             const projections = result.projections as object[];
             if (!requested('session.state')) projections.length = 0;
             if (requested('session.queue')) Object.assign(result, readQueue(x.target.binding_id, current));
