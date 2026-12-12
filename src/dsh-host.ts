@@ -3,6 +3,12 @@ import { readFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
 import { resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
+import { readQueue, updateQueue, type QueueController } from './dsh-queue.js';
+import { DshInteractions } from './dsh-interactions.js';
+import { control, controlState, type Services } from './dsh-controls.js';
+import { DshWindow } from './dsh-live.js';
+import { projectDsh } from './dsh-exchange.js';
+import { exchange, page, respond as replyR2, state, Rejection } from './session-exchange.js';
 import { isRecord } from './json.js';
 import { DshSubmissionStateError, DshSubmitJournal } from './dsh-submit-journal.js';
 
@@ -12,6 +18,8 @@ const PAGE_EVENTS = 128;
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const REQUEST_ID = /^[a-f0-9]{32}$/;
 
+type PromptPart = { type: 'text'; text: string } | { type: 'image'; mediaType: string; data: string; name?: string };
+type PassiveState = { running: boolean; active?: boolean; pendingInput?: string[]; queue?: unknown[] | null };
 type Config = { port: number; tokenFile: string };
 type Workspace = { id: string; path: string; title?: string; sessionIds: string[] };
 type SessionSummary = {
@@ -23,13 +31,23 @@ type Observation = { header: { cwd?: string; origin?: string }; events: Event[];
 type Host = Context & {
   workspaceRegistry: { list(): Workspace[]; get(id: string): Workspace | undefined };
   sessionQuery: { observeSession(id: string): Promise<Observation> };
-  sessionController: {
+  sessionController: QueueController & {
     list(input: object, signal: AbortSignal): Promise<{ items: SessionSummary[] }>;
+    rename?(input: { sessionId: string; title: string }): Promise<{ title: string; seq: number }>;
+    fork?(input: { sessionId: string; atSeq: number; allowMigration: false }): Promise<{ sessionId: string }>;
+    modelCatalog?(): Promise<{
+      groups: { id: string; models: { id: string; name: string;
+        reasoning?: { efforts: { id: string; name: string }[]; defaultEffort?: string } }[] }[];
+      failures: { id: string }[]; routableProviders: string[];
+    }>;
     create(input: { workspaceId: string; sessionId: string }): Promise<{ sessionId: string }>;
-    state(input: { sessionId: string }, signal: AbortSignal): Promise<{ running: boolean }>;
+    state(input: { sessionId: string }, signal: AbortSignal): Promise<PassiveState>;
+    wait?(input: { sessionId: string; timeoutMs: number; maxMessages: number }, signal: AbortSignal):
+      Promise<{ state: PassiveState; reason: 'idle' | 'input-required' | 'timeout' }>;
+    follow?(input: { address: { kind: 'session'; sessionId: string }; assistantStream: true }, signal: AbortSignal): AsyncIterable<unknown>;
     observeEvent(input: { address: { kind: 'session'; sessionId: string } }, signal: AbortSignal): AsyncIterable<unknown>;
     prompt(input: {
-      sessionId: string; requestId: string; content: { type: 'text'; text: string }[]; mode: 'queue';
+      sessionId: string; requestId: string; content: PromptPart[]; mode: 'queue' | 'steer'; clientTimeZone?: string;
     }, signal: AbortSignal): Promise<{ accepted: boolean }>;
   };
 };
@@ -41,6 +59,20 @@ class RequestError extends Error {
 export const name = 'rovewire-dsh-host';
 export const inject = ['workspaceRegistry', 'sessionQuery', 'sessionController'];
 
+// Cordis treats object keys in inject as required service names. Resolve optional services at use time.
+function services(host: Host): Services {
+  const ctx = host as unknown as Services & { get?(name: string): unknown };
+  if (!ctx.get) return ctx;
+  return {
+    sessionController: ctx.sessionController,
+    agents: ctx.get('agents'),
+    subagents: ctx.get('subagents'),
+    jobController: ctx.get('jobController'),
+    workspaceController: ctx.get('workspaceController'),
+  } as Services;
+}
+type Controls = { dialogs: DshInteractions; stop: AbortController };
+
 /** Install into the executor's DSH profile. The local socket accepts only the Gateway's token. */
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const host = ctx as Host;
@@ -49,16 +81,24 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535) throw new Error('Invalid DSH adapter port');
   const journal = new DshSubmitJournal(resolve(config.tokenFile + '.submissions'));
   await journal.init();
+  const windows = new Map<string, DshWindow>();
   const sockets = new Set<Socket>();
+  const dialogs = new DshInteractions(id => services(host).agents?.get(id));
+  const controls = { dialogs, stop: new AbortController() };
+  const events = ctx as unknown as { on?(event: string, listener: ReturnType<DshInteractions['listen']>): () => void };
+  const approval = events.on?.('approval/request', dialogs.listen('approval'));
+  const question = events.on?.('user-questions/request', dialogs.listen('question'));
   const server = createServer({ allowHalfOpen: true }, (socket) => {
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
     socket.on('error', () => socket.destroy());
     socket.setTimeout(15000, () => socket.destroy());
-    void respond(socket, host, token, journal);
+    void respond(socket, host, token, journal, windows, controls);
   });
   server.maxConnections = 32;
   ctx.fiber.effect(() => () => {
+    approval?.(); question?.(); dialogs.close(); controls.stop.abort();
+    for (const window of windows.values()) window.close();
     for (const socket of sockets) socket.destroy();
     server.close();
   }, 'rovewire:dsh-host');
@@ -71,7 +111,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   });
 }
 
-async function respond(socket: Socket, host: Host, token: Buffer, journal: DshSubmitJournal): Promise<void> {
+async function respond(socket: Socket, host: Host, token: Buffer, journal: DshSubmitJournal, windows: Map<string, DshWindow>, controls: Controls): Promise<void> {
   const controller = new AbortController();
   socket.once('close', () => controller.abort());
   let reply: unknown;
@@ -84,7 +124,7 @@ async function respond(socket: Socket, host: Host, token: Buffer, journal: DshSu
     if (!isRecord(input) || typeof input.peer !== 'string' || !/^[a-f0-9]{64}$/.test(input.peer) || !isRecord(input.request)) {
       throw new RequestError('invalid_request', 'Invalid DSH session request');
     }
-    const body = await dispatch(host, input.peer, input.request, controller.signal, journal);
+    const body = await dispatch(host, input.peer, input.request, controller.signal, journal, windows, controls);
     reply = { status: 'ok', body };
   } catch (error) {
     const hostCode = isRecord(error) ? error.code : undefined;
@@ -131,8 +171,148 @@ function scopedId(peer: string, request: unknown): string {
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-a${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
 }
 
-async function dispatch(host: Host, peer: string, request: Record<string, unknown>, signal: AbortSignal, journal: DshSubmitJournal): Promise<object> {
+async function dispatch(host: Host, peer: string, request: Record<string, unknown>, signal: AbortSignal, journal: DshSubmitJournal, windows: Map<string, DshWindow>, controls: Controls): Promise<object> {
   switch (request.op) {
+    case 'host_exchange': {
+      const x = exchange(request.exchange);
+      return replyR2(x, async () => {
+        const sessionId = identifier(x.target.session_id, SESSION_ID);
+        const observation = await host.sessionQuery.observeSession(sessionId);
+        try {
+          if (observation.header.origin === 'subagent') throw new Rejection('grant_denied');
+          const registered = host.workspaceRegistry.list();
+          const workspace = registered.findLast(w => w.sessionIds.includes(sessionId)) ??
+            registered.findLast(w => w.path === observation.header.cwd);
+          if ((workspace?.id ?? '__unregistered') !== x.target.workspace_id) throw new Rejection('grant_denied');
+          if (x.op === 'interaction.respond') return controls.dialogs.respond(peer, x);
+          if (['agent.list','agent.start','agent.send','agent.interrupt','job.list','job.cancel',
+            'attempt.cancel','attempt.retry','session.archive','session.clone','plan.update'].includes(x.op)) {
+            return await control(services(host), x, observation.events, signal, controls.stop.signal,
+              scopedId(peer, x.request_id.replaceAll('-', '')));
+          }
+          if (x.op === 'queue.update') return await updateQueue(host.sessionController, x, signal);
+          if (x.op === 'session.rename') {
+            if (!host.sessionController.rename) throw new Rejection('unsupported_capability');
+            const title = x.body.title;
+            if (typeof title !== 'string' || !title.trim() || title.length > 256 || /[\u0000-\u001f]/.test(title)) {
+              throw new Rejection('invalid_request');
+            }
+            const renamed = await host.sessionController.rename({ sessionId, title });
+            if (!Number.isSafeInteger(renamed.seq) || typeof renamed.title !== 'string') throw new Rejection('outcome_unknown');
+            return { receipt: { state: 'completed', receipt_id: x.request_id },
+              session: { title: renamed.title, state: 'unknown' } };
+          }
+          if (x.op === 'session.fork') {
+            const a = x.body.anchor;
+            if (!host.sessionController.fork || !isRecord(a) || a.kind !== 'message' || a.boundary !== 'through' ||
+                x.body.allow_migration === true || x.body.title !== undefined) throw new Rejection('unsupported_capability');
+            const anchors = observation.events.filter(event =>
+              (event.type === 'user/message' || event.type === 'assistant/message') &&
+              projectDsh(x.target.binding_id, event).some(r => r.kind === 'message.committed' && r.entity_id === a.ref &&
+                isRecord(r.payload) && r.payload.revision === a.revision));
+            if (anchors.length !== 1) throw new Rejection('stale_revision');
+            const child = await host.sessionController.fork({ sessionId, atSeq: anchors[0]!.seq, allowMigration: false });
+            if (child.sessionId === sessionId || !SESSION_ID.test(child.sessionId)) throw new Rejection('outcome_unknown');
+            return { native_session_id: child.sessionId };
+          }
+          if (x.op === 'model.list') {
+            if (!host.sessionController.modelCatalog) throw new Rejection('unsupported_capability');
+            const page = x.body.page ?? '0';
+            if (typeof page !== 'string' || !/^(0|[1-9][0-9]{0,6})$/.test(page)) throw new Rejection('stale_cursor');
+            const start = Number(page);
+            const catalog = await host.sessionController.modelCatalog();
+            const models = catalog.groups.flatMap(g => g.models.map(m => ({
+              provider: g.id, model_id: m.id, name: m.name, available: catalog.routableProviders.includes(g.id),
+              ...(m.reasoning ? { efforts: m.reasoning.efforts.map(e => ({ id: e.id, name: e.name })),
+                default_effort: m.reasoning.defaultEffort } : {})
+            })));
+            if (start > models.length) throw new Rejection('stale_cursor');
+            const more = start + 64 < models.length;
+            return { models: models.slice(start, start + 64), has_more: more, ...(more ? { next: String(start + 64) } : {}),
+              failures: catalog.failures.map(f => ({ provider: f.id, code: 'unavailable' })) };
+          }
+          if (x.op === 'sync.pull') return page(x, observation.events, event => projectDsh(x.target.binding_id, event));
+          if (x.op === 'live.pull' || x.op === 'live.baseline') {
+            const key = JSON.stringify([peer, sessionId, x.target.binding_id]);
+            const previous = windows.get(key);
+            if (x.op === 'live.pull') {
+              if (!previous) throw new Rejection('stale_cursor');
+              return previous.pull(x.body);
+            }
+            if (!host.sessionController.follow) throw new Rejection('unsupported_capability');
+            previous?.close();
+            if (windows.size >= 16) throw new Rejection('rate_limited');
+            const live = new DshWindow(x.target.binding_id);
+            windows.set(key, live);
+            live.controller.signal.addEventListener('abort', () => windows.delete(key), { once: true });
+            const iterator = host.sessionController.follow({
+              address: { kind: 'session', sessionId }, assistantStream: true,
+            }, live.controller.signal)[Symbol.asyncIterator]();
+            try {
+              const baseline = live.start((await iterator.next()).value);
+              void live.pump(iterator).catch(() => live.close());
+              return baseline;
+            } catch (error) {
+              live.close();
+              await iterator.return?.();
+              throw error;
+            }
+          }
+          if (x.op === 'message.submit') {
+            const mode = x.body.mode;
+            if ((mode !== 'queue' && mode !== 'steer') || !Array.isArray(x.body.content) || !x.body.content.length) throw new Rejection('unsupported_capability');
+            const content: PromptPart[] = x.body.content.map(part => {
+              if (isRecord(part) && part.type === 'text' && typeof part.text === 'string') return { type: 'text', text: part.text };
+              if (isRecord(part) && part.type === 'image' && typeof part.data === 'string' && typeof part.media_type === 'string') {
+                return { type: 'image', mediaType: part.media_type, data: part.data, ...(typeof part.name === 'string' ? { name: part.name } : {}) };
+              }
+              throw new Rejection('unsupported_capability');
+            });
+            const clientTimeZone = x.body.client_time_zone;
+            const zone = typeof clientTimeZone === 'string' ? { clientTimeZone } : {};
+            const request = x.request_id.replaceAll('-', '');
+            const promptId = scopedId(peer, request);
+            // Preserve the legacy plain-text fingerprint across a negotiated route change.
+            const fingerprint = mode === 'steer' ? { mode, content, zone } :
+              content.length === 1 && content[0]?.type === 'text' && clientTimeZone === undefined
+                ? content[0].text : JSON.stringify([content, zone]);
+            const accepted = await journal.submit(peer, request, sessionId, fingerprint, () =>
+              host.sessionController.prompt({ sessionId, requestId: promptId, content, mode, ...zone }, signal));
+            if (!accepted.accepted) throw new Rejection('unsupported_capability');
+            return { state: 'queued', mode, receipt_id: x.request_id, client_message_id: x.body.client_message_id };
+          }
+          if (x.op === 'state.read' || x.op === 'state.wait') {
+            if (x.body.after !== undefined || (x.op === 'state.wait' && !host.sessionController.wait)) throw new Rejection('unsupported_capability');
+            const waited = x.op === 'state.wait' ? await host.sessionController.wait!({
+              sessionId, timeoutMs: Math.min(Number(x.body.timeout_ms ?? 5000), 10000), maxMessages: 1,
+            }, signal) : undefined;
+            const current = waited?.state ?? await host.sessionController.state({ sessionId }, signal);
+            const keys = x.body.keys;
+            if (Array.isArray(keys) && keys.some(key => !['session.state', 'session.pending_kinds', 'session.queue', 'session.interactions', 'session.controls'].includes(key))) {
+              throw new Rejection('unsupported_capability');
+            }
+            const requested = (key: string) => !Array.isArray(keys) || keys.includes(key);
+            const result = state({ ...x, body: {} }, current.running, String(observation.events.length));
+            if (Array.isArray(keys) && keys.includes('session.interactions')) {
+              if (!Array.isArray(x.body.control_grants) || !x.body.control_grants.includes('interaction.respond')) {
+                throw new Rejection('grant_denied');
+              }
+              result.pending = controls.dialogs.read(peer, x);
+            }
+            if (Array.isArray(keys) && keys.includes('session.controls')) {
+              result.controls = await controlState(services(host), x, observation.events, signal);
+            }
+            const projections = result.projections as object[];
+            if (!requested('session.state')) projections.length = 0;
+            if (requested('session.queue')) Object.assign(result, readQueue(x.target.binding_id, current));
+            if (requested('session.pending_kinds')) projections.push({ key: 'session.pending_kinds', revision: String(observation.events.length),
+              value: current.pendingInput?.filter(k => ['approval', 'question', 'other'].includes(k)) ?? [], freshness: 'authoritative' });
+            return { ...result, ...(waited ? { reason: waited.reason.replace('-', '_') } : {}) };
+          }
+          throw new Rejection('unsupported_capability');
+        } finally { observation[Symbol.dispose](); }
+      });
+    }
     case 'catalog': return catalog(host, signal);
     case 'create': {
       const workspaceId = identifier(request.workspace_id, SESSION_ID);

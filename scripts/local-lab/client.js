@@ -113,7 +113,7 @@ window.__ModuleLoader__.load({
             throw new Error((host ? 'Remote outcome is unknown. Check the saved submission. ' : 'Remote outcome is unknown. Retry the saved submission. ') + error.message);
           }
           if (host) {
-            if (result.settled === true) saved.removeItem(key);
+            if (result.settled === true || result.admittedOnly === true) saved.removeItem(key);
             if (result.status !== 'ok') throw new Error(result.message || 'Host turn status unavailable');
             return result;
           }
@@ -647,9 +647,9 @@ window.__ModuleLoader__.load({
       function applySubmitResult(result, requestId) {
         if (disposed) return;
         if (isHostBinding) {
-          admittedRequest = result.settled === false ? requestId : undefined;
+          admittedRequest = result.settled === false && !result.admittedOnly ? requestId : undefined;
           if (optimistic) optimistic.taskId = result.taskId;
-          if (!admittedRequest) optimistic = undefined;
+          if (!admittedRequest || hostSnapshot.revision === 2) optimistic = undefined;
           projectHost(result.view || hostSnapshot);
         } else if (result.view) {
           project(result.view);
@@ -928,7 +928,10 @@ window.__ModuleLoader__.load({
       }
 
       function projectHost(snapshot) {
-        if (disposed || snapshot.confirmedCursor < hostSnapshot.confirmedCursor) return;
+        if (disposed) return;
+        if (snapshot.revision === 2) {
+          if (BigInt(snapshot.confirmedCursor) < BigInt(hostSnapshot.confirmedCursor)) return;
+        } else if (snapshot.confirmedCursor < hostSnapshot.confirmedCursor) return;
         // Wait for the receipt to identify any durable replacement for the echo.
         if (snapshot !== hostSnapshot && optimistic && !optimistic.taskId) return;
         hostSnapshot = snapshot;

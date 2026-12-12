@@ -452,6 +452,10 @@ export function decodeHelloAck(
     throw new GatewayError('invalid_request', 'Hello reply body must be an array of names');
   }
   const accepted = body as string[];
+  if (new Set(accepted).size !== accepted.length ||
+      (accepted.includes('host_session_v1_r2') && !accepted.includes(GATEWAY_CAPABILITY_HOST_SESSION))) {
+    throw new GatewayError('protocol_error', 'Inconsistent Gateway selection');
+  }
   const offered = new Set<string>([...required, ...optional]);
   for (const name of accepted) {
     if (!offered.has(name)) {
@@ -857,6 +861,7 @@ export function parseLookup(value: unknown, method = 'lookup'): LookupResult {
 export interface HostImportConstraints {
   readonly maxEntries: number;
   readonly maxBytes: number;
+  readonly maxPartialMs?: number;
 }
 
 /** Ephemeral live channel availability reported by host_describe. */
@@ -1017,7 +1022,7 @@ export interface HostLiveResult {
 /** Validated host_cancel reply. */
 export interface HostCancelResult {
   readonly cancelled: boolean;
-  readonly evidence: { readonly agentSettledAborted: boolean };
+  readonly evidence: { readonly agentSettledAborted: boolean; readonly attemptId?: string };
 }
 
 function readBooleanDefault(value: unknown, fallback: boolean, field: string, method?: string): boolean {
@@ -1059,8 +1064,12 @@ function parseHostConstraints(value: unknown, method?: string): HostConstraints 
   if (!isInteger(maxEntries, 1, Number.MAX_SAFE_INTEGER)) invalid("'constraints.import.max_entries' must be a positive integer", method);
   const maxBytes = importBlock.max_bytes === undefined ? 1_048_576 : importBlock.max_bytes;
   if (!isInteger(maxBytes, 1, Number.MAX_SAFE_INTEGER)) invalid("'constraints.import.max_bytes' must be a positive integer", method);
+  const maxPartialMs = importBlock.max_partial_ms;
+  if (maxPartialMs !== undefined && !isInteger(maxPartialMs, 1, Number.MAX_SAFE_INTEGER)) {
+    invalid("Invalid import.max_partial_ms", method);
+  }
   return {
-    import: { maxEntries, maxBytes },
+    import: { maxEntries, maxBytes, ...(maxPartialMs === undefined ? {} : { maxPartialMs }) },
     live: {
       supported: readBooleanDefault(liveBlock.supported, false, 'constraints.live.supported', method),
       mode: typeof liveBlock.mode === 'string' ? liveBlock.mode : 'ephemeral',
@@ -1166,6 +1175,7 @@ function parseHostImport(value: unknown, method?: string): HostImportProgress {
 function parseHostGaps(value: unknown, method?: string): readonly HostGap[] {
   if (!Array.isArray(value)) invalid("'gaps' must be an array", method);
   return value.map((entry) => {
+    if (isNonEmptyString(entry)) return { kind: entry };
     if (!isRecord(entry)) invalid('host_bind gap must be a JSON object', method);
     const kind = typeof entry.kind === 'string' ? entry.kind : 'gap';
     const nativeEntryId = isNonEmptyString(entry.native_entry_id) ? entry.native_entry_id
@@ -1253,5 +1263,7 @@ export function parseHostCancel(value: unknown, method = 'host_cancel'): HostCan
   if (!isRecord(evidence) || evidence.agent_settled_aborted !== true) {
     invalid("'evidence.agent_settled_aborted' must be true", method);
   }
-  return { cancelled: true, evidence: { agentSettledAborted: true } };
+  const id = evidence.attempt_id;
+  if (id !== undefined && !isNonEmptyString(id)) invalid('Invalid cancellation attempt_id', method);
+  return { cancelled: true, evidence: { agentSettledAborted: true, ...(id === undefined ? {} : { attemptId: id }) } };
 }

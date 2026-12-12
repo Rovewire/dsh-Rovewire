@@ -15,6 +15,8 @@ import { REQUESTER_ID_PATTERN } from './receipts.js';
 import { DEFAULT_CAPABILITIES } from './client.js';
 import { StdioNdjsonTransport } from './transport.js';
 import { GATEWAY_CAPABILITIES } from './gateway-wire.js';
+import { ExchangePanel } from './exchange-client.js';
+export { ExchangeClient } from './exchange-client.js';
 import { GatewayTransport, type GatewayAttach } from './gateway-transport.js';
 import { FileReplicaStore, MemoryReplicaStore, SessionReplica, type ReplicaStore } from './session-replica.js';
 
@@ -91,6 +93,7 @@ export interface Config {
   readonly remoteDshSessions?: boolean;
   /** Offer the optional host_session_v1 capability (dsh2pi Pi host sessions). */
   readonly hostSessions?: boolean;
+  readonly hostSessionR2?: boolean;
   readonly device?: RemoteDevice;
   readonly workspaceExposure?: WorkspaceExposure;
   readonly permissionPresets?: readonly AgentPermissionPreset[];
@@ -145,6 +148,7 @@ export interface ResolvedConfig {
   readonly gatewayMode: 'owned' | 'attached';
   readonly remoteDshSessions: boolean;
   readonly hostSessions: boolean;
+  readonly hostSessionR2?: boolean;
   readonly device: RemoteDevice | undefined;
   readonly workspaceExposure: WorkspaceExposure;
   readonly permissionPresets: readonly AgentPermissionPreset[];
@@ -224,6 +228,9 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
   if (typeof remoteDshSessions !== 'boolean' || (remoteDshSessions && transport !== 'gateway')) {
     throw new ConfigError('remoteDshSessions requires the Gateway transport');
   }
+  if (config.hostSessionR2 !== undefined && (typeof config.hostSessionR2 !== 'boolean' || (config.hostSessionR2 && transport !== 'gateway'))) {
+    throw new ConfigError('hostSessionR2 requires the Gateway transport');
+  }
   const hostSessions = config.hostSessions ?? false;
   if (typeof hostSessions !== 'boolean' || (hostSessions && transport !== 'gateway')) {
     throw new ConfigError('hostSessions requires the Gateway transport');
@@ -294,6 +301,7 @@ export function resolveConfig(config: unknown = {}): ResolvedConfig {
     gatewayMode,
     remoteDshSessions,
     hostSessions,
+    ...(config.hostSessionR2 ? { hostSessionR2: true } : {}),
     device: parseDevice(config.device),
     workspaceExposure: parseExposure(config.workspaceExposure),
     permissionPresets: parsePresets(config.permissionPresets),
@@ -359,6 +367,7 @@ export class RovewireConnectionService extends Service {
         capabilities: config.capabilities,
         remoteDshSessions: config.remoteDshSessions,
         hostSessions: config.hostSessions,
+        hostSessionR2: config.hostSessionR2 === true,
         requestTimeoutMs: config.requestTimeoutMs,
       });
       this.gateway = transport;
@@ -525,8 +534,10 @@ function install(ctx: Context, config: Config | undefined, host?: RovewireHostAd
     const piStatus = new PiStatusRegistry();
     const dsh = service.config.remoteDshSessions && service.gateway !== null
       ? new DshRequesterUi(service.gateway, service.config.device, settings) : undefined;
-    const hostUi = dsh === undefined && service.hostSessions !== null
+    const legacy = dsh === undefined && service.hostSessions !== null
       ? new HostSessionRequesterUi(service.hostSessions, settings, piStatus) : undefined;
+    const hostUi = service.config.hostSessionR2 && service.gateway !== null
+      ? new ExchangePanel(service.gateway, settings, dsh ?? legacy) : legacy;
     const gateway = service.gateway;
     const status = gateway === null ? undefined : new GatewayStatusChecker({
       transport: gateway,
