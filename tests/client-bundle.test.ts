@@ -141,6 +141,54 @@ test('the remote main panel keeps an embedded management column and releases loc
   assert.doesNotMatch(packaged, /rovewire-debug/);
 });
 
+test('an unconfigured Gateway shows setup instructions without polling or launch controls', async () => {
+  const bundle = await text('client.js');
+  const factory = bundle.slice(bundle.indexOf('    function createRemoteStore('), bundle.indexOf('    function isAccessFailure('));
+  const panel = bundle.slice(bundle.indexOf('    function RemotePanel('), bundle.indexOf('    function RemotePermissionControl('));
+  const requests: string[] = [];
+  let gateway = 'unconfigured';
+  const store = runInNewContext(factory + '\ncreateRemoteStore({})', {
+    ROUTE: '/rovewire-connect', device: null, createDshMutationSender: () => ({}),
+    action() { assert.fail('unexpected action'); },
+    async fetch(path: string) {
+      requests.push(path);
+      return { ok: true, json: async () => ({ gateway, linked: gateway === 'ready', device: { id: 'worker' } }) };
+    },
+  });
+  let intervals = 0;
+  const render = runInNewContext(panel + '\nRemotePanel', {
+    store: { refresh() {} },
+    useStoreValue: store.getSnapshot, useState: (value: unknown) => [value],
+    useEffect: (effect: () => void) => effect(),
+    setInterval: () => ++intervals,
+    tokenStyle: (style: unknown) => style,
+    h: (tag: string, props: unknown, ...children: unknown[]) => ({ tag, props, children }),
+    GatewayStoppedView: 'stopped',
+  });
+  assert.doesNotMatch(JSON.stringify(render()), /stopped|button/);
+  await store.refresh();
+  assert.equal(store.getSnapshot().gateway, 'unconfigured');
+  const view = JSON.stringify(render());
+  assert.match(view, /transport/);
+  assert.match(view, /gateway/);
+  assert.doesNotMatch(view, /stopped|button/);
+  assert.equal(intervals, 0);
+  gateway = 'stopped';
+  await store.refresh();
+  assert.equal(render().tag, 'stopped');
+  assert.equal(intervals, 1);
+  gateway = 'ready';
+  await store.refresh();
+  assert.equal(store.getSnapshot().device.id, 'worker');
+  gateway = 'unconfigured';
+  await store.checkStatus();
+  assert.equal(store.getSnapshot().gateway, 'unconfigured');
+  assert.equal(store.getSnapshot().device, null);
+  assert.equal(store.getSnapshot().attach, 'none');
+  assert.deepEqual(requests, ['/rovewire-connect/state', '/rovewire-connect/state',
+    '/rovewire-connect/state', '/rovewire-connect/check-status']);
+});
+
 test('the stopped Gateway view keeps only the explanation and the two actions', async () => {
   const packaged = await text('client.js');
   assert.match(packaged, /data-gateway-stopped/);

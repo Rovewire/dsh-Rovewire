@@ -329,6 +329,17 @@ window.__ModuleLoader__.load({
         activeBinding = null;
       }
 
+      function showGatewaySetup() {
+        localSessionSelected();
+        device = null;
+        update({
+          gateway: 'unconfigured', pi: 'unavailable', statusLoaded: true, attach: 'none',
+          checking: false, loading: false, canStart: false, command: null, error: '', launchNotice: '',
+          sessions: [], settings: null, settingsOpen: false, presets: [], device: null,
+          dshSessions: false, hostSessions: false, hostStatus: null,
+        });
+      }
+
       function refresh() {
         if (state.checking) return Promise.resolve(undefined);
         update({ loading: true, error: '', checking: true, launchNotice: '' });
@@ -345,6 +356,10 @@ window.__ModuleLoader__.load({
           });
         }
         function accept(data) {
+          if (data.gateway === 'unconfigured') {
+            showGatewaySetup();
+            return data;
+          }
           if (data.stateDetail === 'pending') {
             update({ loading: false, checking: false, error: '会话列表暂未就绪，请查看状态后重试。' });
             return data;
@@ -436,6 +451,10 @@ window.__ModuleLoader__.load({
         return fetch(ROUTE + '/check-status', { cache: 'no-store' }).then(function (reply) {
           return reply.json();
         }).then(function (data) {
+          if (data.gateway === 'unconfigured') {
+            showGatewaySetup();
+            return data;
+          }
           var gateway = data.gateway === 'ready' ? 'ready' : 'stopped';
           var pi = data.pi === 'connected' || data.pi === 'disabled' ? data.pi : 'unavailable';
           var projectionMayHaveChanged = gateway === 'ready' && data.linked === true
@@ -1482,14 +1501,28 @@ window.__ModuleLoader__.load({
       var snapshot = useStoreValue();
       var [creating, setCreating] = useState(false);
       var [workspacePath, setWorkspacePath] = useState('');
-      // One initial read; while the panel stays mounted a slow status poll
-      // reflects a Gateway stop or recovery without a manual refresh. It is a
-      // read-only check: it never starts anything.
+      useEffect(function () { store.refresh(); }, []);
+      // A stdio profile has no Gateway to monitor. Reopening the panel reads
+      // the profile again after a configuration change.
+      var needsSetup = snapshot.gateway === 'unconfigured';
+      var waiting = !snapshot.statusLoaded && !snapshot.error;
+      var pollStatus = !needsSetup && !waiting;
       useEffect(function () {
-        store.refresh();
+        if (!pollStatus) return;
         var timer = setInterval(function () { store.checkStatus().catch(function () {}); }, 3000);
         return function () { clearInterval(timer); };
-      }, []);
+      }, [pollStatus]);
+      if (waiting) {
+        return h('div', { role: 'status', style: tokenStyle({ padding: 16 }) }, '正在读取连接配置…');
+      }
+      if (needsSetup) {
+        return h('div', { 'data-gateway-setup': '', style: tokenStyle({ padding: 16, lineHeight: 1.6, overflow: 'auto' }) },
+          h('div', { style: { fontSize: 14, fontWeight: 600, marginBottom: 6 } }, '尚未配置 Gateway'),
+          h('div', { style: { color: 'var(--dsw-alias-label-secondary)' } },
+            '当前插件使用 stdio 模式。要访问远端会话，请在 DSH 的插件配置中将 ',
+            h('code', null, 'transport'), ' 设为 ', h('code', null, 'gateway'),
+            '，配置网关连接后重新加载插件。'));
+      }
       var settings = snapshot.settings;
       var settingsOpen = snapshot.settingsOpen;
       // Stopped Gateway: explanation plus exactly「启动」「查看状态」; no stale

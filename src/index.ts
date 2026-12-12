@@ -26,7 +26,7 @@ import { RovewireConnect, type RovewireConnectHost } from './rovewire-connect.js
 import { SessionCatalog, FileSessionCatalogStore, MemorySessionCatalogStore } from './session-catalog.js';
 import { RemoteUiBridge, RemoteUiSettingsController } from './remote-ui.js';
 import { FileRemoteUiSettingsStore, MemoryRemoteUiSettingsStore } from './remote-ui-settings.js';
-import { registerRemoteUiRoutes, type RemoteUiWebServer } from './web-host.js';
+import { registerRemoteUiRoutes, registerStdioUiRoutes, type RemoteUiWebServer } from './web-host.js';
 import { GatewayStatusChecker, PiStatusRegistry } from './gateway-status.js';
 import { probeGatewayControl } from './gateway-control.js';
 import { DshRequesterUi } from './dsh-requester.js';
@@ -528,9 +528,14 @@ function install(ctx: Context, config: Config | undefined, host?: RovewireHostAd
   // the service usable through the host adapter only.
   ctx.inject(['webServer'], (scope) => {
     const server = readWebServer(scope);
+    if (server === undefined) return;
+    if (service.config.transport === 'stdio') {
+      scope.fiber.effect(() => registerStdioUiRoutes(server), 'rovewire:web-host');
+      return;
+    }
     const bridge = service.ui;
     const settings = service.uiSettings;
-    if (server === undefined || bridge === null || settings === null) return;
+    if (bridge === null || settings === null) return;
     const piStatus = new PiStatusRegistry();
     const dsh = service.config.remoteDshSessions && service.gateway !== null
       ? new DshRequesterUi(service.gateway, service.config.device, settings) : undefined;
