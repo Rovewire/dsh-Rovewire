@@ -62,7 +62,7 @@ The value is `not_found`, or `<taskId> running`, `<taskId> outcome_unknown`, `<t
 
 Receipt recovery preserves the numeric exit status. Codes `125` and `-9` are compatible with cancellation, but the receipt alone gives no cause. The client records a terminal cancellation acknowledgement separately from an accepted request to begin cancelling.
 
-Recovery never resubmits. When a restarted peer answers `receipt=not_found` for an identity the host still holds, the task may have run without leaving a receipt, so the binding is kept and downgraded to `state: unknown` for the caller to surface. Starting a new request is an explicit decision and needs a new `requestId`.
+Recovery never resubmits. A `receipt=not_found` result normally leaves the binding in `state: unknown` because the task may have run without leaving a receipt. If the worker explicitly confirmed `cancelled_before_acceptance`, no task was created. The client keeps the binding cancelled and returns the original lookup result. Starting a new request requires a new `requestId`.
 
 ## Local state
 
