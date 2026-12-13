@@ -228,26 +228,47 @@ window.__ModuleLoader__.load({
       var originalBinding = sessions.binding;
       var originalScope = sessions.scope;
       var originalSessionOf = sessions.sessionOf;
+      var originalRetainInfo = sessions.retainInfo;
+      // Harness 0.3 follows a transcript only while its conversation facet
+      // has an owner. A remote binding lives in this adapter, outside the
+      // local Session catalog. Registering it owns one presentation reference.
+      var retained = Object.freeze({
+        referenceCount: 1, retainedBy: Object.freeze({ rovewire: 1 }),
+        retainedFacets: Object.freeze({ conversation: 1 }),
+      });
+      var released = Object.freeze({ referenceCount: 0, retainedBy: Object.freeze({}) });
       var adapter = {
         register: function (binding) {
           var id = binding.sessionId;
           if (bindings.has(id)) throw new Error('A Rovewire Session binding is already registered for ' + id);
-          bindings.set(id, binding);
-          return function () { if (bindings.get(id) === binding) bindings.delete(id); };
+          var info = createSnapshotStore(retained);
+          var owner = { binding: binding, retention: { getSnapshot: info.getSnapshot, subscribe: info.subscribe } };
+          bindings.set(id, owner);
+          return function () {
+            if (bindings.get(id) !== owner) return;
+            bindings.delete(id);
+            info.set(released);
+          };
         },
       };
+      if (typeof originalRetainInfo === 'function') {
+        sessions.retainInfo = function (id) {
+          var owner = bindings.get(id);
+          return owner ? owner.retention : originalRetainInfo.call(this, id);
+        };
+      }
       sessions.binding = function (id) {
-        var local = bindings.get(id);
-        return local ? local : originalBinding.call(this, id);
+        var owner = bindings.get(id);
+        return owner ? owner.binding : originalBinding.call(this, id);
       };
       sessions.scope = function (id) {
-        var local = bindings.get(id);
-        return local ? local.ctx : originalScope.call(this, id);
+        var owner = bindings.get(id);
+        return owner ? owner.binding.ctx : originalScope.call(this, id);
       };
       sessions.sessionOf = function (candidate) {
         var id = scopeOf(candidate);
-        var local = id === undefined ? undefined : bindings.get(id);
-        return local !== undefined ? local.session : originalSessionOf.call(this, candidate);
+        var owner = id === undefined ? undefined : bindings.get(id);
+        return owner ? owner.binding.session : originalSessionOf.call(this, candidate);
       };
       sessions.registerRovewireLabBinding = adapter.register;
       sessions.__rovewireBindingAdapter = adapter;

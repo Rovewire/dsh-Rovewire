@@ -99,6 +99,82 @@ async function text(relative: string): Promise<string> {
   return await readFile(join(root, relative), 'utf8');
 }
 
+async function installBrowserBindings(sessions: object) {
+  const bundle = await text('client.js');
+  const start = bundle.indexOf('    function installSessionBindingAdapter(');
+  const end = bundle.indexOf('    function registerPiInputSources(', start);
+  assert.ok(start >= 0 && end > start);
+  const install = runInNewContext('(' + bundle.slice(start, end).trim() + ')', {
+    createSnapshotStore(value: unknown) {
+      const listeners = new Set<() => void>();
+      return {
+        getSnapshot: () => value,
+        subscribe(listener: () => void) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        set(next: unknown) {
+          value = next;
+          listeners.forEach(listener => listener());
+        },
+      };
+    },
+  });
+  return install({ sessions }) as { register(binding: { sessionId: string }): () => void };
+}
+
+test('only the active remote binding keeps the native conversation feed live', async () => {
+  const id = 'rovewire-remote-test';
+  const local = {
+    getSnapshot: () => ({ referenceCount: 0, retainedFacets: {} as { conversation?: number } }),
+    subscribe: (_listener: () => void) => () => {},
+  };
+  const sessions = {
+    binding: (_id: string): unknown => undefined,
+    scope() {}, sessionOf() {},
+    retainInfo(_id: string) { assert.equal(this, sessions); return local; },
+  };
+  const adapter = await installBrowserBindings(sessions);
+  const owner = { sessionId: id };
+  const release = adapter.register(owner);
+  const info = sessions.retainInfo(id);
+  const follows = () => sessions.binding(id) === owner && (info.getSnapshot().retainedFacets?.conversation ?? 0) > 0;
+  assert.ok(follows());
+  assert.equal(info.getSnapshot().referenceCount, 1);
+  assert.equal(sessions.retainInfo(id), info);
+  assert.equal(sessions.retainInfo('local-session'), local);
+  assert.throws(() => adapter.register({ sessionId: id }), /already registered/);
+
+  const observed: boolean[] = [];
+  const unsubscribe = info.subscribe(() => observed.push(follows()));
+  release();
+  assert.deepEqual(observed, [false]);
+  assert.equal(info.getSnapshot().referenceCount, 0);
+  assert.equal(sessions.retainInfo(id), local);
+
+  const next = adapter.register({ sessionId: id });
+  release();
+  assert.notEqual(sessions.retainInfo(id), info);
+  assert.equal(sessions.retainInfo(id).getSnapshot().retainedFacets?.conversation, 1);
+  assert.equal(info.getSnapshot().referenceCount, 0);
+  next();
+  unsubscribe();
+  assert.deepEqual(observed, [false]);
+});
+
+test('older session controllers keep their original binding and retention interfaces', async () => {
+  const sessions = { binding() {}, scope() {}, sessionOf() {} };
+  const adapter = await installBrowserBindings(sessions);
+  const release = adapter.register({ sessionId: 'legacy' });
+  assert.equal('retainInfo' in sessions, false);
+  release();
+  let released = false;
+  const host = { registerRovewireLabBinding() { return () => { released = true; }; } };
+  const native = await installBrowserBindings(host);
+  native.register({ sessionId: 'native' })();
+  assert.equal(released, true);
+});
+
 async function clickFooter(activePanelId: string | null, options: { bound?: boolean; hasSession?: boolean } = {}) {
   const { bound = false, hasSession = true } = options;
   const bundle = await text('client.js');
