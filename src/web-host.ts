@@ -17,7 +17,7 @@ import type { DshRequesterUi } from './dsh-requester.js';
 import type { HostSessionRequesterUi } from './host-session-ui.js';
 import type { ExchangePanel } from './exchange-client.js';
 type Panel = HostSessionRequesterUi | ExchangePanel;
-import type { GatewayStatusProvider, GatewayStatusSnapshot } from './gateway-status.js';
+import { piStateForHostStatus, type GatewayStatusProvider, type GatewayStatusSnapshot } from './gateway-status.js';
 
 /** Minimal structural view of DSH's web server service. */
 export interface RemoteUiWebServer {
@@ -247,6 +247,7 @@ async function stateRoute(
   status: GatewayStatusProvider | undefined,
 ): Promise<void> {
   const started = Date.now();
+  const legacy = hostUi && !('revision' in hostUi) ? hostUi : undefined;
   let checked: GatewayStatusSnapshot | undefined;
   if (status !== undefined) {
     try {
@@ -311,7 +312,9 @@ async function stateRoute(
     // connected. Do not spend the read budget on a host projection that is
     // guaranteed to fail; report the exact missing layer instead of an empty
     // device list.
-    if (!(hostUi && 'revision' in hostUi) && (dsh === undefined || hostUi !== undefined) && (checked.pi === 'unavailable' || checked.pi === 'disabled')) {
+    const requiresPi = legacy !== undefined || (hostUi === undefined && dsh === undefined);
+    const canDiscover = legacy !== undefined && checked.piUnconfirmed === true;
+    if (requiresPi && (checked.pi === 'disabled' || (checked.pi === 'unavailable' && !canDiscover))) {
       const emptySettings = await bounded(settings.read(), STATE_BUDGET_MS - (Date.now() - started));
       json(response, 200, {
         status: 'ok', ...base,
@@ -326,7 +329,13 @@ async function stateRoute(
   const provider = hostUi ?? dsh;
   const budget = Math.max(1, STATE_BUDGET_MS - (Date.now() - started));
   const projection = await bounded(
-    Promise.resolve().then(async () => provider ? await provider.state() : await bridge.state()).then(
+    Promise.resolve().then(async () => {
+      if (legacy && checked?.linked) {
+        const state = await legacy.state({ linkedOnly: true });
+        return checked.piUnconfirmed ? { ...state, pi: piStateForHostStatus(state.hostStatus) } : state;
+      }
+      return provider ? await provider.state() : await bridge.state();
+    }).then(
       (state) => ({ state }),
       (error: unknown) => ({ failure: provider?.failure(error) ?? {
         status: 'error', code: 'execution_failed', message: 'The session catalog is unavailable',

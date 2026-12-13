@@ -185,6 +185,8 @@ export interface GatewayCallOptions {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
   readonly submissionScope?: string;
+  /** Bind a read to an existing Hello. A lost link must not trigger a launch. */
+  readonly linkedSession?: GatewaySessionInfo;
 }
 
 /** Stable Iroh endpoints reported by the authenticated Gateway attachment. */
@@ -1494,7 +1496,10 @@ export class GatewayTransport implements ConnectionTransport {
     // when several callers start in the same tick.
     this.#inFlight += 1;
     try {
-      const session = await this.connect(options);
+      const session = options?.linkedSession ?? await this.connect(options);
+      if (options?.linkedSession && session !== this.#session) {
+        throw new GatewayError('disconnected', 'Gateway link changed during a read', { method });
+      }
       if (!session.capabilities.includes(GATEWAY_CAPABILITY_NATIVE_API)) {
         throw new GatewayError('unsupported_capability', 'The negotiated link does not offer native_api', {
           method,

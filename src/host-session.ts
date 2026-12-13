@@ -1,4 +1,4 @@
-import type { HostAttachmentRef } from './gateway-transport.js';
+import type { GatewayCallOptions, GatewaySessionInfo, HostAttachmentRef } from './gateway-transport.js';
 import { dshSubmissionScope } from './gateway-transport.js';
 /**
  * Requester-side host sessions (optional `host_session_v1`, dsh2pi).
@@ -47,11 +47,12 @@ import type { HostInputCandidate, HostInputKind } from './gateway-wire.js';
 
 /** The transport surface host sessions need; `GatewayTransport` satisfies it. */
 export interface HostSessionTransport {
+  readonly session?: GatewaySessionInfo | undefined;
   connect(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<{ readonly capabilities: readonly string[]; readonly identity?: string | undefined; readonly address?: string | undefined }>;
-  hostDescribe(options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<HostDescribeResult>;
+  hostDescribe(options?: GatewayCallOptions): Promise<HostDescribeResult>;
   hostCatalog(
     input?: { hostRefs?: readonly string[]; workspaceIds?: readonly string[] },
-    options?: { signal?: AbortSignal; timeoutMs?: number },
+    options?: GatewayCallOptions,
   ): Promise<HostCatalogResult>;
   hostBind(
     input: {
@@ -569,14 +570,14 @@ export class HostSessionRequester {
   }
 
   /** host_describe, gated on both the config flag and the negotiated selection. */
-  async describe(): Promise<HostDescribeState> {
+  async describe(options?: Pick<GatewayCallOptions, 'linkedSession'>): Promise<HostDescribeState> {
     if (!this.#enabled) return { status: { kind: 'unavailable' }, hosts: [] };
     try {
-      const negotiated = await this.#transport.connect();
+      const negotiated = options?.linkedSession ?? await this.#transport.connect();
       if (!negotiated.capabilities.includes(GATEWAY_CAPABILITY_HOST_SESSION)) {
         return { status: { kind: 'unavailable' }, hosts: [] };
       }
-      const result = await this.#transport.hostDescribe();
+      const result = await this.#transport.hostDescribe(options);
       const status: HostUiStatus = result.hosts.length === 0 ? { kind: 'no_hosts' } : { kind: 'ready' };
       return { status, hosts: result.hosts };
     } catch (error) {
@@ -588,8 +589,16 @@ export class HostSessionRequester {
   }
 
   /** host_catalog, grouped by workspace and never rendered as an empty list when gated off. */
-  async catalog(input: { hostRefs?: readonly string[]; workspaceIds?: readonly string[] } = {}): Promise<HostCatalogState> {
-    const described = await this.describe();
+  async catalog(
+    input: { hostRefs?: readonly string[]; workspaceIds?: readonly string[] } = {},
+    options?: { linkedOnly?: boolean },
+  ): Promise<HostCatalogState> {
+    const linkedSession = options?.linkedOnly ? this.#transport.session : undefined;
+    if (options?.linkedOnly && !linkedSession) {
+      return { status: { kind: 'unavailable' }, hosts: [], groups: [] };
+    }
+    const read = linkedSession ? { linkedSession } : undefined;
+    const described = await this.describe(read);
     if (described.status.kind === 'unavailable') {
       return { status: described.status, hosts: [], groups: [] };
     }
@@ -597,7 +606,7 @@ export class HostSessionRequester {
       return { status: described.status, hosts: described.hosts, groups: [] };
     }
     try {
-      const result = await this.#transport.hostCatalog(input);
+      const result = await this.#transport.hostCatalog(input, read);
       return { status: { kind: 'ready' }, hosts: described.hosts, groups: groupCatalog(result) };
     } catch (error) {
       return { status: hostStatusForError(error, { operation: 'host_catalog' }), hosts: described.hosts, groups: [] };

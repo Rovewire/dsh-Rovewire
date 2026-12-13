@@ -23,6 +23,10 @@ import {
 } from '../src/gateway-status.js';
 import { ThreeColumnModel, type ThreeColumnPorts, type GatewayStatusView } from '../src/three-column.js';
 import { createGatewayTransport } from '../src/gateway-transport.js';
+import { HostSessionRequester } from '../src/host-session.js';
+import { HostSessionRequesterUi } from '../src/host-session-ui.js';
+import { MemoryReplicaStore, SessionReplica } from '../src/session-replica.js';
+import { ScriptedHostGateway } from './support/scripted-host-gateway.js';
 import { registerRemoteUiRoutes, type RemoteUiWebServer } from '../src/web-host.js';
 import type { RemoteUiBridge, RemoteUiSettingsController } from '../src/index.js';
 import { READ_ONLY_PRESET, type RemoteSessionSummary } from '../src/index.js';
@@ -406,4 +410,133 @@ test('a ready Gateway with Pi unavailable skips the host projection and names th
   assert.equal(body.stateDetail, undefined, 'no budget-expired projection fallback');
   assert.equal(stateCalls, 0, 'a known-offline adapter does not pay for a failing projection');
   assert.ok(Date.now() - started < 1_000, 'the bounded read still answers fast');
+});
+
+function linkedPanel(options: { hostSessions?: boolean; registryPath?: string } = {}) {
+  const gateway = new ScriptedHostGateway();
+  gateway.seed({ nativeSessionId: 'retained', workspaceId: 'pi-workspace', title: 'Retained', history: [] });
+  const transport = createGatewayTransport({
+    attach: { ...gateway.attach(), identity: 'a'.repeat(64), address: 'b'.repeat(64) },
+    hostSessions: true,
+  });
+  const replica = new SessionReplica({ store: new MemoryReplicaStore(), transport });
+  const requester = new HostSessionRequester(transport, replica);
+  const settings = { async read() { return {}; } } as unknown as RemoteUiSettingsController;
+  const cache = new PiStatusRegistry();
+  const panel = new HostSessionRequesterUi(requester, settings, cache);
+  let control: Partial<GatewayStatusSnapshot> = {};
+  const checker = new GatewayStatusChecker({
+    hostSessions: true, transport, ...options,
+    piProbe: () => cache.get(),
+    probe: async () => control,
+  });
+  let handler: Parameters<RemoteUiWebServer['register']>[0]['handler'] | undefined;
+  const server: RemoteUiWebServer = { host: '127.0.0.1', port: 18491,
+    register(route) { handler = route.handler; return () => {}; } };
+  const bridge = { async state() { return { sessions: [] }; } } as unknown as RemoteUiBridge;
+  registerRemoteUiRoutes(server, bridge, settings, undefined, panel, checker);
+  async function read(path = 'state') {
+    const reply = response();
+    await handler!(request('GET', '/rovewire-connect/' + path, { host: '127.0.0.1:18491' }), reply);
+    assert.equal(reply.status, 200);
+    return JSON.parse(reply.body) as Record<string, unknown>;
+  }
+  return { gateway, transport, cache, read, report(value: Partial<GatewayStatusSnapshot>) { control = value; } };
+}
+
+test('a linked panel discovers Pi on the first catalog read and refreshes its cached status', async (t) => {
+  const { gateway, transport, read } = linkedPanel();
+  t.after(() => transport.close());
+  await transport.connect();
+  assert.equal((await read('check-status')).pi, 'unavailable');
+  assert.equal(gateway.hostDescribeCalls, 0);
+  const first = await read();
+  assert.equal(first.pi, 'connected');
+  assert.equal(first.hostSessions, true);
+  assert.deepEqual(first.hostStatus, { kind: 'ready' });
+  assert.equal((first.sessions as unknown[]).length, 1);
+  assert.equal((await read('check-status')).pi, 'connected');
+  assert.equal(gateway.hostCatalogCalls, 1);
+  gateway.setHosts([]);
+  const empty = await read();
+  assert.equal(empty.pi, 'unavailable');
+  assert.deepEqual(empty.sessions, []);
+  gateway.setHosts([{ hostRef: 'instance-1:adapter', displayName: 'Pi', operations: ['catalog'] }]);
+  assert.equal((await read()).pi, 'connected');
+  assert.equal(gateway.hellos, 1);
+});
+
+test('a negative control reply, a disabled panel and a missing link never probe the catalog', async (t) => {
+  const disabled = linkedPanel({ hostSessions: false });
+  t.after(() => disabled.transport.close());
+  await disabled.transport.connect();
+  assert.equal((await disabled.read()).piOffline, 'disabled');
+  assert.equal(disabled.gateway.hostDescribeCalls, 0);
+
+  const { gateway, transport, cache, read, report } = linkedPanel();
+  t.after(() => transport.close());
+  report({ gateway: 'ready' });
+  assert.equal((await read()).linked, false);
+  assert.equal(gateway.hellos, 0);
+  await transport.connect();
+  cache.record({ kind: 'ready' });
+  report({ gateway: 'ready', pi: 'unavailable' });
+  assert.equal((await read()).piOffline, 'unavailable');
+  report({ gateway: 'stopped' });
+  assert.equal((await read()).gateway, 'stopped');
+  assert.equal(gateway.hostDescribeCalls, 0);
+});
+
+test('an explicit registry result takes precedence over cached Pi state on a linked panel', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'rovewire-pi-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const registryPath = join(directory, 'status.json');
+  const { gateway, transport, cache, read } = linkedPanel({ registryPath });
+  t.after(() => transport.close());
+  await transport.connect();
+  cache.record({ kind: 'ready' });
+  writeFileSync(registryPath, JSON.stringify({ gateway: 'ready', pi: 'unavailable' }));
+  assert.equal((await read()).piOffline, 'unavailable');
+  assert.equal(gateway.hostDescribeCalls, 0);
+  cache.record({ kind: 'unavailable' });
+  writeFileSync(registryPath, JSON.stringify({ gateway: 'ready' }));
+  assert.equal((await read()).pi, 'connected');
+  assert.equal(gateway.hostCatalogCalls, 1);
+});
+
+test('a disconnected link between describe and catalog never triggers another Hello', async (t) => {
+  const { gateway, transport, cache, read } = linkedPanel();
+  t.after(() => transport.close());
+  await transport.connect();
+  cache.record({ kind: 'ready' });
+  const describe = transport.hostDescribe.bind(transport);
+  transport.hostDescribe = async (options) => {
+    const result = await describe(options);
+    await transport.disconnect();
+    return result;
+  };
+  const state = await read();
+  assert.equal(gateway.hostDescribeCalls, 1);
+  assert.equal(gateway.hellos, 1);
+  assert.equal(gateway.hostCatalogCalls, 0);
+  assert.deepEqual(state.sessions, []);
+});
+
+test('a replacement link cannot serve the second half of a status read', async (t) => {
+  const { gateway, transport, read } = linkedPanel();
+  t.after(() => transport.close());
+  await transport.connect();
+  const describe = transport.hostDescribe.bind(transport);
+  transport.hostDescribe = async (options) => {
+    const result = await describe(options);
+    await transport.disconnect();
+    await transport.connect();
+    return result;
+  };
+  const state = await read();
+  assert.equal(gateway.hellos, 2);
+  assert.equal(gateway.hostDescribeCalls, 1);
+  assert.equal(gateway.hostCatalogCalls, 0);
+  assert.equal(state.pi, 'unavailable');
+  assert.deepEqual(state.sessions, []);
 });

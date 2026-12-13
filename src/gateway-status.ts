@@ -30,6 +30,8 @@ export type PiLayerState = 'connected' | 'unavailable' | 'disabled';
 export interface GatewayStatusSnapshot {
   readonly gateway: GatewayLayerState;
   readonly pi: PiLayerState;
+  /** No independent Pi report. A live host catalog may refresh the cached layer. */
+  readonly piUnconfirmed?: true;
   /** Full configured start command, ready to copy. */
   readonly command: string | null;
   /** True when a configured start command exists and the Gateway is stopped. */
@@ -81,8 +83,8 @@ export interface GatewayStatusCheckerOptions {
   /** Optional read-only control-endpoint probe, merged over the registry. */
   readonly probe?: () => Promise<Partial<GatewayStatusSnapshot>>;
   /**
-   * Read-only Pi adapter probe, called only while this process already holds
-   * a live link. Implementations must not connect or spawn.
+   * Last catalog observation, consulted when a live link has no independent
+   * Pi report. Implementations must not connect or spawn.
    */
   readonly piProbe?: () => Promise<PiLayerState | undefined> | PiLayerState | undefined;
   /**
@@ -202,7 +204,10 @@ export async function readGatewayStatusRegistry(path: string): Promise<GatewaySt
     return { gateway: 'stopped', pi, command: null, canStart: false, linked: false };
   }
   if (gateway === 'ready' || pid !== undefined) {
-    return { gateway: 'ready', pi, command: null, canStart: false, linked: false };
+    return {
+      gateway: 'ready', pi, command: null, canStart: false, linked: false,
+      ...(value.pi === undefined ? { piUnconfirmed: true } : {}),
+    };
   }
   return undefined;
 }
@@ -283,14 +288,18 @@ export class GatewayStatusChecker implements GatewayStatusProvider {
       ? 'stopped'
       : linked || registryReady || probeReady ? 'ready' : 'stopped';
     const liveLink = gateway === 'ready' && this.#options.transport?.running === true;
-    // Only a live link can answer the adapter question without opening one.
-    const reportedPi = liveLink && this.#options.piProbe !== undefined
+    // A cached observation cannot override a current report or prevent the
+    // first catalog read that would populate the cache.
+    const registryPi = registryReady && !registry.piUnconfirmed ? registry.pi : undefined;
+    const reportedPi = probed?.pi ?? registryPi;
+    const cachedPi = liveLink && reportedPi === undefined && this.#options.piProbe !== undefined
       ? await deadline(Promise.resolve(this.#options.piProbe()), 100)
       : undefined;
-    const pi = this.#piState(gateway, probeStopped ? undefined : probed?.pi ?? reportedPi ?? registry?.pi);
+    const pi = this.#piState(gateway, reportedPi ?? cachedPi);
     const configured = this.#options.gatewayMode !== 'attached' && command !== null;
     return {
       gateway, pi, command,
+      ...(liveLink && reportedPi === undefined && pi !== 'disabled' ? { piUnconfirmed: true } : {}),
       canStart: configured && gateway === 'stopped',
       linked: liveLink,
       canAttach: gateway === 'ready' && !liveLink && this.#options.attachOnReady === true,

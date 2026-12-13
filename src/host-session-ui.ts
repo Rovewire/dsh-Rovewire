@@ -27,6 +27,15 @@ import type { ConversationView } from './conversation-view.js';
 import type { RemoteUiSettingsController } from './remote-ui.js';
 import type { PiStatusRegistry } from './gateway-status.js';
 
+interface HostSessionRow {
+  readonly sessionId: string;
+  readonly deviceId: string;
+  readonly workspaceId: string;
+  readonly title: string;
+  readonly pending: boolean;
+  readonly messageCount: number;
+}
+
 interface HostTarget {
   readonly hostRef: string;
   readonly nativeSessionId: string;
@@ -102,8 +111,11 @@ export class HostSessionRequesterUi {
     this.#piStatus = piStatus;
   }
 
-  async state(): Promise<Record<string, unknown>> {
-    const [settings, catalog] = await Promise.all([this.#settings.read(), this.#requester.catalog()]);
+  async state(options?: { linkedOnly?: boolean }): Promise<Record<string, unknown> & {
+    hostStatus: HostUiStatus;
+    sessions: HostSessionRow[];
+  }> {
+    const [settings, catalog] = await Promise.all([this.#settings.read(), this.#requester.catalog({}, options)]);
     const status = catalog.status.kind === 'ready' && catalog.hosts.length === 0
       ? { kind: 'no_hosts' } as const : catalog.status;
     this.#piStatus?.record(status);
@@ -113,7 +125,7 @@ export class HostSessionRequesterUi {
     this.#hostRef = catalog.hosts[0]?.hostRef ?? 'host';
     this.#targets.clear();
     const workspaces: Record<string, unknown>[] = [];
-    const sessions: Record<string, unknown>[] = [];
+    const sessions: HostSessionRow[] = [];
     for (const group of catalog.groups) {
       workspaces.push({
         id: group.workspaceId, label: group.title,
