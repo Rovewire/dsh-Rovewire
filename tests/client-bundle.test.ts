@@ -142,6 +142,23 @@ test('Connect returns from a global panel before opening the session tab', async
   assert.deepEqual(await clickFooter('plugins'), ['panel:conversation', 'tab:rovewire']);
 });
 
+test('remote session rows distinguish missing counts from zero and confirmed cursors', async () => {
+  const bundle = await text('client.js');
+  const source = bundle.slice(bundle.indexOf('    function SessionRow('), bundle.indexOf('    function NewSessionForm('));
+  const render = runInNewContext('(' + source.trim() + ')', {
+    useStoreValue: () => ({}),
+    tokenStyle: (style: object) => style,
+    h: (_tag: string, _props: object, ...children: unknown[]) => children.flat().filter(value => value != null),
+  }) as (props: { session: object }) => string[];
+  const row = (fields: object) => render({ session: { sessionId: 'pi', title: 'Example', ...fields } });
+  assert.deepEqual(row({}), ['Example']);
+  assert.deepEqual(row({ messageCount: null }), ['Example']);
+  assert.deepEqual(row({ messageCount: 0 }), ['Example', '0 条']);
+  assert.deepEqual(row({ messageCount: 2 }), ['Example', '2 条']);
+  assert.deepEqual(row({ messageCount: 2, confirmedCursor: 0 }), ['Example', '#0']);
+  assert.deepEqual(row({ confirmedCursor: '9007199254740993' }), ['Example', '#9007199254740993']);
+});
+
 test('Connect preserves the current conversation or returns to the bound remote panel', async () => {
   assert.deepEqual(await clickFooter(null), ['tab:rovewire']);
   assert.deepEqual(await clickFooter('plugins', { bound: true }), ['panel:rovewire.remote']);

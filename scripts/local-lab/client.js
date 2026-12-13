@@ -1443,6 +1443,11 @@ window.__ModuleLoader__.load({
     function SessionRow(props) {
       var snapshot = useStoreValue();
       var active = snapshot.activeSessionId === props.session.sessionId;
+      var cursor = props.session.confirmedCursor;
+      var count = props.session.messageCount;
+      var caption = null;
+      if (cursor != null) caption = '#' + String(cursor);
+      else if (Number.isSafeInteger(count) && count >= 0) caption = count + ' 条';
       return h('button', { type: 'button', title: props.session.sessionId, 'data-rovewire-session-id': props.session.sessionId,
         onClick: function () { store.open(props.session.sessionId).catch(function () {}); },
         style: tokenStyle({
@@ -1453,7 +1458,7 @@ window.__ModuleLoader__.load({
         onMouseLeave: function (event) { if (!active) event.currentTarget.style.background = 'transparent'; } },
         h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, props.session.title || '未命名远端会话'),
         props.session.pending ? h('span', { title: '远端正在执行', style: { width: 6, height: 6, borderRadius: 3, background: 'var(--dsw-alias-state-business-primary)' } }) : null,
-        h('span', { style: tokenStyle({ fontSize: 12, color: 'var(--dsw-alias-label-caption)' }) }, props.session.confirmedCursor === undefined ? String(props.session.messageCount) + ' 条' : '#' + String(props.session.confirmedCursor)));
+        caption === null ? null : h('span', { style: tokenStyle({ fontSize: 12, color: 'var(--dsw-alias-label-caption)' }) }, caption));
     }
 
     function NewSessionForm(props) {
