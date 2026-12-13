@@ -21,6 +21,14 @@ export class SessionPreview {
   private committed = new Set<string>();
 
   get position() { return { epoch: this.epoch, after: String(this.revision) }; }
+  get hasBaseline() { return this.epoch !== ''; }
+
+  /** Drop provisional content without forgetting which messages have already settled. */
+  pause(): void {
+    this.epoch = '';
+    this.revision = 0n;
+    this.active.clear();
+  }
 
   commit(message: string, stream?: string): void {
     this.committed.add(message);

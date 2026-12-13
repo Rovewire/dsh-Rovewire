@@ -347,23 +347,29 @@ export class ExchangePanel {
   }
   private async view(key: string, entry: Open) {
     const call = (op: string, body: Fields) => this.#client.call(op, entry.target, body, undefined, entry.scope);
+    const current = await call('state.read', {});
+    const projection = records(current.projections).find(p => p.key === 'session.state');
+    const busy = projection?.value === 'busy';
     if (entry.live) {
+      // Binding starts the host's live window. After a pause, resume from a fresh
+      // baseline rather than replaying deltas collected while drafts were hidden.
+      const opening = !entry.preview;
+      const preview = entry.preview ??= new SessionPreview();
       try {
-        if (!entry.preview) {
-          const preview = new SessionPreview();
+        if (opening || (busy && !preview.hasBaseline)) {
           preview.baseline(await call('live.baseline', {}));
-          entry.preview = preview;
         }
-        const page = await call('live.pull', { ...entry.preview.position, limit: 256 });
-        entry.preview.apply(page);
+        if (busy) {
+          preview.apply(await call('live.pull', { ...preview.position, limit: 256 }));
+        } else {
+          preview.pause();
+        }
       } catch (error) {
-        delete entry.preview;
+        preview.pause();
         if (isRecord(error) && ['grant_denied', 'revoked', 'authentication'].includes(String(error.code))) throw error;
       }
     }
     const data = await call('history.page', { limit: 50 });
-    const current = await call('state.read', {});
-    const projection = records(current.projections).find(p => p.key === 'session.state');
     const events = records(data.records);
     for (const event of events) {
       if (event.kind === 'message.committed') {
@@ -376,7 +382,7 @@ export class ExchangePanel {
       queue: current.queue, queueRevision: current.queue_revision,
       projections: current.projections, pending: current.pending, next: data.next,
       usage: events.filter(e => e.kind === 'usage.reported').map(e => e.payload),
-      confirmedCursor: string(data.cut), partial: data.has_more === true, rows, tasks: [], drafts: projection?.value === 'busy' ? entry.preview?.drafts() ?? [] : [], runningTools: [],
-      running: projection?.value === 'busy' || projection?.value === 'waiting' };
+      confirmedCursor: string(data.cut), partial: data.has_more === true, rows, tasks: [], drafts: busy ? entry.preview?.drafts() ?? [] : [], runningTools: [],
+      running: busy || projection?.value === 'waiting' };
   }
 }
