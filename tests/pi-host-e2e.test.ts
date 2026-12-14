@@ -969,6 +969,19 @@ test('R2 paired DSH requester to Pi through real Gateway', {
     const result = await stack.transport.hostExchange({ op, request_id, target, body });
     return result.result as Record_;
   };
+  const waitForCompletion = async (requestId: string, taskId: string, deadline: number, target: Record_ = {}) => {
+    assert.ok(taskId, 'expected a task receipt');
+    do {
+      const lookup = await call('request.lookup', target, { original_request_id: requestId });
+      assert.equal(lookup.found, true);
+      assert.equal(lookup.outcome.task_id, taskId);
+      const state = lookup.outcome.state;
+      if (state === 'completed') return;
+      assert.ok(['accepted', 'queued', 'running'].includes(state), `unexpected task outcome: ${state}`);
+      await delay(100);
+    } while (Date.now() < deadline);
+    assert.fail(`task ${taskId} did not complete before the deadline`);
+  };
   const coverage = traceOperations(stack.transport);
   const panel = new ExchangePanel(stack.transport,
     new RemoteUiSettingsController(resolveConfig({}), new MemoryRemoteUiSettingsStore()));
@@ -1053,6 +1066,8 @@ test('R2 paired DSH requester to Pi through real Gateway', {
   assert.ok(native.includes(image.toString('base64')));
   const cursor = events.at(-1)!.cursor;
   assert.equal((await call('sync.ack', bound, { view_id: snap.view_id, cursor })).acknowledged, cursor);
+  // The assistant row can be visible before Pi releases the active attempt.
+  await waitForCompletion(id, receipt.task_id, deadline);
   await assert.rejects(call('context.compact', bound, { expected_range: {} }), { code: 'unsupported_semantics' });
   assert.equal(mock.requests(), 1);
   const compactId = randomUUID();
@@ -1090,14 +1105,7 @@ test('R2 paired DSH requester to Pi through real Gateway', {
   const accepted = await invoke();
   assert.ok(accepted.task_id);
   assert.deepEqual(await invoke(), accepted);
-  const until = Date.now() + 30000;
-  let outcome;
-  do {
-    await delay(150);
-    outcome = (await call('request.lookup', {}, { original_request_id: commandId })).outcome;
-  } while (Date.now() < until && !['completed', 'failed', 'outcome_unknown'].includes(outcome.state));
-  assert.equal(outcome.task_id, accepted.task_id);
-  assert.equal(outcome.state, 'completed');
+  await waitForCompletion(commandId, accepted.task_id, Date.now() + 30000);
   assert.equal(readFileSync(join(stack.state, 'command.log'), 'utf8'), '"argument with spaces"\n');
   assert.equal(mock.requests(), count);
   const stats = { namespace: 'rovewire.pi.stats', version: 1, action: 'read', value: {} };
@@ -1112,7 +1120,7 @@ test('R2 paired DSH requester to Pi through real Gateway', {
   await assert.rejects(panel.action({ ...panelStats, submissionScope: 'foreign' }), { code: 'invalid_request' });
   assert.doesNotMatch(JSON.stringify(counters), /sessionFile|jsonl/);
   const ask = randomUUID();
-  await call('command.invoke', bound, { command_id: 'ask-live', arguments: '' }, ask);
+  const dialog = await call('command.invoke', bound, { command_id: 'ask-live', arguments: '' }, ask);
   for (const [kind, value] of [['confirm', false], ['select', '1'], ['input', 'name'], ['editor', 'edited']]) {
     const by = Date.now() + 8000;
     let item;
@@ -1130,10 +1138,7 @@ test('R2 paired DSH requester to Pi through real Gateway', {
     assert.deepEqual(await call('interaction.respond', bound, answer, key), delivered);
     await assert.rejects(call('interaction.respond', bound, answer), { code: 'interaction_expired' });
   }
-  const doneBy = Date.now() + 15000;
-  while ((await call('request.lookup', {}, { original_request_id: ask })).outcome.state !== 'completed' && Date.now() < doneBy) {
-    await delay(100);
-  }
+  await waitForCompletion(ask, dialog.task_id, Date.now() + 15000);
   assert.deepEqual(JSON.parse(readFileSync(join(stack.state, 'answers.log'), 'utf8')), [false, 'Green', 'name', 'edited']);
   assert.equal(mock.requests(), count);
   const holdId = randomUUID();
@@ -1164,8 +1169,7 @@ test('R2 paired DSH requester to Pi through real Gateway', {
   for (const mode of ['steer', 'follow_up']) assert.equal(contentLog.split('test-' + mode).length, 2);
   assert.ok(contentLog.indexOf('test-steer') < contentLog.indexOf('test-follow_up'));
   const cancelDeadline = Date.now() + 15000;
-  while ((await call('request.lookup', bound, { original_request_id: holdId })).outcome.state !== 'completed' &&
-         Date.now() < cancelDeadline) await delay(100);
+  await waitForCompletion(holdId, running.task_id, cancelDeadline, bound);
   assert.equal((await call('state.read', bound, { keys: ['session.state','session.interactions'] })).projections[0].value, 'idle');
   const submitted = await call('message.submit', bound, { mode: 'start', client_message_id: 'cancel-test',
     content: [{ type: 'text', id: 'text', text: 'R2_ABORT' }] });
