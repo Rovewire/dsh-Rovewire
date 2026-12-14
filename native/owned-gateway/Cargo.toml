@@ -5,7 +5,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
-iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring"] }
+# The staged gateway pins the exact compatible version shared by the bridge.
+iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
 rovewire-core = { path = "../crates/core" }
 rovewire-gateway = { path = "../crates/gateway" }
 rovewire-host-adapter = { path = "../crates/host-adapter" }
