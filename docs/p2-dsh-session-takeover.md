@@ -48,10 +48,15 @@ Before sending, the requester saves the pending prompt and its request ID in
 the local DSH browser origin's persistent storage. It scopes each record to
 the authenticated local and remote Iroh endpoint identities and the original
 DSH Session. The Gateway attachment must supply both endpoint identities.
-Opening a conversation restores its pending records. The user can select
-**重试待确认提交** to send the saved record with its original ID. A new composer
-submission has its own ID, including when its text matches a pending or
-completed submission. A timeout or a lost connection leaves the record
+Opening a conversation restores its pending records. Retrying a saved message
+uses its original request ID. When a single pending message matches the plain
+text in the composer, **Retry this draft** clears that draft after acceptance
+only if the same editor and draft revision are still active. Edits, attachments,
+quotes and references stay in place. Hosts without a compatible editor can
+still retry the saved message without changing the composer.
+
+A new composer submission has its own ID, including when its text matches a
+pending or completed submission. A timeout or a lost connection leaves the record
 available for retry. A native acceptance or refusal resolves it. The pending
 prompt is private to the requester profile, so preserve that browser
 origin and its site data across restarts.

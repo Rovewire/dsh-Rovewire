@@ -756,7 +756,7 @@ window.__ModuleLoader__.load({
       var renderedEcho;
 
       function beginHostSend(prompt, requestId) {
-        if (!isHostBinding) return requestId;
+        if (!isHostBinding) return requestId || (sender ? crypto.randomUUID() : undefined);
         var id = requestId || crypto.randomUUID();
         optimistic = { text: prompt, occurredAt: Math.floor(Date.now() / 1000) };
         projectHost(hostSnapshot);
@@ -868,22 +868,38 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function retryInput() {
+        if (disposed || !view || view.kind !== 'dsh') return;
+        try {
+          var conversation = ctx.get('conversation');
+          return conversation && conversation.input.for(scoped.ctx);
+        } catch (_) {
+          // A host without a retained input can still recover the saved request.
+          return undefined;
+        }
+      }
+
       async function retrySubmission(id) {
-        if (busy || (isHostBinding && submission)) return;
+        if (disposed || busy || (isHostBinding && submission)) return false;
         busy = true;
         update({ retryingDshSubmission: true, dshRetryError: null });
         try {
           var result = await sender.retry(id);
+          if (disposed) return false;
           applySubmitResult(result, id);
-          if (isHostBinding) {
-            update({ remoteSubmissionError: null });
+          if (isHostBinding || sessionState.getSnapshot().remoteSubmissionErrorId === id) {
+            update({ remoteSubmissionError: null, remoteSubmissionErrorId: null });
           }
+          return !isHostBinding && result.admission === 'accepted';
         } catch (error) {
-          update({ dshRetryError: error.message });
+          if (!disposed) update({ dshRetryError: error.message });
+          return false;
         } finally {
           busy = false;
-          update({ retryingDshSubmission: false });
-          refreshSubmissions();
+          if (!disposed) {
+            update({ retryingDshSubmission: false });
+            refreshSubmissions();
+          }
         }
       }
 
@@ -1249,7 +1265,7 @@ window.__ModuleLoader__.load({
               var message = error.code ? error.message + ' (' + error.code + ')' : error.message;
               busy = false;
               discardOptimistic();
-              update({ running: isHostBinding && hostSnapshot.running, remoteSubmissionError: message });
+              update({ running: isHostBinding && hostSnapshot.running, remoteSubmissionError: message, remoteSubmissionErrorId: id });
               kickHost();
               if (pending && pending.input.onRetire) pending.input.onRetire({ reason: 'failed' });
               return { ok: false, error: { code: 'rovewire/failed', message: error.message, details: {} } };
@@ -1272,7 +1288,7 @@ window.__ModuleLoader__.load({
           }).catch(function (error) {
             busy = false;
             discardOptimistic();
-            update({ running: isHostBinding && hostSnapshot.running, remoteSubmissionError: error.message });
+            update({ running: isHostBinding && hostSnapshot.running, remoteSubmissionError: error.message, remoteSubmissionErrorId: id });
             kickHost();
             throw error;
           }).finally(refreshSubmissions);
@@ -1300,6 +1316,7 @@ window.__ModuleLoader__.load({
         sessionId: sessionId, serverId: serverId, sessionRoute: sessionRoute, binding: binding, session: session,
         ready: Promise.resolve(binding), release: release, expandTool: expandTool, project: project,
         submit: session.submit, isHostBinding: isHostBinding, retrySubmission: sender ? retrySubmission : undefined,
+        retryInput: retryInput,
         get canSubmit() { return !busy && !sessionState.getSnapshot().running; },
       };
     }
@@ -1797,20 +1814,58 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // A retry can outlive a draft edit, a Session switch or the input itself.
+    // Only offer to consume the exact, unadorned draft visible at the click.
+    function matchingDraftRevision(input, prompt) {
+      var state = input.state.getSnapshot();
+      var draft = input.draftSnapshot;
+      if (!state || state.phase !== 'plain' || !Number.isSafeInteger(state.draftRev) || state.draft !== prompt ||
+          !Array.isArray(state.attachmentIds) || state.attachmentIds.length ||
+          !Array.isArray(state.occurrences) || state.occurrences.length ||
+          !draft || draft.text !== prompt || draft.command || (draft.quotes && draft.quotes.length) ||
+          !Array.isArray(draft.references) || draft.references.length) return null;
+      return state.draftRev;
+    }
+
+    function DraftRetryButton(props) {
+      var input = props.input;
+      var entry = props.entry;
+      function readRevision() { return matchingDraftRevision(input, entry.prompt); }
+      var revision = useSyncExternalStore(input.state.subscribe, readRevision, readRevision);
+      var matches = revision !== null;
+      var chinese = /^zh\b/i.test(document.documentElement.lang || navigator.language);
+      var label = matches ? (chinese ? '重试当前草稿' : 'Retry this draft') : (chinese ? '重试待确认提交' : 'Retry saved message');
+      return h('button', {
+        type: 'button', disabled: props.disabled,
+        title: matches ? (chinese ? '确认发送后清空未修改的草稿' : 'Clear this unchanged draft after confirmation') : label,
+        onClick: async function () {
+          var accepted = await props.binding.retrySubmission(entry.requestId);
+          if (accepted && matches && props.binding.retryInput() === input && readRevision() === revision) {
+            input.setDraft('');
+          }
+        },
+      }, label);
+    }
+
     function RemoteSubmissionNotice(props) {
       var binding = props.binding;
       var state = useSyncExternalStore(binding.session.subscribe, binding.session.getSnapshot, binding.session.getSnapshot);
       var error = state.remoteSubmissionError || state.dshSubmissionError || state.dshRetryError || state.lastAgentError;
       var pending = state.savedDshSubmissions || [];
       if (!error && pending.length === 0) return null;
+      var input = pending.length === 1 && binding.retryInput();
+      var hasEditor = input && input.state && typeof input.state.subscribe === 'function' &&
+        typeof input.state.getSnapshot === 'function' && typeof input.setDraft === 'function';
       return h('div', { 'data-rovewire-pending-submissions': '', style: tokenStyle({
         padding: '8px 20px', maxHeight: 160, overflowY: 'auto',
       }) }, error ? h('div', { role: 'alert' }, error) : null,
       pending.map(function (entry) {
         return h('div', { key: entry.requestId, style: { display: 'flex', alignItems: 'center', gap: 8 } },
           h('span', { title: entry.prompt, style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, entry.prompt),
-          h('button', { type: 'button', disabled: state.retryingDshSubmission === true,
-            onClick: function () { void binding.retrySubmission(entry.requestId); } }, binding.isHostBinding ? '恢复 Pi 提交' : '重试待确认提交'));
+          hasEditor
+            ? h(DraftRetryButton, { input: input, binding: binding, entry: entry, disabled: state.retryingDshSubmission === true })
+            : h('button', { type: 'button', disabled: state.retryingDshSubmission === true,
+                onClick: function () { void binding.retrySubmission(entry.requestId); } }, binding.isHostBinding ? '恢复 Pi 提交' : '重试待确认提交'));
       }));
     }
 
