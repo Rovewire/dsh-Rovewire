@@ -99,6 +99,7 @@ export class ThreeColumnModel {
   readonly #ports: ThreeColumnPorts;
   readonly #listeners = new Set<() => void>();
   #state: ThreeColumnSnapshot = initial();
+  #selection = 0;
 
   constructor(ports: ThreeColumnPorts) {
     this.#ports = ports;
@@ -148,6 +149,7 @@ export class ThreeColumnModel {
   /** Apply one status projection and drop stale rows once the Gateway is down. */
   applyStatus(status: GatewayStatusView): void {
     if (status.gateway === 'stopped') {
+      this.#selection++;
       this.#set({ gateway: 'stopped', pi: status.pi, command: status.command, canStart: status.canStart,
         sessions: [], mode: 'local', activeSessionId: undefined, permission: undefined,
         remoteBadgeVisible: false });
@@ -168,8 +170,9 @@ export class ThreeColumnModel {
 
   /** New Session: create Core Session and show the empty remote transcript. */
   async create(selection: unknown, options: { confirmed?: boolean } = {}): Promise<RemoteUiResult<RemoteConversationState>> {
+    const request = ++this.#selection;
     const result = await this.#ports.createSession(selection, options);
-    if (result.status !== 'ok') return result;
+    if (request !== this.#selection || result.status !== 'ok') return result;
     this.#ports.selectRemoteMainPanel();
     this.#set(remote({
       ...this.#state,
@@ -182,8 +185,9 @@ export class ThreeColumnModel {
 
   /** Session row: cached transcript first, then the caller can sync incrementally. */
   async selectRemote(sessionId: string, options: { sync?: boolean } = {}): Promise<RemoteUiResult<RemoteConversationState>> {
+    const request = ++this.#selection;
     const result = await this.#ports.openSession(sessionId);
-    if (result.status !== 'ok') return result;
+    if (request !== this.#selection || result.status !== 'ok') return result;
     this.#ports.selectRemoteMainPanel();
     this.#set(remote({
       ...this.#state,
@@ -191,9 +195,9 @@ export class ThreeColumnModel {
       sessions: merge(this.#state.sessions, result.summary),
       permission: result.permission,
     }));
-    if (options.sync !== false) {
+    if (request === this.#selection && options.sync !== false) {
       const synced = await this.#ports.syncSession(sessionId);
-      if (synced.status === 'ok') {
+      if (request === this.#selection && synced.status === 'ok') {
         this.#set({
           activeSessionId: sessionId,
           sessions: merge(this.#state.sessions, synced.summary),
@@ -206,6 +210,8 @@ export class ThreeColumnModel {
 
   /** Left-column local Session: the native conversation and composer return. */
   localSessionSelected(): void {
+    // Selecting a new local draft also supersedes an outstanding first open.
+    this.#selection++;
     if (this.#state.mode === 'local') return;
     this.#ports.returnToLocalMainPanel();
     this.#set({
@@ -221,8 +227,9 @@ export class ThreeColumnModel {
   async setPermission(presetId: string, options: { confirmed?: boolean } = {}): Promise<RemoteUiResult<{ permission: RemotePermissionState }>> {
     const sessionId = this.#state.activeSessionId;
     if (sessionId === undefined) return { status: 'error', code: 'invalid_input', message: 'Open a remote Session first' };
+    const request = this.#selection;
     const result = await this.#ports.setPermission(sessionId, presetId, options);
-    if (result.status === 'ok') {
+    if (request === this.#selection && sessionId === this.#state.activeSessionId && result.status === 'ok') {
       this.#set({ permission: result.permission,
         composer: { ...this.#state.composer, permissionMode: result.permission.mode } });
     }
@@ -232,6 +239,7 @@ export class ThreeColumnModel {
   /** Apply one full state snapshot (used after a settings refresh). */
   applyState(state: RemoteUiState, activeSessionId?: string): void {
     const selected = activeSessionId ?? this.#state.activeSessionId;
+    if (selected !== this.#state.activeSessionId) this.#selection++;
     this.#set({
       sessions: state.sessions,
       ...(selected === undefined ? {} : { activeSessionId: selected }),

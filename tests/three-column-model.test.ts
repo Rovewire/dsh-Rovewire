@@ -94,3 +94,40 @@ test('new remote session opens an empty replica transcript and permission state 
   assert.equal(changed.status, 'ok');
   assert.equal(model.getSnapshot().composer.permissionMode, 'standard');
 });
+
+test('a new local draft supersedes either remote selection before a panel exists', async () => {
+  for (const op of ['create', 'open']) {
+    const fake = ports();
+    const model = new ThreeColumnModel(fake);
+    const pending = op === 'create' ? model.create({}) : model.selectRemote('remote-1');
+    model.localSessionSelected();
+    await pending;
+    assert.equal(model.getSnapshot().mode, 'local');
+    assert.equal(model.getSnapshot().activeSessionId, undefined);
+    assert.ok(!fake.calls.includes('remote-main'));
+  }
+});
+
+test('a retired sync cannot restore the session or permissions after a local switch', async () => {
+  const fake = ports();
+  let model: ThreeColumnModel;
+  model = new ThreeColumnModel({
+    ...fake,
+    async syncSession(id) {
+      model.localSessionSelected();
+      return fake.syncSession(id);
+    },
+  });
+  await model.selectRemote('remote-1');
+  assert.equal(model.getSnapshot().activeSessionId, undefined);
+  assert.equal(model.getSnapshot().permission, undefined);
+});
+
+test('a late permission response cannot change a local draft', async () => {
+  const model = new ThreeColumnModel(ports());
+  await model.selectRemote('remote-1');
+  const change = model.setPermission('previous-only');
+  model.localSessionSelected();
+  await change;
+  assert.equal(model.getSnapshot().permission, undefined);
+});

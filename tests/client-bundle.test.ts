@@ -553,3 +553,104 @@ test('a late catalog refresh cannot restore the previous Gateway after setup', a
   await assert.rejects(store.open('old'), /Gateway/);
   await assert.rejects(store.create({}), /Gateway/);
 });
+
+async function selectionStore() {
+  const bundle = await text('client.js');
+  const factory = bundle.slice(bundle.indexOf('    function createRemoteStore('), bundle.indexOf('    function isAccessFailure('));
+  const panels: Array<string | null> = [];
+  const releases: string[] = [];
+  const replies: Array<(result: object) => void> = [];
+  const ctx = {
+    layout: { selectPanel: (id: string | null) => panels.push(id) },
+    slots: { inject: () => () => {} },
+  };
+  const store = runInNewContext(factory + '\ncreateRemoteStore(ctx)', {
+    ctx, ROUTE: '/rovewire-connect', REMOTE_PANEL: 'remote', device: null,
+    createDshMutationSender: () => () => ({}),
+    createBinding: (_ctx: unknown, { sessionId }: { sessionId: string }) => ({
+      project() {}, release() { releases.push(sessionId); }, submit() { return sessionId; },
+    }),
+    async fetch() {
+      return { ok: true, json: async () => ({ gateway: 'ready', linked: true, hostSessions: true }) };
+    },
+    action: () => new Promise(resolve => replies.push(resolve)),
+  });
+  await store.refresh();
+  function respond(index: number, body: object) {
+    const deliver = replies[index];
+    assert.ok(deliver, `Expected request ${index}`);
+    deliver(body);
+  }
+  function finish(id: string, index = 0) {
+    respond(index, { status: 'ok', summary: { sessionId: id }, view: { kind: 'host' } });
+  }
+  return { store, panels, releases, respond, finish };
+}
+
+for (const op of ['open', 'create'] as const) {
+  test(`switching to a local draft cancels a pending remote ${op} before it can bind`, async () => {
+    const { store, panels, finish } = await selectionStore();
+    const late = op === 'open' ? store.open('old') : store.create({});
+    store.localSessionSelected();
+    finish('old');
+    await assert.rejects(late, /selection changed/);
+    assert.equal(store.binding, null);
+    assert.equal(store.getSnapshot().activeSessionId, undefined);
+    assert.equal(store.getSnapshot().creating, false);
+    assert.equal(store.getSnapshot().error, '');
+    assert.ok(!panels.includes('remote'));
+  });
+}
+
+test('reopening the same session cannot let the first response replace its newer binding', async () => {
+  const { store, panels, releases, finish } = await selectionStore();
+  const first = store.open('same');
+  const second = store.open('same');
+  finish('same', 1);
+  await second;
+  const current = store.binding;
+  finish('same');
+  await assert.rejects(first, /selection changed/);
+  assert.equal(store.binding, current);
+  assert.deepEqual(releases, []);
+  assert.deepEqual(panels, ['remote']);
+});
+
+test('a stale create failure does not overwrite the selected conversation or its error state', async () => {
+  const { store, respond, finish } = await selectionStore();
+  const pending = store.create({});
+  const open = store.open('new');
+  finish('new', 1);
+  await open;
+  assert.equal(store.getSnapshot().creating, false);
+  respond(0, { status: 'error', message: 'late failure' });
+  await assert.rejects(pending);
+  assert.equal(store.getSnapshot().error, '');
+  assert.equal(await store.submit('current'), 'new');
+});
+
+test('the panel title and permission target follow the displayed binding until a new open succeeds', async () => {
+  const { store, respond, finish } = await selectionStore();
+  const open = store.open('visible');
+  finish('visible');
+  await open;
+  const permission = store.selectPermission('read');
+  const next = store.open('next');
+  assert.equal(store.getSnapshot().activeSessionId, 'visible');
+  finish('next', 2);
+  await next;
+  respond(1, { status: 'ok', permission: { label: 'old' } });
+  await permission;
+  assert.equal(store.getSnapshot().permission?.label, undefined);
+  assert.equal(store.getSnapshot().activeSessionId, 'next');
+});
+
+test('disposing the store leaves an outstanding open unable to install a panel', async () => {
+  const { store, panels, finish } = await selectionStore();
+  const pending = store.open('late');
+  store.dispose();
+  finish('late');
+  await assert.rejects(pending, /selection changed/);
+  assert.equal(store.binding, null);
+  assert.deepEqual(panels, []);
+});

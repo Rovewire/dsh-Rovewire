@@ -346,6 +346,9 @@ window.__ModuleLoader__.load({
       // A setup transition invalidates pending work even when the same
       // Gateway returns with the same token (or a legacy route has none).
       var setupGeneration = 0;
+      // A user may reselect the same session, or return to a local draft
+      // without changing the Gateway or the route.
+      var selectionGeneration = 0;
       var dshMutation = createDshMutationSender(action, function () { return window.localStorage; });
       function emit() { listeners.forEach(function (listener) { listener(); }); }
       function update(patch) { state = Object.assign({}, state, patch); emit(); }
@@ -423,7 +426,7 @@ window.__ModuleLoader__.load({
           var gateway = data.gateway === 'ready' ? 'ready' : 'stopped';
           var pi = data.pi === 'connected' || data.pi === 'disabled' ? data.pi : 'unavailable';
           var changed = state.sessionRoute !== data.sessionRoute;
-          if (changed && activeBinding) localSessionSelected();
+          if (changed) localSessionSelected();
           device = gateway === 'stopped' ? null : (data.device || null);
           update({
             sessionRoute: data.sessionRoute, gateway: gateway, pi: pi, command: typeof data.command === 'string' ? data.command : null,
@@ -554,7 +557,7 @@ window.__ModuleLoader__.load({
       }
 
       function loseAccess(error) {
-        if (activeBinding) localSessionSelected();
+        localSessionSelected();
         device = null;
         update({ sessions: [], device: null, presets: [], dshSessions: false, hostSessions: false, hostStatus: null,
           loading: false, checking: false, error: error.message });
@@ -583,54 +586,45 @@ window.__ModuleLoader__.load({
       }
 
       function open(sessionId) {
+        return selectRemote('open', { sessionId: sessionId });
+      }
+
+      function create(selection, confirmed) {
+        return selectRemote('create', { selection: selection, confirmed: confirmed === true });
+      }
+
+      function selectRemote(type, fields) {
         if (state.gateway === 'unconfigured') return Promise.reject(new Error('请先配置 Gateway。'));
         var generation = setupGeneration;
-        update({ activeSessionId: sessionId, view: undefined, error: '', permission: state.permission, hostDraft: [], hostRunningTools: [] });
+        var selection = ++selectionGeneration;
         var route = state.sessionRoute;
-        return action('open', { sessionId: sessionId, sessionRoute: route }).then(function (result) {
+        var creating = type === 'create';
+        // The title and permission target must follow the displayed composer
+        // until its replacement is ready.
+        update({ creating: creating, error: '' });
+        return action(type, Object.assign({ sessionRoute: route }, fields)).then(function (result) {
           if (generation !== setupGeneration || state.sessionRoute !== route) throw new Error('连接已变化，请刷新列表后重新打开会话。');
-          if (result.status !== 'ok') throw new Error(result.message || 'Cannot open this session');
+          if (selection !== selectionGeneration) throw new Error('Session selection changed');
+          if (creating && result.status === 'confirmation_required') { update({ creating: false }); return result; }
+          if (result.status !== 'ok') throw new Error(result.message || (creating ? 'Cannot create the remote session' : 'Cannot open this session'));
           releaseBinding();
           activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess,
             result.view && ['dsh', 'host'].includes(result.view.kind) ? dshMutation(result.submissionScope,
               result.summary.sessionId, result.view.kind === 'host', result.submissionSessionId, route) : null, update, route);
-          update({ binding: activeBinding, sessions: mergeSummary(state.sessions, result.summary) });
+          update({ binding: activeBinding, activeSessionId: result.summary.sessionId, view: result.view, creating: false,
+            permission: result.permission || null, hostDraft: [], hostRunningTools: [],
+            sessions: mergeSummary(state.sessions, result.summary) });
           project(activeBinding, result, false);
           installShadows();
           ctx.layout.selectPanel(REMOTE_PANEL);
-          if (state.dshSessions || state.hostSessions) return result;
+          if (creating || state.dshSessions || state.hostSessions) return result;
           var opened = activeBinding;
-          return action('sync', { sessionId: sessionId, sessionRoute: route }).then(function (synced) {
+          return action('sync', { sessionId: fields.sessionId, sessionRoute: route }).then(function (synced) {
             if (activeBinding === opened && synced.status === 'ok') project(opened, synced, true);
             return synced;
           }, function () { return undefined; });
         }).catch(function (error) {
-          if (generation === setupGeneration) update({ error: error.message });
-          throw error;
-        });
-      }
-
-      function create(selection, confirmed) {
-        if (state.gateway === 'unconfigured') return Promise.reject(new Error('请先配置 Gateway。'));
-        var generation = setupGeneration;
-        update({ creating: true, error: '' });
-        var route = state.sessionRoute;
-        return action('create', { selection: selection, confirmed: confirmed === true, sessionRoute: route }).then(function (result) {
-          if (generation !== setupGeneration || state.sessionRoute !== route) throw new Error('连接已变化，请刷新列表后重新打开会话。');
-          if (result.status === 'confirmation_required') { update({ creating: false }); return result; }
-          if (result.status !== 'ok') throw new Error(result.message || 'Cannot create the remote session');
-          releaseBinding();
-          activeBinding = createBinding(ctx, result.summary, result.view, result.permission, loseAccess,
-            result.view && ['dsh', 'host'].includes(result.view.kind) ? dshMutation(result.submissionScope,
-              result.summary.sessionId, result.view.kind === 'host', result.submissionSessionId, route) : null, update, route);
-          update({ binding: activeBinding, activeSessionId: result.summary.sessionId,
-            sessions: mergeSummary(state.sessions, result.summary), creating: false });
-          project(activeBinding, result, false);
-          installShadows();
-          ctx.layout.selectPanel(REMOTE_PANEL);
-          return result;
-        }).catch(function (error) {
-          if (generation === setupGeneration) update({ creating: false, error: error.message });
+          if (selection === selectionGeneration) update({ creating: false, error: error.message });
           throw error;
         });
       }
@@ -643,10 +637,10 @@ window.__ModuleLoader__.load({
 
       function selectPermission(presetId, confirmed) {
         if (!state.activeSessionId) return Promise.resolve({ status: 'error', message: 'No active session' });
-        var generation = setupGeneration;
+        var binding = activeBinding;
         return action('set-permission', { sessionId: state.activeSessionId, presetId: presetId, confirmed: confirmed === true })
           .then(function (result) {
-            if (generation === setupGeneration && result.status === 'ok') update({ permission: result.permission, notice: '权限已更新' });
+            if (binding === activeBinding && result.status === 'ok') update({ permission: result.permission, notice: '权限已更新' });
             return result;
           });
       }
@@ -692,14 +686,20 @@ window.__ModuleLoader__.load({
       }
 
       function localSessionSelected() {
-        if (state.activeSessionId === undefined) return;
+        selectionGeneration++;
+        if (!activeBinding) {
+          if (state.creating) update({ creating: false });
+          return;
+        }
         releaseBinding();
         removeShadows();
+        update({ activeSessionId: undefined, binding: null, view: undefined, creating: false,
+          permission: null, hostDraft: [], hostRunningTools: [] });
         try { ctx.layout.selectPanel(null); } catch (ignored) {}
-        update({ activeSessionId: undefined, binding: null, view: undefined, permission: null, hostDraft: [], hostRunningTools: [] });
       }
 
       function dispose() {
+        selectionGeneration++;
         releaseBinding();
         removeShadows();
       }
@@ -1898,7 +1898,7 @@ window.__ModuleLoader__.load({
         }); }, 'rovewire: native conversation');
         ctx.effect(function () {
           var unsubscribe = ctx.uiSession.adapter.current.subscribe(function () {
-            if (store && store.getSnapshot().activeSessionId !== undefined) store.localSessionSelected();
+            if (store) store.localSessionSelected();
           });
           return unsubscribe;
         }, 'rovewire: local session switch');
@@ -1909,7 +1909,7 @@ window.__ModuleLoader__.load({
           var panelInfo = ctx.layout.panelInfo;
           var unsubscribe = panelInfo.subscribe(function () {
             var info = panelInfo.getSnapshot ? panelInfo.getSnapshot() : undefined;
-            if (info && !info.activePanelId && store && store.getSnapshot().activeSessionId !== undefined) store.localSessionSelected();
+            if (info && !info.activePanelId && store) store.localSessionSelected();
           });
           return unsubscribe;
         }, 'rovewire: local panel switch');
