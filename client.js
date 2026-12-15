@@ -1729,10 +1729,69 @@ window.__ModuleLoader__.load({
       );
     }
 
+    var MANAGEMENT_WIDTH = 360;
+    var MIN_CHAT_WIDTH = 320;
+
+    // A docked sidebar can narrow the panel without resizing the window.
+    function sessionLayout(width, previous) {
+      if (width <= 0) return previous;
+      if (width >= MANAGEMENT_WIDTH + MIN_CHAT_WIDTH) return 'split';
+      return previous === 'sessions' ? 'sessions' : 'chat';
+    }
+
+    function useRemoteLayout(panelRef, binding) {
+      var [layout, setLayout] = useState('chat');
+      React.useLayoutEffect(function () {
+        var panel = panelRef.current;
+        if (!panel) return;
+        // Only a successful open or create replaces the binding. Keep the
+        // picker visible while a request is pending or has failed.
+        setLayout(sessionLayout(panel.getBoundingClientRect().width, 'chat'));
+        var observer = new ResizeObserver(function (entries) {
+          var width = entries[0].contentRect.width;
+          setLayout(function (previous) { return sessionLayout(width, previous); });
+        });
+        observer.observe(panel);
+        return function () { observer.disconnect(); };
+      }, [binding]);
+      return [layout, setLayout];
+    }
+
+    function RemoteSessionHeader(props) {
+      var split = props.layout === 'split';
+      var expanded = props.layout === 'sessions';
+      var chinese = /^zh\b/i.test(document.documentElement.lang || navigator.language);
+      var label = chinese ? '远端会话' : 'Remote sessions';
+      return h('header', { 'data-window-drag': '', style: {
+        display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, minHeight: split ? 76 : 48,
+        padding: split ? '10px 20px 0' : '0 12px 0 16px', boxSizing: 'border-box',
+        borderBottom: '0.5px solid var(--dsw-alias-border-l3)',
+      } },
+        h('span', { title: props.title, style: tokenStyle({
+          fontWeight: 500, fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+        }) }, props.title),
+        split ? h('span', { title: 'This conversation is a replica of a remote Session', style: tokenStyle({
+          display: 'inline-flex', flexShrink: 0, alignItems: 'center', height: 18, padding: '0 6px', fontSize: 11,
+          fontWeight: 600, letterSpacing: 0.2, borderRadius: 9, border: '0.5px solid var(--dsw-alias-border-l3)',
+          color: 'var(--dsw-alias-label-secondary)', background: 'var(--dsw-alias-bg-layer-1)',
+        }) }, 'Remote') : h('button', {
+          ref: props.buttonRef, type: 'button', 'aria-expanded': expanded, onClick: props.toggle,
+          style: tokenStyle({ display: 'inline-flex', alignItems: 'center', gap: 6, marginLeft: 'auto',
+            flexShrink: 0, minHeight: 44, padding: '0 4px', border: 'none', background: 'transparent',
+            color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer', WebkitAppRegion: 'no-drag' }),
+        }, label,
+          h('svg', { 'aria-hidden': true, width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none' },
+            h('path', { d: expanded ? 'M3 10L8 5L13 10' : 'M3 6L8 11L13 6',
+              stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }))));
+    }
+
     function RemoteMain(props) {
       var snapshot = useStoreValue();
       var binding = snapshot.binding;
       var frameRef = useRef(null);
+      var panelRef = useRef(null);
+      var buttonRef = useRef(null);
+      var [layout, setLayout] = useRemoteLayout(panelRef, binding);
       useEffect(function () {
         if (!binding || !frameRef.current) return;
         var observer = new MutationObserver(function (records) {
@@ -1756,23 +1815,35 @@ window.__ModuleLoader__.load({
           h('h1', { style: tokenStyle({ fontSize: 18, fontWeight: 600, margin: '24px 12px 12px' }) }, 'Rovewire Connect'),
           h('div', { style: { flex: 1, minHeight: 0 } }, h(RemotePanel, { embedded: true })));
       }
-      var management = h('aside', { 'data-rovewire-management': '', style: {
-        width: 360, flex: 'none', minHeight: 0, display: 'flex', flexDirection: 'column',
-        borderLeft: '0.5px solid var(--dsw-alias-border-l3)',
-      } }, h(RemotePanel, { embedded: true }));
-      var summary = snapshot.sessions.filter(function (row) { return row.sessionId === snapshot.activeSessionId; })[0];
-      var title = summary ? summary.title : '远端会话';
-      return h('div', { style: { display: 'flex', height: '100%', minHeight: 0, minWidth: 0, overflow: 'hidden', background: 'var(--dsw-alias-bg-base)' } },
-        h('div', { style: { display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, minHeight: 0 } },
-          h('header', { 'data-window-drag': '', style: { display: 'flex', alignItems: 'center', gap: 10,
-            minHeight: 76, flexShrink: 0, padding: '10px 20px 0 20px', borderBottom: '0.5px solid var(--dsw-alias-border-l3)', boxSizing: 'border-box' } },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 } },
-              h('span', { style: tokenStyle({ fontWeight: 500, fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }) }, title),
-              h('span', { title: 'This conversation is a replica of a remote Session', style: tokenStyle({
-                display: 'inline-flex', alignItems: 'center', height: 18, padding: '0 6px', fontSize: 11, fontWeight: 600,
-                letterSpacing: 0.2, borderRadius: 9, border: '0.5px solid var(--dsw-alias-border-l3)',
-                color: 'var(--dsw-alias-label-secondary)', background: 'var(--dsw-alias-bg-layer-1)' }) }, 'Remote')),
-          ),
+      var split = layout === 'split';
+      var browsing = layout === 'sessions';
+      var summary = snapshot.sessions.find(function (row) { return row.sessionId === binding.serverId; });
+      var management = h('aside', {
+        'data-rovewire-management': '',
+        style: { display: split || browsing ? 'flex' : 'none', flexDirection: 'column', minHeight: 0, minWidth: 0,
+          gridColumn: split ? 2 : 1, gridRow: split ? '1 / 3' : 2,
+          borderLeft: split ? '0.5px solid var(--dsw-alias-border-l3)' : 'none' },
+      }, h(RemotePanel, { embedded: true }));
+      // Keep both subtrees mounted so switching panels preserves drafts and filters.
+      return h('div', {
+        ref: panelRef,
+        'data-rovewire-layout': layout,
+        onKeyDown: function (event) {
+          if (!browsing || event.key !== 'Escape' || event.defaultPrevented || !event.currentTarget.contains(event.target)) return;
+          event.stopPropagation();
+          setLayout('chat');
+          buttonRef.current.focus();
+        },
+        style: {
+          display: 'grid', gridTemplateColumns: split ? 'minmax(0, 1fr) ' + MANAGEMENT_WIDTH + 'px' : 'minmax(0, 1fr)',
+          gridTemplateRows: 'auto minmax(0, 1fr)', height: '100%', minHeight: 0, minWidth: 0,
+          overflow: 'hidden', background: 'var(--dsw-alias-bg-base)',
+        },
+      },
+        h(RemoteSessionHeader, { title: summary ? summary.title : 'Rovewire', layout: layout, buttonRef: buttonRef,
+          toggle: function () { setLayout(browsing ? 'chat' : 'sessions'); } }),
+        h('div', { style: { display: browsing ? 'none' : 'flex', gridColumn: 1, gridRow: 2,
+          flexDirection: 'column', minWidth: 0, minHeight: 0 } },
           h(RemoteSubmissionNotice, { binding: binding }),
           snapshot.hostSessions && ((snapshot.hostDraft && snapshot.hostDraft.length) || (snapshot.hostRunningTools && snapshot.hostRunningTools.length))
             ? h('div', { 'data-host-live': '', style: tokenStyle({ display: 'flex', flexDirection: 'column', gap: 4,

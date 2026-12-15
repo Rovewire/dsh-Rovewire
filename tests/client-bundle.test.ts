@@ -288,6 +288,75 @@ test('the remote main panel keeps an embedded management column and releases loc
   assert.doesNotMatch(packaged, /rovewire-debug/);
 });
 
+test('remote sessions share the measured panel without squeezing the conversation', async () => {
+  const bundle = await text('client.js');
+  const source = bundle.slice(bundle.indexOf('    var MANAGEMENT_WIDTH'), bundle.indexOf('    function RemoteSubmissionNotice'));
+  const panel = { getBoundingClientRect: () => ({ width: 450 }) };
+  let resize!: (width: number) => void;
+  let disconnects = 0;
+  let layout = '';
+  let cleanup!: () => void;
+  const useLayout = runInNewContext(source + '\nuseRemoteLayout', {
+    React: { useLayoutEffect: (effect: () => () => void) => { cleanup = effect(); } },
+    useState: () => [layout, (next: string | ((old: string) => string)) => {
+      layout = typeof next === 'function' ? next(layout) : next;
+    }],
+    ResizeObserver: class {
+      constructor(update: (entries: { contentRect: { width: number } }[]) => void) {
+        resize = (width) => update([{ contentRect: { width } }]);
+      }
+      observe(element: unknown) { assert.equal(element, panel); }
+      disconnect() { disconnects++; }
+    },
+  });
+
+  const [, setLayout] = useLayout({ current: panel }, { sessionId: 'first' });
+  assert.equal(layout, 'chat');
+  setLayout('sessions');
+  resize(0);
+  resize(679);
+  assert.equal(layout, 'sessions');
+  resize(680);
+  assert.equal(layout, 'split');
+  resize(450);
+  assert.equal(layout, 'chat');
+  setLayout('sessions');
+  cleanup();
+  useLayout({ current: panel }, { sessionId: 'second' });
+  assert.equal(layout, 'chat');
+  cleanup();
+  assert.equal(disconnects, 2);
+});
+
+test('the session switcher keeps the bound conversation mounted while browsing', async () => {
+  const bundle = await text('client.js');
+  const source = bundle.slice(bundle.indexOf('    function RemoteMain('), bundle.indexOf('    function RemoteSubmissionNotice'));
+  const binding = { serverId: 'old', sessionId: 'rovewire-remote-old' };
+  const sessions = [{ sessionId: 'old', title: 'Bound' }, { sessionId: 'new', title: 'Opening' }];
+  let layout = 'chat';
+  const render = runInNewContext(source + '\nRemoteMain', {
+    useStoreValue: () => ({ binding, sessions, activeSessionId: 'new' }),
+    useRef: () => ({ current: null }), useEffect() {},
+    useRemoteLayout: () => [layout, (next: string) => { layout = next; }],
+    RemotePanel: 'picker', RemoteSessionHeader: 'header', RemoteSubmissionNotice: 'notice',
+    REMOTE_SLOT: 'remote', MANAGEMENT_WIDTH: 360,
+    h: (tag: string, props: unknown, ...children: unknown[]) => ({ tag, props, children }),
+  });
+  const view = () => render({ SessionProvider: 'provider', renderSlot: () => 'conversation' });
+  const [header, chat, picker] = view().children;
+  assert.equal(header.props.title, 'Bound');
+  assert.equal(chat.props.style.display, 'flex');
+  assert.equal(picker.props.style.display, 'none');
+  header.props.toggle();
+  const [expanded, hidden, visible] = view().children;
+  assert.equal(expanded.props.layout, 'sessions');
+  assert.equal(hidden.props.style.display, 'none');
+  assert.equal(visible.props.style.display, 'flex');
+  assert.match(JSON.stringify(hidden), /conversation/);
+  expanded.props.toggle();
+  assert.equal(layout, 'chat');
+});
+
 test('an unconfigured Gateway shows setup instructions without polling or launch controls', async () => {
   const bundle = await text('client.js');
   const factory = bundle.slice(bundle.indexOf('    function createRemoteStore('), bundle.indexOf('    function isAccessFailure('));
